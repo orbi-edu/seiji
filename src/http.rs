@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, Path as UrlPath, Request, State},
+    extract::{Extension, Path as UrlPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -497,15 +497,30 @@ async fn admin_set_viewer(
     viewer_settings(&pool)
 }
 
+/// `?limit=` of `GET /v1/admin/viewer/diag`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagQuery {
+    limit: Option<usize>,
+}
+
 /// `GET /v1/admin/viewer/diag`: the last viewer diagnosis reports, oldest first.
 async fn admin_viewer_diag(
     State(pool): State<Arc<Pool>>,
     Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    Query(q): Query<DiagQuery>,
 ) -> Response {
     if !pool.config.admin_users.contains(&caller.name) {
         return bad(StatusCode::FORBIDDEN, "admin access required");
     }
-    Json(serde_json::json!({ "reports": pool.viewers.diags() })).into_response()
+    let limit = q.limit.unwrap_or(crate::viewer::DIAGS_DEFAULT);
+    if !(1..=crate::viewer::DIAGS_MAX).contains(&limit) {
+        return bad(StatusCode::BAD_REQUEST, format!("limit must be 1-{}", crate::viewer::DIAGS_MAX));
+    }
+    match pool.viewers.diags(limit) {
+        Ok(reports) => Json(serde_json::json!({ "reports": reports })).into_response(),
+        Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read the viewer diagnosis reports: {e}")),
+    }
 }
 
 /// `GET /v1/admin/viewer/trace`: the last viewer trace, as JSON lines.

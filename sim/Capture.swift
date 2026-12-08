@@ -64,6 +64,10 @@ final class Capture {
     private var keyframeRequested = true
     /// Repeats of the last picture still to send (see `repeats`).
     private var repeatsOwed = 0
+    /// A change the capture could not take (the encoder or stdout was full): since when, and
+    /// when it was last logged. Debug lines only.
+    private var stalledSince: UInt64?
+    private var stallLoggedAt: UInt64 = 0
     /// The surface `sourceBuffer` wraps.
     private var bufferSurface: IOSurface?
     private var sourceBuffer: CVPixelBuffer?
@@ -247,11 +251,17 @@ final class Capture {
         let now = monotonicNanos()
         // A keyframe line flood must not queue frames without bound: forced work over the limit
         // stays pending for a paced retry.
-        guard encoder.framesInFlight < Self.maxInFlight else { return }
+        guard encoder.framesInFlight < Self.maxInFlight else {
+            noteStall("encoder busy: \(encoder.framesInFlight) frames in flight", now: now)
+            return
+        }
         if !force {
             // Encoding what stdout would refuse only wastes time; the change or pending work is
             // picked up by a later tick.
-            guard Output.shared.acceptsFrames else { return }
+            guard Output.shared.acceptsFrames else {
+                noteStall("stdout backlog", now: now)
+                return
+            }
             if changed || repeating {
                 // At most `fps` frames a second.
                 let interval = 1_000_000_000 / UInt64(fps)
@@ -281,7 +291,20 @@ final class Capture {
         keyframeRequested = false
         repeatsOwed = repeating ? repeatsOwed - 1 : Self.repeats
         encoder.encode(output, capturedMicros: unixMicros(), forceKeyframe: keyframe)
+        if let since = stalledSince {
+            debugLog("capture resumed after \(Double(now - since) / 1e6) ms")
+            stalledSince = nil
+        }
         debugLog("captured seed=\(seed) force=\(force) changed=\(changed) in \(Double(monotonicNanos() - now) / 1e6) ms")
+    }
+
+    /// A frame waits for the encoder or stdout: logs it once a second while it lasts.
+    private func noteStall(_ why: String, now: UInt64) {
+        let since = stalledSince ?? now
+        stalledSince = since
+        guard now &- stallLoggedAt >= 1_000_000_000 else { return }
+        stallLoggedAt = now
+        debugLog("\(why) for \(Double(now - since) / 1e6) ms")
     }
 
     private func configureEncoder(for surface: IOSurface) throws {

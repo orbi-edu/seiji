@@ -2,8 +2,11 @@
 
 A small Swift helper the Seiji daemon runs once per watched iOS lease. It captures the simulator's
 main framebuffer, encodes it to H.264 with VideoToolbox, and writes framed `format` / `frame` /
-`status` messages to stdout. It reads JSON-line input commands (touch, keys, buttons, keyframe and
-encoding changes) from stdin and sends them over one persistent SimulatorKit HID connection.
+`status` messages to stdout. It reads JSON-line input commands (touch, keys, buttons, keyframe,
+encoding changes, and `{"debug":true|false}`) from stdin and sends input over one persistent
+SimulatorKit HID connection. Debug lines go to stderr with `SEIJI_SIM_DEBUG=1` or while the daemon
+asks for them (while the viewer trace is on); they carry timings and states, no touch points,
+keys or text.
 
 It loads CoreSimulator and SimulatorKit with `dlopen` at run time, so it needs Xcode on the host
 but no link-time reference to the private frameworks.

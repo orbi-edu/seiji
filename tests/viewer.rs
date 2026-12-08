@@ -1381,6 +1381,25 @@ async fn the_diagnosis_opens_its_probe_on_the_device_and_an_admin_reads_the_repo
     assert_eq!(got["reports"][0]["report"], json!({"version": 1, "transport": "ws"}), "{got}");
     assert!(got["reports"][0]["received_ms"].is_i64(), "{got}");
     assert_eq!(reports(bob.clone()).await.status(), 403);
+    // The reports outlive the process: a new server on the same data directory reads them.
+    let after_restart = seiji::viewer::Viewers::new(&env.pool.config.viewer, &env.pool.config.data_dir);
+    assert_eq!(after_restart.diags(20).unwrap()[0]["report"]["transport"], "ws");
+    send(&mut ws, json!({"t": "diag_report", "report": {"version": 1, "transport": "rtc"}})).await;
+    let last: Value = within("second report", async {
+        loop {
+            let url = format!("{}/v1/admin/viewer/diag?limit=1", env.url);
+            let v: Value = http().get(url).bearer_auth(&alice).send().await.unwrap().json().await.unwrap();
+            if v["reports"][0]["report"]["transport"] == "rtc" {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(last["reports"].as_array().unwrap().len(), 1, "{last}");
+    let zero =
+        http().get(format!("{}/v1/admin/viewer/diag?limit=0", env.url)).bearer_auth(&alice).send().await.unwrap();
+    assert_eq!(zero.status(), 400);
 
     // A view-only page opens nothing on the device.
     let mut watch = open(&env, &alice, &lease, false).await.ws().await;
@@ -1389,4 +1408,43 @@ async fn the_diagnosis_opens_its_probe_on_the_device_and_an_admin_reads_the_repo
     assert_eq!(text(&mut watch).await["code"], "view_only");
     let opens = env.fake.log().iter().filter(|l| l.starts_with("op open_url")).count();
     assert_eq!(opens, 1, "{:?}", env.fake.log());
+}
+
+#[tokio::test]
+async fn the_trace_carries_the_helpers_debug_lines_while_it_is_on() {
+    let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
+    let (alice, lease) = device(&env, "alice").await;
+    let mut ws = open(&env, &alice, &lease, false).await.ws().await;
+    format(&mut ws).await;
+    // A running helper is told when the trace goes on, and its lines go to the trace.
+    set_viewer(&env, &alice, json!({"trace": true})).await;
+    logged(&env, "debug true").await;
+    let helper = within("helper line", async {
+        loop {
+            let (_, lines) = trace_lines(&env, &alice).await;
+            if let Some(l) = lines.into_iter().find(|l| l["ev"] == "helper") {
+                return l;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(helper["line"], "seiji-sim[debug]: encoder busy: 3 frames in flight for 1000.0 ms", "{helper}");
+    assert_eq!(helper["lease"], lease.as_str());
+    assert!(helper["at_us"].is_i64(), "{helper}");
+    // A helper that starts while the trace is on is told at once.
+    let (bob, other) = device(&env, "bob").await;
+    let mut ws2 = open(&env, &bob, &other, false).await.ws().await;
+    format(&mut ws2).await;
+    within("second helper", async {
+        while env.fake.log().iter().filter(|l| *l == "debug true").count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(env.fake.streams_started.load(Ordering::SeqCst), 2);
+    drop(ws);
+    // Off, the helpers are told to stop.
+    set_viewer(&env, &alice, json!({"trace": false})).await;
+    logged(&env, "debug false").await;
 }

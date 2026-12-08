@@ -1506,7 +1506,7 @@ These routes exist besides `/mcp`. Error bodies of `/v1/apps`, `/v1/runs/…` an
 | `GET /v1/admin/viewer` | Bearer token (admin) | `200` `{"settings", "defaults", "webrtc_problem", "trace_bytes"}` |
 | `PUT /v1/admin/viewer` | Bearer token (admin) | `200`, the same, after the change |
 | `GET /v1/admin/viewer/trace` | Bearer token (admin) | `200`, the last [viewer trace](#the-viewer-trace) as JSON lines |
-| `GET /v1/admin/viewer/diag` | Bearer token (admin) | `200` `{"reports"}`, the last [viewer diagnosis](#the-viewer-diagnosis) reports |
+| `GET /v1/admin/viewer/diag` | Bearer token (admin) | `200` `{"reports"}`, the last [viewer diagnosis](#the-viewer-diagnosis) reports (`?limit=`, 1–500, default 20) |
 | `POST /v1/leases/{lease_id}/viewer` | Bearer token | `200`, a viewer link `{"url", "expires_in", "control", "lease_id"}` |
 | `GET /v1/leases/{lease_id}/screenshot.jpg` | Bearer token | `200`, the screen now as JPEG |
 | `GET /v1/leases/{lease_id}/forward` | Bearer token | `101`, a WebSocket that carries a tunnel for `seiji forward` |
@@ -1938,7 +1938,7 @@ The page sends text messages, each a JSON object with `t`. Points are fractions 
 | `video_via` | `via` (`ws`, `rtc`) | Where the page shows the stream from; see [WebRTC](#webrtc). Also allowed in a view-only session |
 | `telemetry` | `report` | The page's timings, every 5 s; see [Where the time goes](#where-the-time-goes). A field the server does not know gets `bad_request`. Also allowed in a view-only session |
 | `diag_open` | `id` | Opens the probe page of the [viewer diagnosis](#the-viewer-diagnosis) in Safari on the device. Answers `done` |
-| `diag_report` | `report` | A [viewer diagnosis](#the-viewer-diagnosis) report, any JSON object, kept for `GET /v1/admin/viewer/diag` |
+| `diag_report` | `report` | A [viewer diagnosis](#the-viewer-diagnosis) report, any JSON object, kept in `<dataDir>/viewer-diag.jsonl` for `GET /v1/admin/viewer/diag` |
 
 Input restarts the idle timer. Viewer input is not recorded as a run.
 
@@ -1997,7 +1997,7 @@ Over WebRTC the page measures only the frame age and the input's upload; the oth
 
 The percentiles say that a stage is slow; the trace shows which input or frame was, and where its time went. While an admin has it on ([`PUT /v1/admin/viewer`](#get-v1adminviewer-put-v1adminviewer) with `{"trace": true}`, or **Viewer settings** in the Tern plugin), Seiji writes one JSON line for every event of every viewer to `<dataDir>/viewer-trace.jsonl` (mode `600`). It stops at 64 MiB by itself, logging `viewer trace reached 64 MiB and stopped`; one viewer of a busy screen writes about 12 MiB an hour. A restart turns it off and keeps the file.
 
-The trace holds timings only: no touch coordinates, no keys, no text. Every line has `ev`, `lease` and `viewer` (the first 6 characters of the session id). Times ending in `_us` are Unix microseconds on the host's clock; `_ms` are Unix milliseconds, from the page through its clock offset.
+The trace holds timings and states only: no touch coordinates, no keys, no text. Every line has `ev` and `lease`, and the page's and the daemon's lines `viewer` (the first 6 characters of the session id). Times ending in `_us` are Unix microseconds on the host's clock; `_ms` are Unix milliseconds, from the page through its clock offset.
 
 | `ev` | Written by | Fields |
 |---|---|---|
@@ -2006,6 +2006,7 @@ The trace holds timings only: no touch coordinates, no keys, no text. Every line
 | `shown` | the page, each second | `seq`, `received_ms`, `shown_ms` |
 | `answer` | the page, each second | `ts` (the input's), `seen_ms` (the page saw the input), `capture_us` (the first frame captured after the helper had it), `shown_ms` (that frame shown) |
 | `clock` | the page, each second | `at_ms`, `offset_ms` (the server's clock minus the page's), `rtt_ms` |
+| `helper` | the daemon, for each line `seiji-sim` writes to stderr | `at_us`, `line`. While the trace is on, every helper writes its debug lines: each captured and encoded frame with its time, frames the encoder skipped, the encoder or stdout holding the capture back (`encoder busy: N frames in flight for … ms`, once a second, then `capture resumed after … ms`), encoder sessions and refused properties, and the time of each touch. The daemon cuts a line at 1000 bytes and drops control characters; the helper writes no touch points, keys or text |
 
 A page learns that the trace is on from its next `server_stats` (within 5 s) and then sends `{"t": "trace", "offset_ms", "rtt_ms", "frames": [[seq, received_ms, shown_ms], …], "inputs": [[ts, seen_ms, capture_us, shown_ms], …]}` every second. A report with more than 1024 frames or inputs gets `bad_request`. Over WebRTC the page reports no `shown` or `answer`.
 
@@ -2034,18 +2035,20 @@ jq -sc '
 
 The diagnosis is a developer tool, not a feature for users: it tells where the time of an input goes, end to end, through the real page in a real browser, and which inputs and frames go wrong. In a viewer with control, press ⌃⌥D (or open the viewer link with `#diag` at the end; `#diag=auto` also starts a run) and press **Run**. Leave the screen alone for the 40 s of the run.
 
-1. The page sends `diag_open`. Seiji opens `http://127.0.0.1:<listen.port>/view/assets/probe.html` on the device with `simctl openurl` (the simulator shares the host's network; a `listen.host` other than `0.0.0.0`, `::` or `localhost` is used as is).
+1. The page sends `diag_open`. Seiji opens `http://127.0.0.1:<listen.port>/view/assets/probe.html` on the device with `simctl openurl` (the simulator shares the host's network; a `listen.host` other than `0.0.0.0`, `::` or `localhost` is used as is). The probe is up once 20 frames show 20 different animation frames; if it is not within 10 s (Safari's first launch on a new device shows its start page, or a page that does not animate), the page opens it again, 3 times at most.
 2. The probe draws, at the top, a grid of 11 × 6 cells: a red and a blue corner cell, a calibration row, and 45 bits with the touches and keys it saw, its animation frame, the last key's character, where the last touch was, and a check. Below are a still texture and a bar that moves on every animation frame, so the screen always changes.
 3. The page finds the grid in the canvas, then reads it from every frame it shows (a crop with `createImageBitmap`, 1–4 ms a frame), and every 8th frame the texture too. It plays a fixed script: 5 s idle, 20 taps 400 ms apart, 15 taps 100 ms apart, 43 keys 140 ms apart, 35 keys 30 ms apart, 4 drags of 24 moves, 3 s idle.
 4. For each input it takes the first frame captured after the input went out whose grid shows it. With `applied`, the input's way splits into upload, in server, device (the helper having it to that frame's capture: iOS, the app drawing, the capture) and pipeline (capture to shown: encode, helper to server, server queue and network, decode).
 
-The panel shows, for each phase, the frame rates (shown, arrived, captured, and the probe's own), keyframes, frames the server skipped, damaged frames (the grid unreadable, or the texture off by more than 12 lumas on average), the input stages at p50 and p95, inputs lost (with how many of them the helper had), wrong keys, and the touches and keys the device saw more than were sent. It also lists stalls (no frame shown for 150 ms) and where each one came from. **Copy JSON** copies the report; the page also sends it as `diag_report`, and Seiji keeps the last 20 in memory:
+The panel shows, for each phase, the frame rates (shown, arrived, captured, and the probe's own), keyframes, frames the server skipped, damaged frames (the grid unreadable, or the texture off by more than 12 lumas on average), the input stages at p50 and p95, inputs lost (with how many of them the helper had), wrong keys, and the touches and keys the device saw more than were sent. It also lists stalls (no frame shown for 150 ms) and where each one came from. **Copy JSON** copies the report; the page also sends it as `diag_report`, and Seiji appends it to `<dataDir>/viewer-diag.jsonl` (mode `600`, kept across restarts; past 16 MiB it takes no more and logs `viewer diagnosis file is full`):
 
 ```sh
 curl -fsS -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/admin/viewer/diag | jq '.reports[-1].report.verdict'
 ```
 
-`GET /v1/admin/viewer/diag` answers `{"reports": [{"received_ms", "report"}, …]}`, oldest first, to an admin; others get `403`. A report holds at most 64 KiB, like any page message.
+`GET /v1/admin/viewer/diag` answers `{"reports": [{"received_ms", "report"}, …]}`, the last `limit` (1–500, default 20) oldest first, to an admin; others get `403`, a `limit` out of range `400`. A report holds at most 64 KiB, like any page message.
+
+To see what the screen helper did meanwhile, turn the [viewer trace](#the-viewer-trace) on before the run: its `helper` lines show each frame the helper captured and encoded, and when the encoder or stdout held it back.
 
 ## Client setup
 

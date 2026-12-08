@@ -137,7 +137,7 @@ final class HID {
         let completion: Completion = { _ in done.signal() }
         sendFn(client, sendSel, message, true, completionQueue, completion as AnyObject)
         let lifted = done.wait(timeout: .now() + timeout) == .success
-        debugLog("lifted the finger at (\(point.x), \(point.y))\(lifted ? "" : " (no completion in time)")")
+        debugLog("lifted the finger\(lifted ? "" : " (no completion in time)")")
     }
 
     @discardableResult

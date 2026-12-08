@@ -55,6 +55,14 @@ final class Commands {
             capture.requestKeyframe()
             return nil
         }
+        if let debug = object["debug"] {
+            guard only(object, ["debug"]), let on = boolean(debug) else {
+                return "debug line must be {\"debug\":true|false}"
+            }
+            setDebug(on)
+            debugLog("debug on")
+            return nil
+        }
         if let encode = object["encode"] {
             guard only(object, ["encode"]), let settings = encode as? [String: Any] else {
                 return "encode must be an object"
@@ -87,10 +95,8 @@ final class Commands {
             }
         }
         let error = hid.touch(touchPhase, x: x, y: y, edge: edge)
-        if debugEnabled {
-            let sent = unixMicros()
-            debugLog("touch \(phase) received_us=\(received) sent_us=\(sent) parse+send=\(sent - received) us")
-        }
+        let sent = unixMicros()
+        debugLog("touch \(phase) received_us=\(received) sent_us=\(sent) parse+send=\(sent - received) us")
         return error
     }
 

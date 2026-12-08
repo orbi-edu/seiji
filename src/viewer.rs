@@ -114,9 +114,12 @@ const STYLE: &str = include_str!("viewer/viewer.css");
 /// The viewer diagnosis, a developer tool: the page's half, and the page it opens on the device.
 const DIAG: &str = include_str!("viewer/diag.js");
 const PROBE: &str = include_str!("viewer/probe.html");
-/// How many diagnosis reports the server keeps. A report, like any page message, holds at most
-/// `MAX_CLIENT_MESSAGE` bytes.
-const MAX_DIAGS: usize = 20;
+/// The diagnosis reports file takes no more past this size. A report, like any page message,
+/// holds at most `MAX_CLIENT_MESSAGE` bytes.
+const MAX_DIAG_FILE: u64 = 16 << 20;
+/// How many reports `GET /v1/admin/viewer/diag` returns by default, and at most.
+pub const DIAGS_DEFAULT: usize = 20;
+pub const DIAGS_MAX: usize = 500;
 
 struct Ticket {
     /// The lease's owner: the session acts as this user's account.
@@ -399,10 +402,18 @@ impl Hub {
         self.send(ScreenCommand::Encode(opts));
     }
 
-    fn on_event(&self, event: ScreenEvent, lease_id: &str) {
+    fn on_event(&self, event: ScreenEvent, lease_id: &str, trace: &trace::Trace) {
         match event {
-            ScreenEvent::Ready => tracing::debug!(lease = %lease_id, "screen helper ready"),
+            ScreenEvent::Ready => {
+                tracing::debug!(lease = %lease_id, "screen helper ready");
+                // A helper that starts while the trace is on writes its debug lines to it too.
+                if trace.on() {
+                    self.send(ScreenCommand::Debug(true));
+                }
+            }
             ScreenEvent::Warning(w) => tracing::warn!(lease = %lease_id, "seiji-sim: {w}"),
+            ScreenEvent::Log(line) => trace
+                .write(|| serde_json::json!({ "ev": "helper", "lease": lease_id, "at_us": now_us(), "line": line })),
             ScreenEvent::Format(f) => {
                 let text: Arc<str> = format_message(&f).into();
                 *self.format.lock().expect("format mutex") = Some(text.clone());
@@ -477,8 +488,8 @@ pub struct Viewers {
     fps: AtomicU8,
     /// The viewer trace, off until an admin turns it on.
     trace: trace::Trace,
-    /// The last diagnosis reports pages sent, oldest first (`/v1/admin/viewer/diag`).
-    diags: StdMutex<VecDeque<serde_json::Value>>,
+    /// Where diagnosis reports go (`/v1/admin/viewer/diag`); the lock keeps appends whole.
+    diag_file: StdMutex<std::path::PathBuf>,
 }
 
 /// The viewer settings an admin can change while Seiji runs (`/v1/admin/viewer`).
@@ -502,7 +513,7 @@ impl Viewers {
             webrtc: AtomicBool::new(cfg.webrtc.enabled),
             fps: AtomicU8::new(cfg.fps),
             trace: trace::Trace::new(data_dir.join("viewer-trace.jsonl")),
-            diags: StdMutex::default(),
+            diag_file: StdMutex::new(data_dir.join("viewer-diag.jsonl")),
         }
     }
 
@@ -543,29 +554,53 @@ impl Viewers {
         self.fps.load(Ordering::Relaxed)
     }
 
-    /// Turns the viewer trace on, as a new file in place of the last one, or off.
+    /// Turns the viewer trace on, as a new file in place of the last one, or off. Every
+    /// running helper writes its debug lines while it is on, and they go to the trace.
     pub fn set_trace(&self, on: bool) -> std::io::Result<()> {
         if on {
-            self.trace.start()
+            self.trace.start()?;
         } else {
             self.trace.stop();
-            Ok(())
         }
+        for hub in self.hubs.lock().expect("hubs mutex").values() {
+            hub.send(ScreenCommand::Debug(on));
+        }
+        Ok(())
     }
 
-    /// Keeps a page's diagnosis report, with when it came, and drops the oldest past
-    /// `MAX_DIAGS`.
+    /// Appends a page's diagnosis report, with when it came, to `<dataDir>/viewer-diag.jsonl`
+    /// (mode 600). Past `MAX_DIAG_FILE` bytes the file takes no more, and the log says so.
     fn add_diag(&self, report: serde_json::Value) {
-        let mut diags = self.diags.lock().expect("diags mutex");
-        diags.push_back(serde_json::json!({ "received_ms": now_ms(), "report": report }));
-        while diags.len() > MAX_DIAGS {
-            diags.pop_front();
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.diag_file.lock().expect("diag mutex");
+        let size = std::fs::metadata(&*path).map_or(0, |m| m.len());
+        if size >= MAX_DIAG_FILE {
+            tracing::warn!(file = %path.display(), "viewer diagnosis file is full: report dropped");
+            return;
+        }
+        let line = serde_json::json!({ "received_ms": now_ms(), "report": report }).to_string() + "\n";
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&*path)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = written {
+            tracing::warn!(file = %path.display(), "cannot keep a viewer diagnosis report: {e}");
         }
     }
 
-    /// The diagnosis reports pages sent since Seiji started, at most `MAX_DIAGS`, oldest first.
-    pub fn diags(&self) -> Vec<serde_json::Value> {
-        self.diags.lock().expect("diags mutex").iter().cloned().collect()
+    /// The last `limit` diagnosis reports, oldest first; they survive restarts.
+    pub fn diags(&self, limit: usize) -> std::io::Result<Vec<serde_json::Value>> {
+        let path = self.diag_file.lock().expect("diag mutex");
+        let text = match std::fs::read_to_string(&*path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        Ok(lines[lines.len().saturating_sub(limit)..].iter().filter_map(|l| serde_json::from_str(l).ok()).collect())
     }
 
     /// The trace file, and its size when there is one.
@@ -933,7 +968,7 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, hub: Arc<Hub>) {
         *hub.commands.lock().expect("commands mutex") = Some(cmd_tx);
         let pump = async {
             while let Some(event) = ev_rx.recv().await {
-                hub.on_event(event, &lease_id);
+                hub.on_event(event, &lease_id, &pool.viewers.trace);
             }
         };
         let (result, ()) = tokio::join!(pool.devices.screen(&ctx, hub.opts(), cmd_rx, ev_tx, &hub.cancel), pump);
