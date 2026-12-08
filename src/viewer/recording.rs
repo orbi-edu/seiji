@@ -998,7 +998,7 @@ mod tests {
             assert!(r.file(&rec.id, bad).is_none(), "{bad}");
         }
         assert!(r.file("rec_../../etc", "meta.json").is_none());
-        assert!(r.meta("l_123456789012").is_none());
+        assert!(r.meta("l_0123abcdef01").is_none(), "a lease id is no recording id");
     }
 
     #[test]
