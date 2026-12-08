@@ -1503,10 +1503,13 @@ These routes exist besides `/mcp`. Error bodies of `/v1/apps`, `/v1/runs/…` an
 | `PUT /v1/admin/users/{id}/limits` | Bearer token (admin) | `200`, updated user entry |
 | `GET /v1/admin/leases` | Bearer token (admin) | `200` `{"leases"}`, every active lease with its user |
 | `POST /v1/admin/leases/{lease_id}/viewer` | Bearer token (admin) | `200`, a viewer link to any user's lease |
-| `GET /v1/admin/viewer` | Bearer token (admin) | `200` `{"settings", "defaults", "webrtc_problem", "trace_bytes"}` |
+| `GET /v1/admin/viewer` | Bearer token (admin) | `200` `{"settings", "defaults", "webrtc_problem", "trace_bytes", "recording_bytes", "recording_max_bytes"}` |
 | `PUT /v1/admin/viewer` | Bearer token (admin) | `200`, the same, after the change |
 | `GET /v1/admin/viewer/trace` | Bearer token (admin) | `200`, the last [viewer trace](#the-viewer-trace) as JSON lines |
 | `GET /v1/admin/viewer/diag` | Bearer token (admin) | `200` `{"reports"}`, the last [viewer diagnosis](#the-viewer-diagnosis) reports (`?limit=`, 1–500, default 20) |
+| `GET /v1/admin/recordings` | Bearer token (admin) | `200` `{"recordings", "bytes", "max_bytes"}`, every [session recording](#session-recordings), newest first |
+| `GET /v1/admin/recordings/{id}` | Bearer token (admin) | `200`, one recording's `meta.json` with its summary |
+| `GET /v1/admin/recordings/{id}/{file}` | Bearer token (admin) | `200`, one of its files: `video-N.mp4`, `events.jsonl`, `spans.jsonl`, `app.log`, `meta.json` |
 | `POST /v1/leases/{lease_id}/viewer` | Bearer token | `200`, a viewer link `{"url", "expires_in", "control", "lease_id"}` |
 | `GET /v1/leases/{lease_id}/screenshot.jpg` | Bearer token | `200`, the screen now as JPEG |
 | `GET /v1/leases/{lease_id}/forward` | Bearer token | `101`, a WebSocket that carries a tunnel for `seiji forward` |
@@ -1767,9 +1770,10 @@ The viewer settings an admin can change while Seiji runs, to try them without a 
 | `pace_max_ms` | `viewer.paceMaxMs` | The longest a touch move or lift waits to keep a gesture's spacing ([Gesture timing](#gesture-timing)), 0–1000. `0` sends every point at once |
 | `webrtc` | `viewer.webrtc.enabled` | Pages may use WebRTC ([WebRTC](#webrtc)). Turning it on needs `viewer.webrtc.ports` and an address (`candidates`, or a specific `bind`) |
 | `trace` | (always off at start) | The [viewer trace](#the-viewer-trace). Turning it on starts a new trace in place of the last one |
+| `record` | `viewer.recording.enabled` | [Session recordings](#session-recordings). Every watched lease starts or stops recording within a second |
 | `fps` | `viewer.fps` | The frame rate of every stream, 1–60. A running stream changes at once, at its bitrate then; a preset a page picks afterwards keeps it |
 
-`GET` returns `{"settings": {"pace_max_ms", "webrtc", "trace", "fps"}, "defaults": {"pace_max_ms", "webrtc", "trace", "fps"}, "webrtc_problem", "trace_bytes"}`. `defaults` is what `seiji.json` sets; `webrtc_problem` is why WebRTC cannot be turned on, or `null`; `trace_bytes` is the size of the last trace, or `null` before the first. `PUT` takes `{"pace_max_ms"?, "webrtc"?, "trace"?, "fps"?}` and returns the same as `GET`.
+`GET` returns `{"settings": {"pace_max_ms", "webrtc", "trace", "record", "fps"}, "defaults": {…the same keys}, "webrtc_problem", "trace_bytes", "recording_bytes", "recording_max_bytes"}`. `defaults` is what `seiji.json` sets; `webrtc_problem` is why WebRTC cannot be turned on, or `null`; `trace_bytes` is the size of the last trace, or `null` before the first; `recording_bytes` is what all recordings take, out of `recording_max_bytes` (`viewer.recording.maxBytes`). `PUT` takes `{"pace_max_ms"?, "webrtc"?, "trace"?, "record"?, "fps"?}` and returns the same as `GET`.
 
 | Status | Body | Cause |
 |---|---|---|
@@ -1790,6 +1794,19 @@ Returns the last [viewer trace](#the-viewer-trace), `Content-Type: application/x
 
 ```sh
 curl -fo viewer-trace.jsonl -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/admin/viewer/trace
+```
+
+### `GET /v1/admin/recordings`, `GET /v1/admin/recordings/{id}`, `GET /v1/admin/recordings/{id}/{file}`
+
+The [session recordings](#session-recordings). Authenticated admin only; others get `403`.
+
+- `GET /v1/admin/recordings` returns `{"recordings": [<meta.json>, …], "bytes", "max_bytes"}`, newest first. A recording that still runs shows its summary so far, with `ended_ms` `null`.
+- `GET /v1/admin/recordings/{id}` returns one `meta.json`; `404` for an unknown id.
+- `GET /v1/admin/recordings/{id}/{file}` returns one file as an attachment, with `Cache-Control: no-store`: `video-N.mp4` (`video/mp4`), `events.jsonl` and `spans.jsonl` (`application/x-ndjson`), `meta.json`, `app.log`. Any other name, or a file the recording does not have, is `404`.
+
+```sh
+curl -fsS -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/admin/recordings | jq '.recordings[0].summary.slowest_inputs[:3]'
+curl -fo video-1.mp4 -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/admin/recordings/rec_5d1c0a7e9b42/video-1.mp4
 ```
 
 ### `POST /v1/leases/{lease_id}/viewer`
@@ -2010,7 +2027,7 @@ The trace holds timings and states only: no touch coordinates, no keys, no text.
 | `clock` | the page, each second | `at_ms`, `offset_ms` (the server's clock minus the page's), `rtt_ms` |
 | `helper` | the daemon, for each line `seiji-sim` writes to stderr | `at_us`, `line`. While the trace is on, every helper writes its debug lines: each captured and encoded frame with its time, frames the encoder skipped, the encoder or stdout holding the capture back (`encoder busy: N frames in flight for … ms`, once a second, then `capture resumed after … ms`), encoder sessions and refused properties, and the time of each touch. The daemon cuts a line at 1000 bytes and drops control characters; the helper writes no touch points, keys or text |
 
-A page learns that the trace is on from its next `server_stats` (within 5 s) and then sends `{"t": "trace", "offset_ms", "rtt_ms", "frames": [[seq, received_ms, shown_ms], …], "inputs": [[ts, seen_ms, capture_us, shown_ms], …]}` every second. A report with more than 1024 frames or inputs gets `bad_request`. Over WebRTC the page reports no `shown` or `answer`.
+A page learns that the trace is on, or that its lease records, from its next `server_stats` (within 5 s; `trace` and `record`) and then sends `{"t": "trace", "offset_ms", "rtt_ms", "frames": [[seq, received_ms, shown_ms], …], "inputs": [[ts, seen_ms, capture_us, shown_ms], …]}` every second. A report with more than 1024 frames or inputs gets `bad_request`. Over WebRTC the page reports no `shown` or `answer`.
 
 The lines join on `viewer` plus `ts` (input and answer), `capture_us` (answer and frame) and `seq` (frame and shown). This prints each answered input's way to the screen, the slowest first, in ms; an answer whose input or frame fell outside the trace (just after it was turned on) is left out:
 
@@ -2051,6 +2068,41 @@ curl -fsS -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/a
 `GET /v1/admin/viewer/diag` answers `{"reports": [{"received_ms", "report"}, …]}`, the last `limit` (1–500, default 20) oldest first, to an admin; others get `403`, a `limit` out of range `400`. A report holds at most 64 KiB, like any page message.
 
 To see what the screen helper did meanwhile, turn the [viewer trace](#the-viewer-trace) on before the run: its `helper` lines show each frame the helper captured and encoded, and when the encoder or stdout held it back.
+
+### Session recordings
+
+A session recording keeps everything needed to find out later why a session went wrong: the screen as the viewers saw it, every input with where its time went, the stalls, and the app's log. While an admin has recordings on (`viewer.recording.enabled` at start, or [`PUT /v1/admin/viewer`](#get-v1adminviewer-put-v1adminviewer) with `{"record": true}`), every watched lease records, from its first viewer to its last, in `<dataDir>/recordings/<id>/` (directory mode `700`, files `600`). A lease nobody watches has no stream, so it records nothing. Each page of a recorded lease shows **● Recording** in its status bar.
+
+| File | Contents |
+|---|---|
+| `video-N.mp4` | The screen, as the helper encoded it: H.264 in a fragmented MP4, no re-encoding, about 150 MB an hour at 60 fps. It starts at the first keyframe; each new stream format (a helper restart, a new size or a new [encoder session](#the-stream)) starts the next file. The file plays up to its last frame even if Seiji stopped mid-recording |
+| `events.jsonl` | The [viewer trace](#the-viewer-trace)'s lines for this lease, with `x` and `y` (fractions of the picture) on touch inputs, a `made` line for every frame the helper made (`seq`, `key`, `bytes`, `capture_us`, `encode_us`, `read_us`), and `warning` lines (the helper's status errors). About 120 MB an hour at 60 fps, mostly the helper's debug lines |
+| `spans.jsonl` | OpenTelemetry spans, as OTLP/JSON: one `ExportTraceServiceRequest` a line, the format of the OpenTelemetry Collector's file exporter |
+| `app.log` | The installed app's unified-log lines (`get_logs`'s default predicate), read once a minute and when the recording ends; iOS only, and only once an app is installed |
+| `meta.json` | The lease, its user, model and runtime, Seiji's commit, the start and end, why it ended, the bytes, the video files with the capture time of their first picture, and the summary below |
+
+The spans, each in its own trace, with `seiji.recording.id`, and the video file and time it starts at (`seiji.video.file`, `seiji.video.offset_ms`):
+
+| Span | When | Children and attributes |
+|---|---|---|
+| `input <kind>` | Each input but touch moves: from the page seeing it to the frame that answered it shown, or to the helper having it if none did within 10 s | Children `upload`, `server`, `device`, `encode`, `helper`, `server out`, `network`, `decode` (the stages of [Where the time goes](#where-the-time-goes); a stage shorter than the error of the page's clock offset can be missing). `seiji.input.kind`, `.answered`, `.total_ms`, `.x`, `.y`, `.lock_ms`, `.pace_ms`, `seiji.frame.seq`, `seiji.viewer` |
+| `viewer stall` | A page showed no frame for more than 250 ms while the helper made frames | `seiji.stall.ms`, `.frames_made`, `.frames_sent`, `.keyframes_made`. A still screen makes no frames, so it is no stall |
+| `viewer watch` | One viewer, from joining to leaving | `seiji.viewer.control`, `.frames_written`, `.frames_skipped` |
+| `viewer recording` | The whole recording | `seiji.recording.end_reason`, `.frames_made`, `.bytes`; an event for each helper line that is not a debug line (encoder sessions, fallbacks), each helper warning and each new video file |
+
+An input the screen never answered is a strong hint that the app hung, or that the touch hit nothing: watch the video at its `seiji.video.offset_ms`. The summary in `meta.json` (and in `GET /v1/admin/recordings` while it runs) holds the same, computed: per kind of input the count, how many were answered and the p50 and p95 of their total; the 50 slowest inputs with their stages; the first 50 unanswered inputs and stalls, each with its place in the video; frames made, keyframes and touch moves; and per viewer the frames written and skipped.
+
+```sh
+id=$(curl -fsS -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/admin/recordings | jq -r '.recordings[0].id')
+curl -fsS -H "Authorization: Bearer $SEIJI_TOKEN" https://seiji.example.com/v1/admin/recordings/$id \
+  | jq '.summary | {inputs, unanswered: .unanswered_inputs[:5], stalls: .stalls[:5]}'
+```
+
+With `viewer.recording.otlpEndpoint` set, Seiji also posts every line of `spans.jsonl` to `<otlpEndpoint>/v1/traces` (OTLP/HTTP, JSON), at most 64 lines waiting; a collector that is down or slow loses those, and the file keeps them. Without a collector, `spans.jsonl` is the input: the OpenTelemetry Collector's `otlpjsonfile` receiver reads it into any tracing backend, and `jq` reads it as it is.
+
+A recording ends when the last viewer leaves (`viewers_left`), the lease ends (`lease_ended`), an admin turns recordings off (`turned_off`), the recordings reach `viewer.recording.maxBytes` (`budget`, logged as `recordings reached viewer.recording.maxBytes`; no new one starts until the reaper frees space) or a write fails (`error`). The reaper deletes a recording `viewer.recording.retentionHours` after it ended; one that never ended (Seiji stopped) counts from its directory's last change.
+
+A recording holds what the trace leaves out on purpose: the screen itself, with whatever the app shows (a password field shows dots, but a typed document number shows), and where every touch was. It never holds typed or pasted text, or key codes.
 
 ## Client setup
 

@@ -434,18 +434,25 @@ struct ViewerSettingsBody {
     pace_max_ms: Option<u32>,
     webrtc: Option<bool>,
     trace: Option<bool>,
+    record: Option<bool>,
     fps: Option<u8>,
 }
 
-/// The viewer settings now, what `seiji.json` sets, why WebRTC cannot be turned on, if so, and
-/// the size of the last viewer trace.
+/// The viewer settings now, what `seiji.json` sets, why WebRTC cannot be turned on, if so, the
+/// size of the last viewer trace, and the bytes the recordings take.
 fn viewer_settings(pool: &Pool) -> Response {
     let v = &pool.config.viewer;
+    let (used, max) = pool.viewers.recordings.usage();
     Json(serde_json::json!({
         "settings": pool.viewers.settings(),
-        "defaults": { "pace_max_ms": v.pace_max_ms, "webrtc": v.webrtc.enabled, "trace": false, "fps": v.fps },
+        "defaults": {
+            "pace_max_ms": v.pace_max_ms, "webrtc": v.webrtc.enabled, "trace": false,
+            "record": v.recording.enabled, "fps": v.fps,
+        },
         "webrtc_problem": v.webrtc.problem(),
         "trace_bytes": pool.viewers.trace_file().1,
+        "recording_bytes": used,
+        "recording_max_bytes": max,
     }))
     .into_response()
 }
@@ -492,9 +499,72 @@ async fn admin_set_viewer(
         return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot start the viewer trace: {e}"));
     }
     pool.viewers.set_settings(body.pace_max_ms, body.webrtc, body.fps);
+    if let Some(on) = body.record {
+        pool.viewers.recordings.set_on(on);
+    }
     let s = pool.viewers.settings();
-    tracing::info!(admin = %caller.name, pace_max_ms = s.pace_max_ms, webrtc = s.webrtc, trace = s.trace, fps = s.fps, "viewer settings changed");
+    tracing::info!(admin = %caller.name, pace_max_ms = s.pace_max_ms, webrtc = s.webrtc, trace = s.trace, record = s.record, fps = s.fps, "viewer settings changed");
     viewer_settings(&pool)
+}
+
+/// `GET /v1/admin/recordings`: every session recording's `meta.json`, newest first.
+async fn admin_recordings(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+) -> Response {
+    if !pool.config.admin_users.contains(&caller.name) {
+        return bad(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let (used, max) = pool.viewers.recordings.usage();
+    Json(serde_json::json!({ "recordings": pool.viewers.recordings.list(), "bytes": used, "max_bytes": max }))
+        .into_response()
+}
+
+/// `GET /v1/admin/recordings/{id}`: one recording's `meta.json`, with its summary.
+async fn admin_recording(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if !pool.config.admin_users.contains(&caller.name) {
+        return bad(StatusCode::FORBIDDEN, "admin access required");
+    }
+    match pool.viewers.recordings.meta(&id) {
+        Some(meta) => Json(meta).into_response(),
+        None => bad(StatusCode::NOT_FOUND, "no such recording"),
+    }
+}
+
+/// `GET /v1/admin/recordings/{id}/{file}`: one of a recording's files.
+async fn admin_recording_file(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath((id, name)): UrlPath<(String, String)>,
+) -> Response {
+    if !pool.config.admin_users.contains(&caller.name) {
+        return bad(StatusCode::FORBIDDEN, "admin access required");
+    }
+    let Some(path) = pool.viewers.recordings.file(&id, &name) else {
+        return bad(StatusCode::NOT_FOUND, "no such recording file");
+    };
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read the recording: {e}")),
+    };
+    let kind = match name.rsplit('.').next() {
+        Some("mp4") => "video/mp4",
+        Some("json") => "application/json",
+        Some("jsonl") => "application/x-ndjson",
+        _ => "text/plain; charset=utf-8",
+    };
+    let mut resp = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{id}-{name}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    resp
 }
 
 /// `?limit=` of `GET /v1/admin/viewer/diag`.
@@ -643,6 +713,9 @@ pub fn router(pool: Arc<Pool>, shutdown: CancellationToken) -> Router {
         .route("/v1/admin/viewer", get(admin_viewer).put(admin_set_viewer))
         .route("/v1/admin/viewer/trace", get(admin_viewer_trace))
         .route("/v1/admin/viewer/diag", get(admin_viewer_diag))
+        .route("/v1/admin/recordings", get(admin_recordings))
+        .route("/v1/admin/recordings/{id}", get(admin_recording))
+        .route("/v1/admin/recordings/{id}/{file}", get(admin_recording_file))
         .route("/v1/leases/{lease_id}/viewer", post(viewer_link))
         .route("/v1/leases/{lease_id}/screenshot.jpg", get(lease_screenshot))
         .route("/v1/leases/{lease_id}/forward", get(forward))

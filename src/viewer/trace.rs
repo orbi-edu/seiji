@@ -108,28 +108,25 @@ impl PageTrace {
         self.frames.len() <= MAX_BATCH && self.inputs.len() <= MAX_BATCH
     }
 
-    pub(super) fn write(&self, trace: &Trace, lease: &str, viewer: &str) {
-        trace.write(|| {
+    /// The trace lines of this report: the clock, then each frame shown and each input answer.
+    pub(super) fn lines(&self, lease: &str, viewer: &str) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(1 + self.frames.len() + self.inputs.len());
+        out.push(serde_json::json!({
+            "ev": "clock", "lease": lease, "viewer": viewer, "at_ms": super::now_ms(),
+            "offset_ms": self.offset_ms, "rtt_ms": self.rtt_ms,
+        }));
+        out.extend(self.frames.iter().map(|(seq, received, shown)| {
             serde_json::json!({
-                "ev": "clock", "lease": lease, "viewer": viewer, "at_ms": super::now_ms(),
-                "offset_ms": self.offset_ms, "rtt_ms": self.rtt_ms,
+                "ev": "shown", "lease": lease, "viewer": viewer, "seq": seq,
+                "received_ms": received, "shown_ms": shown,
             })
-        });
-        for (seq, received, shown) in &self.frames {
-            trace.write(|| {
-                serde_json::json!({
-                    "ev": "shown", "lease": lease, "viewer": viewer, "seq": seq,
-                    "received_ms": received, "shown_ms": shown,
-                })
-            });
-        }
-        for (ts, seen, capture, shown) in &self.inputs {
-            trace.write(|| {
-                serde_json::json!({
-                    "ev": "answer", "lease": lease, "viewer": viewer, "ts": ts, "seen_ms": seen,
-                    "capture_us": capture, "shown_ms": shown,
-                })
-            });
-        }
+        }));
+        out.extend(self.inputs.iter().map(|(ts, seen, capture, shown)| {
+            serde_json::json!({
+                "ev": "answer", "lease": lease, "viewer": viewer, "ts": ts, "seen_ms": seen,
+                "capture_us": capture, "shown_ms": shown,
+            })
+        }));
+        out
     }
 }

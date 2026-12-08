@@ -870,6 +870,8 @@ local function on_action(state: any, act: string, value: string?)
 		set_viewer(state, { webrtc = value == "true" })
 	elseif act == "viewer_trace" and value then
 		set_viewer(state, { trace = value == "true" })
+	elseif act == "viewer_record" and value then
+		set_viewer(state, { record = value == "true" })
 	elseif act == "viewer_fps" and value then
 		local fps = tonumber(value)
 		if fps and fps >= 1 and fps <= 60 then

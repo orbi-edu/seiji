@@ -466,7 +466,16 @@ local function viewer_settings(state: any, A: any): Node?
 		table.insert(trace, h.action("Download trace", "viewer_trace_download", "neutral", "trace_get"))
 	end
 	table.insert(rows, ui.node("row", { key = "trace", gap = "sm", align = "center", wrap = true }, trace))
-	table.insert(rows, h.muted("Changes apply to new gestures and newly opened viewers, and last until Seiji restarts. The trace holds timings only: no coordinates, keys or text."))
+	-- Session recordings: the screen, input timings and touch points of every watched lease.
+	local record: { Node } = {
+		h.action(if s.record then "Recording on" else "Recording off", "viewer_record=" .. tostring(not s.record), if s.record then "accent" else "neutral", "record"),
+		ui.text({ ui.span("  seiji.json: " .. (if d.record then "on" else "off"), "muted") }),
+	}
+	if type(v.recording_bytes) == "number" then
+		table.insert(record, ui.text({ ui.span("  " .. fmt.bytes(v.recording_bytes) .. " kept", "muted") }))
+	end
+	table.insert(rows, ui.node("row", { key = "record", gap = "sm", align = "center", wrap = true }, record))
+	table.insert(rows, h.muted("Changes apply to new gestures and newly opened viewers, and last until Seiji restarts. The trace holds timings only: no coordinates, keys or text. A recording also keeps the screen and where each touch was."))
 	return h.card("viewer", title, rows)
 end
 

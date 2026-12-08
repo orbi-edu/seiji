@@ -696,10 +696,12 @@ impl Pool {
     }
 
     /// One reaper pass: release leases that went idle, ran too long, or whose owner ran out of budget,
-    /// and delete builds older than `appRetentionHours` and runs older than `evidence.retentionHours`.
+    /// and delete builds older than `appRetentionHours`, runs older than `evidence.retentionHours`
+    /// and session recordings older than `viewer.recording.retentionHours`.
     pub async fn reap(&self) -> Result<()> {
         let t = now();
         self.viewers.prune(t);
+        self.viewers.recordings.prune(t);
         for app in self.store.take_apps_before(t - self.config.app_retention_hours * 3600)? {
             self.remove_build_files(&app, "expired");
         }

@@ -201,6 +201,7 @@ The Users tab also has a **Viewer settings** card, to try settings without a res
 - **WebRTC on / off**: whether newly opened viewers may use WebRTC. It can be turned on only when `seiji.json` sets its ports and an address; otherwise the card says why.
 - **Frame rate, 30 fps / 60 fps**: the frame rate of every stream, at once. 60 is smoother and costs more bandwidth.
 - **Trace on / off**: the [viewer trace](mcp.md#the-viewer-trace), every input and frame of every viewer as a JSON line, with timings only. Turning it on starts a new trace. Once there is one, the card shows its size and **Download trace** saves it to `~/Downloads/seiji-viewer-trace.jsonl` (past 16 MiB, the plugin copies a `curl` command that does).
+- **Recording on / off**: [session recordings](mcp.md#session-recordings) of every watched lease: the screen, each input with its stages and touch point, stalls and the app's log. The card shows how much the recordings take. Each recorded viewer shows **● Recording**.
 
 Each click saves at once (`PUT /v1/admin/viewer`, [mcp.md](mcp.md#get-v1adminviewer-put-v1adminviewer)). The card shows the `seiji.json` value next to each setting; a restart goes back to it and turns the trace off.
 

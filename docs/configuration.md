@@ -61,6 +61,8 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `viewer.fps` is within 1–60, `viewer.scale` within 0.1–1, `viewer.bitrateKbps` within 100–20000, `viewer.paceMaxMs` within 0–1000, and `viewer.maxViewersPerLease` and `viewer.sessionHours` are above 0 | `viewer: fps 1-60, scale 0.1-1, bitrateKbps 100-20000, paceMaxMs 0-1000, maxViewersPerLease and sessionHours must be > 0` |
 | With `viewer.webrtc.enabled`, `viewer.webrtc.ports` is `[first, last]` with `0 < first <= last` | `viewer.webrtc.ports must be [first, last] with 0 < first <= last` |
 | With `viewer.webrtc.enabled` and an unspecified `viewer.webrtc.bind` (`0.0.0.0`, `::`), `viewer.webrtc.candidates` is not empty | `viewer.webrtc.candidates: set the addresses that pages reach this host at` |
+| `viewer.recording.retentionHours` is within 1–720 and `viewer.recording.maxBytes` is at least 64 MiB | `viewer.recording: retentionHours 1-720, maxBytes at least 67108864 (64 MiB)` |
+| `viewer.recording.otlpEndpoint`, when set, starts with `https://` or `http://` | `viewer.recording.otlpEndpoint must start with https:// or http://` |
 | `forward.maxPerLease` is above 0 | `forward.maxPerLease must be > 0` |
 | `listen.publicUrl`, when set, starts with `https://` or `http://` | `listen.publicUrl must start with https:// or http://` |
 | Every name in `adminUsers` is a valid user name (1–32 chars of `[a-z0-9-]`) | `adminUsers: "<name>" is not a valid user name (1-32 chars of [a-z0-9-])` |
@@ -276,6 +278,10 @@ Optional section. The viewer shows a lease's screen live in a browser or in Tern
 | `viewer.webrtc.bind` | IP address | `"0.0.0.0"` | The address the WebRTC UDP sockets bind to. |
 | `viewer.webrtc.ports` | `[first, last]` | `[50000, 50099]` | The UDP ports, one for each open WebRTC session. When all are in use, a page stays on the WebSocket. |
 | `viewer.webrtc.candidates` | list of IP addresses | `[]` | The addresses pages reach this host at, sent to the page as ICE host candidates. Empty: `bind` (which must then be a specific address). |
+| `viewer.recording.enabled` | boolean | `false` | Record every watched lease from the start: the screen, every input with its stages, stalls and the app's log ([mcp.md](mcp.md#session-recordings)). An admin can turn it on and off while Seiji runs. |
+| `viewer.recording.retentionHours` | integer | `72` | The reaper deletes a recording this long after it ended. 1–720. |
+| `viewer.recording.maxBytes` | integer | `21474836480` (20 GiB) | The most all recordings may take together. The recording that passes it stops there, and no new one starts until the reaper frees space. At least 64 MiB. A recorded viewer at 60 fps takes about 300 MB an hour. |
+| `viewer.recording.otlpEndpoint` | URL | none | An OTLP/HTTP collector, for example `http://127.0.0.1:4318`: Seiji also posts every recording's spans to `<url>/v1/traces`. Without it the spans stay in the recording's `spans.jsonl`. |
 
 Seiji runs one helper process for each watched lease, however many viewers watch it: `<viewer.simBin> session --udid <udid> --fps <fps> --scale <scale> --bitrate <bits per second>`, through `Runner` as the user's account. It starts with the first viewer and stops when the last one leaves or the lease ends. It also carries the viewers' touches, keys and buttons. Higher `fps`, `scale` and `bitrateKbps` cost more bandwidth for each viewer; encoding runs on the Mac's media engine.
 
@@ -488,6 +494,8 @@ Seiji controls the environment of every command it runs for a user:
 | `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, image previews (`<uuid>.jpg`, made by `sips` running as the daemon account on the run's copy of a tenant image), `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
 | `run/pids/` | `1733`, set at each start | Under `os_user`, `exec-drop` writes the process-group id of each command here as the tenant account (`<uuid>.pid`, mode `0644`), so the daemon can signal the group through `kill-as`. The daemon deletes the file when the command ends. The mode lets tenant accounts create files but not list or remove other files. |
 | `tenants/<user>/` | `0700` | Only under `shared`: the user's workspace. Lease dirs are `tenants/<user>/leases/<lease id>/`. |
+| `recordings/<id>/` | `0700` directories, `0600` files | [Session recordings](mcp.md#session-recordings): `video-N.mp4`, `events.jsonl`, `spans.jsonl`, `app.log`, `meta.json`. The reaper deletes each one `viewer.recording.retentionHours` after it ended. |
+| `viewer-trace.jsonl`, `viewer-diag.jsonl` | `0600` | The last [viewer trace](mcp.md#the-viewer-trace) and the [viewer diagnosis](mcp.md#the-viewer-diagnosis) reports. |
 
 A run directory `runs/<user id>/<run id>/` holds `manifest.json` (schema `seiji.run.v1`) and the run's files under fixed relative paths. Only these files, and `manifest.json`, are served over HTTP ([mcp.md](mcp.md)).
 
