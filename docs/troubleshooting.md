@@ -567,6 +567,8 @@ grep "viewer pipeline" /usr/local/var/log/seiji.log | tail
 
 To see which tap or frame was slow, and where its time went, turn the [viewer trace](mcp.md#the-viewer-trace) on (**Viewer settings** in the Tern plugin, or `PUT /v1/admin/viewer` with `{"trace": true}`), use the viewer, download the trace and run the `jq` in [mcp.md](mcp.md#the-viewer-trace). Turn it off afterwards.
 
+When the picture freezes while the device still changes (its screenshot differs from one second to the next), the screen helper is stuck. With the trace on, its `helper` lines say why: `encoder busy: N frames in flight for … ms` is VideoToolbox holding frames, `stdout backlog` is the daemon not reading them. Read them with `jq -r 'select(.ev == "helper") | "\(.at_us) \(.line)"' viewer-trace.jsonl`.
+
 To measure a browser end to end, with known inputs, run the [viewer diagnosis](mcp.md#the-viewer-diagnosis): ⌃⌥D in a viewer with control, then **Run**. It opens a probe page on the device, plays 40 s of taps, keys and drags, and tells which stage takes the time, which inputs were lost and which frames were damaged. Admins read every report with `GET /v1/admin/viewer/diag`.
 
 | The big stage | What it means | What helps |

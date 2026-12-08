@@ -300,7 +300,7 @@ A session ends at `viewer.sessionHours` or with its lease, whichever comes first
 
 ### The stream
 
-`seiji-sim` runs as the tenant, so its output is untrusted, like any file a tenant writes. The daemon reads only its framed messages, at most 4 MiB each, and ends the stream on anything else; the shared buffer of a lease holds at most 32 of them. A `format` must have an `avc1.` codec of six hex digits, sizes of 2–8192 and a base64 record of at most 4 KiB. Frames go only to the viewers of that lease, who see that screen anyway; the browser's own H.264 decoder parses them, as it parses any video. A page that reads nothing for 5 s is closed, and its queued input is dropped, so a revoked session stops reaching the device even when its socket stalls.
+`seiji-sim` runs as the tenant, so its output is untrusted, like any file a tenant writes. The daemon reads only its framed messages, at most 4 MiB each, and ends the stream on anything else; the shared buffer of a lease holds at most 32 of them. A `format` must have an `avc1.` codec of six hex digits, sizes of 2–8192 and a base64 record of at most 4 KiB. Frames go only to the viewers of that lease, who see that screen anyway; the browser's own H.264 decoder parses them, as it parses any video. The helper's stderr goes, line by line, only to the viewer trace while it is on: each line cut at 1000 bytes, control characters dropped, a JSON string in a file only an admin downloads; lines that come faster than the daemon takes them are dropped, never queued. A page that reads nothing for 5 s is closed, and its queued input is dropped, so a revoked session stops reaching the device even when its socket stalls.
 
 ### WebRTC
 
@@ -321,7 +321,7 @@ The page and its assets (`/view/assets/viewer.js`, `/view/assets/viewer.css`, an
 
 No inline script runs, and no other site can frame the page.
 
-The diagnosis (a developer tool) adds two messages to a session with control. `diag_open` opens one fixed URL on the device, the probe page on this server's loopback port: the page gives no part of it, and it goes through `Runner` as the user's account like any `open_url`. `diag_report` keeps the page's report in memory, at most 20 of them, for `GET /v1/admin/viewer/diag`, which only an admin reads. A report holds what the page measured of its own run; the probe shows nothing but its own counters.
+The diagnosis (a developer tool) adds two messages to a session with control. `diag_open` opens one fixed URL on the device, the probe page on this server's loopback port: the page gives no part of it, and it goes through `Runner` as the user's account like any `open_url`. `diag_report` appends the page's report to `<dataDir>/viewer-diag.jsonl` (mode `600`, at most 16 MiB) for `GET /v1/admin/viewer/diag`, which only an admin reads. A report holds what the page measured of its own run, and the browser's user agent; the probe shows nothing but its own counters.
 
 ### What the viewer does not give
 

@@ -2,10 +2,23 @@
 
 import Foundation
 
-let debugEnabled = ProcessInfo.processInfo.environment["SEIJI_SIM_DEBUG"] == "1"
+/// Debug lines on stderr: from `SEIJI_SIM_DEBUG=1`, or while the daemon asks for them (`debug`
+/// command, while the viewer trace is on). They carry timings and states only: no touch
+/// points, keys or text, since the daemon writes them to the viewer trace.
+private let debugFlag = NSLock()
+private var debugOn = ProcessInfo.processInfo.environment["SEIJI_SIM_DEBUG"] == "1"
+
+func setDebug(_ on: Bool) {
+    debugFlag.lock()
+    debugOn = on
+    debugFlag.unlock()
+}
 
 func debugLog(_ message: @autoclosure () -> String) {
-    guard debugEnabled else { return }
+    debugFlag.lock()
+    let on = debugOn
+    debugFlag.unlock()
+    guard on else { return }
     FileHandle.standardError.write(Data("seiji-sim[debug]: \(message())\n".utf8))
 }
 

@@ -439,16 +439,23 @@
     };
     geo = null;
     phase("open");
-    const id = 990000 + Math.floor(Math.random() * 9999);
-    const opened = new Promise((resolve) => (rec.waiting = { id, resolve }));
-    V.send({ t: "diag_open", id });
-    const err = await Promise.race([opened, sleep(30000).then(() => "the device did not open the probe page in 30 s")]);
-    rec.waiting = null;
-    if (err) throw new Error(err);
+    // Safari's first launch on a new device shows its start page and may never load the probe,
+    // or shows it without animating: the next open does. The probe is up once 20 frames show
+    // 20 different animation frames.
     const read = () => rec.frames.filter((f) => f.taps !== undefined);
-    if (!(await waitFor(() => read().length >= 20, 20000))) {
-      const why = rec.frames.slice(-5).map((f) => f.bad || (f.unread ? "unread" : "pending")).join(", ") || "no frames";
-      throw new Error(`the probe page did not show in the video (${why})`);
+    const live = () => new Set(read().map((f) => f.raf)).size >= 20;
+    for (let attempt = 1; ; attempt++) {
+      const id = 990000 + Math.floor(Math.random() * 9999);
+      const opened = new Promise((resolve) => (rec.waiting = { id, resolve }));
+      V.send({ t: "diag_open", id });
+      const err = await Promise.race([opened, sleep(30000).then(() => "the device did not open the probe page in 30 s")]);
+      rec.waiting = null;
+      if (err) throw new Error(err);
+      if (await waitFor(live, 10000)) break;
+      if (attempt === 3) {
+        const why = rec.frames.slice(-5).map((f) => f.bad || (f.unread ? "unread" : "pending")).join(", ") || "no frames";
+        throw new Error(`the probe page did not show in the video (${why})`);
+      }
     }
     rec.baseFrames = [];
     await sleep(1000);

@@ -284,6 +284,14 @@ impl Devices for FakeDevices {
                         events.send(frame(n, true)).await?;
                         n += 1;
                     }
+                    // Like `seiji-sim`: debug lines on stderr once asked for.
+                    Some(ScreenCommand::Debug(on)) => {
+                        self.note(format!("debug {on}"));
+                        if on {
+                            let line = "seiji-sim[debug]: encoder busy: 3 frames in flight for 1000.0 ms";
+                            events.send(ScreenEvent::Log(line.into())).await?;
+                        }
+                    }
                     Some(ScreenCommand::Touch { phase, x, y, edge }) => self.note(format!(
                         "touch {} {x:.2},{y:.2}{}",
                         serde_json::to_value(phase)?.as_str().unwrap_or("?"),

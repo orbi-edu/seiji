@@ -93,7 +93,13 @@ pub enum ScreenEvent {
     Frame(VideoFrame),
     /// A non-fatal problem the helper reported (a bad command, an input it could not send).
     Warning(String),
+    /// One line the helper wrote to stderr, at most `MAX_LOG_LINE` bytes, control characters
+    /// removed. Untrusted: it goes only to the viewer trace.
+    Log(String),
 }
+
+/// The longest helper stderr line kept; the rest of it is cut.
+pub const MAX_LOG_LINE: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +146,8 @@ pub enum ScreenCommand {
     },
     /// Make the next frame a keyframe, now.
     Keyframe,
+    /// Turn the helper's debug lines on stderr on or off.
+    Debug(bool),
     Encode(StreamOpts),
     /// Answered once every command before it is with the helper, so input that does not go
     /// through the helper (AXe typing) comes after it.
@@ -160,6 +168,7 @@ impl ScreenCommand {
             ScreenCommand::Key { usage, down } => serde_json::json!({ "key": usage, "down": down }),
             ScreenCommand::Button { button, down } => serde_json::json!({ "button": button, "down": down }),
             ScreenCommand::Keyframe => serde_json::json!({ "keyframe": true }),
+            ScreenCommand::Debug(on) => serde_json::json!({ "debug": on }),
             ScreenCommand::Encode(o) => {
                 serde_json::json!({ "encode": { "fps": o.fps, "scale": o.scale, "bitrate": o.bitrate } })
             }
@@ -473,6 +482,12 @@ fn parse_format(payload: &[u8]) -> Result<ScreenFormat> {
         bail!("format has a bad description");
     }
     Ok(ScreenFormat { codec: codec.to_string(), width, height, description: description.to_string() })
+}
+
+/// One stderr line of the helper as text: invalid UTF-8 replaced, control characters dropped,
+/// trimmed. The helper is untrusted; this keeps what it writes to one line of the trace.
+fn log_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string()
 }
 
 /// One helper message as an event; `None` for a status the daemon does not use.
@@ -953,16 +968,30 @@ impl Devices for HostDevices {
         self.ios_only(ctx, "the screen viewer")?;
         let spec = ios::sim_session(&self.config.viewer.sim_bin, ctx.device_id()?, &opts);
         let (mut job, mut stdin, mut stdout, mut stderr) = self.runner.spawn_duplex(&ctx.account, spec)?;
-        // The last of stderr, for the error when the helper ends on its own.
+        // Each line goes to the hub (for the viewer trace); the last of it is kept for the error
+        // when the helper ends on its own.
+        let lines = events.clone();
         let stderr = tokio::spawn(async move {
-            let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+            let (mut tail_buf, mut line, mut chunk) = (Vec::new(), Vec::new(), [0u8; 4096]);
             while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > 8192 {
-                    buf.drain(..buf.len() - 4096);
+                tail_buf.extend_from_slice(&chunk[..n]);
+                if tail_buf.len() > 8192 {
+                    tail_buf.drain(..tail_buf.len() - 4096);
+                }
+                for &b in &chunk[..n] {
+                    if b == b'\n' {
+                        let text = log_line(&line);
+                        line.clear();
+                        // A full channel drops the line rather than hold the helper back.
+                        if !text.is_empty() {
+                            let _ = lines.try_send(ScreenEvent::Log(text));
+                        }
+                    } else if line.len() < MAX_LOG_LINE {
+                        line.push(b);
+                    }
                 }
             }
-            String::from_utf8_lossy(&buf).trim().to_string()
+            String::from_utf8_lossy(&tail_buf).trim().to_string()
         });
         let write = async {
             while let Some(cmd) = commands.recv().await {
@@ -1070,5 +1099,12 @@ mod tests {
             parse_message(MSG_STATUS, br#"{"error":"bad line"}"#.to_vec()),
             Ok(Some(ScreenEvent::Warning(w))) if w == "bad line"
         ));
+    }
+
+    #[test]
+    fn helper_stderr_lines_reach_the_trace_as_plain_text() {
+        assert_eq!(log_line(b"  seiji-sim[debug]: \x1b[31mred\x07 \r"), "seiji-sim[debug]: [31mred");
+        assert_eq!(log_line(&[0xff, b'o', b'k']), "\u{fffd}ok");
+        assert_eq!(log_line(b"\t \r"), "");
     }
 }
