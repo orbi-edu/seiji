@@ -315,6 +315,7 @@
       case "server_stats":
         serverStages = { server: msg.server, input: msg.input, lock: msg.lock, pace: msg.pace, text: msg.text };
         tracing = msg.trace === true;
+        $("rec").hidden = msg.record !== true;
         if (!tracing) traced = { frames: [], inputs: [] };
         break;
       case "applied":

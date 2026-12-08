@@ -300,7 +300,18 @@ A session ends at `viewer.sessionHours` or with its lease, whichever comes first
 
 ### The stream
 
-`seiji-sim` runs as the tenant, so its output is untrusted, like any file a tenant writes. The daemon reads only its framed messages, at most 4 MiB each, and ends the stream on anything else; the shared buffer of a lease holds at most 32 of them. A `format` must have an `avc1.` codec of six hex digits, sizes of 2–8192 and a base64 record of at most 4 KiB. Frames go only to the viewers of that lease, who see that screen anyway; the browser's own H.264 decoder parses them, as it parses any video. The helper's stderr goes, line by line, only to the viewer trace while it is on: each line cut at 1000 bytes, control characters dropped, a JSON string in a file only an admin downloads; lines that come faster than the daemon takes them are dropped, never queued. A page that reads nothing for 5 s is closed, and its queued input is dropped, so a revoked session stops reaching the device even when its socket stalls.
+`seiji-sim` runs as the tenant, so its output is untrusted, like any file a tenant writes. The daemon reads only its framed messages, at most 4 MiB each, and ends the stream on anything else; the shared buffer of a lease holds at most 32 of them. A `format` must have an `avc1.` codec of six hex digits, sizes of 2–8192 and a base64 record of at most 4 KiB. Frames go only to the viewers of that lease, who see that screen anyway, and to its session recording while recordings are on; the browser's own H.264 decoder parses them, as it parses any video, and the recording copies them into an MP4 file without parsing more than their length prefixes. The helper's stderr goes, line by line, only to the viewer trace and the session recording while they are on: each line cut at 1000 bytes, control characters dropped, a JSON string in a file only an admin downloads; lines that come faster than the daemon takes them are dropped, never queued. A page that reads nothing for 5 s is closed, and its queued input is dropped, so a revoked session stops reaching the device even when its socket stalls.
+
+### Session recordings
+
+[Session recordings](mcp.md#session-recordings) are off by default; an admin turns them on (`viewer.recording.enabled`, or `PUT /v1/admin/viewer`).
+
+- **What they hold.** The screen of every watched lease, as its viewers saw it, and where every touch was. Like the stream, the video shows whatever the app shows. They never hold typed or pasted text or key codes: an input keeps its kind, its times and, for a touch, its point.
+- **Who reads them.** Only an admin, through `GET /v1/admin/recordings/…`, which serves a fixed set of file names (`video-N.mp4`, `events.jsonl`, `spans.jsonl`, `app.log`, `meta.json`) from a directory named by a checked id (`rec_` and 12 hex digits). On disk they are `<dataDir>/recordings/<id>/`, mode `0700`, files `0600`, owned by the daemon account.
+- **Who is told.** Every page of a recorded lease shows **● Recording** in its status bar. An agent that drives the device through MCP sees no sign.
+- **The app's log.** The daemon reads it with `get_logs`'s command (`simctl spawn … log show`, through `Runner` as the user's account) once a minute, without the lease's op lock: it only reads, and holding the lock would stall the viewers' input.
+- **Spans leave the host only on purpose.** With `viewer.recording.otlpEndpoint` set, the spans (inputs with their touch points, stalls, the lease, its user and model) go to that collector, over HTTPS when the URL says so. Point it only at a collector you trust with them.
+- **They are bounded.** `viewer.recording.maxBytes` caps them all; the reaper deletes each one `viewer.recording.retentionHours` after it ended.
 
 ### WebRTC
 
@@ -328,7 +339,7 @@ The diagnosis (a developer tool) adds two messages to a session with control. `d
 - **No `Secure` cookie over plain HTTP.** Without an `https://` `listen.publicUrl`, the cookie lacks `Secure`, and the browser sends it over plain HTTP too.
 - **A person with control acts as the user.** Taps and typing reach the user's device and app like the agent's own steps. They are not recorded as a run. Share view-only links unless the person must drive.
 - **An admin sees every device.** An admin can watch any user's screen, and with `control: true` drive it as that user. The user is not told. Only the log line records it. Keep `adminUsers` short.
-- **The stream is the screen.** Whatever the simulator shows, passwords in plain fields included, reaches every viewer.
+- **The stream is the screen.** Whatever the simulator shows, passwords in plain fields included, reaches every viewer, and a session recording while recordings are on.
 
 ## Tunnels (`seiji forward`)
 

@@ -1448,3 +1448,99 @@ async fn the_trace_carries_the_helpers_debug_lines_while_it_is_on() {
     set_viewer(&env, &alice, json!({"trace": false})).await;
     logged(&env, "debug false").await;
 }
+
+#[tokio::test]
+async fn an_admin_records_a_session_with_its_video_spans_and_touch_positions() {
+    let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
+    let (alice, lease) = device(&env, "alice").await;
+    let bob = add_user(&env, "bob", QUOTA);
+    assert_eq!(set_viewer(&env, &bob, json!({"record": true})).await.status(), 403);
+    let on: Value = set_viewer(&env, &alice, json!({"record": true})).await.json().await.unwrap();
+    assert_eq!(on["settings"]["record"], true, "{on}");
+
+    let mut ws = open(&env, &alice, &lease, true).await.ws().await;
+    format(&mut ws).await;
+    // The page learns that it is recorded (it shows so), and reports what it showed.
+    within("server_stats", async { while text(&mut ws).await["record"] != true {} }).await;
+    send(&mut ws, json!({"t": "touch", "phase": "down", "x": 0.123, "y": 0.456, "ts": 10.0})).await;
+    send(&mut ws, json!({"t": "touch", "phase": "up", "x": 0.123, "y": 0.456, "ts": 30.0})).await;
+    send(&mut ws, json!({"t": "type", "id": 1, "text": "hunter2"})).await;
+    within("done", async { while text(&mut ws).await["t"] != "done" {} }).await;
+    let report = json!({"t": "trace", "offset_ms": 0.0, "inputs": [[10.0, 1000.0, 1_000_000, 1050.0]]});
+    send(&mut ws, report).await;
+
+    let list = |token: String| {
+        let url = format!("{}/v1/admin/recordings", env.url);
+        async move { http().get(url).bearer_auth(token).send().await.unwrap() }
+    };
+    assert_eq!(list(bob.clone()).await.status(), 403);
+    // A live recording's summary already counts the input the page answered.
+    within("answered input", async {
+        loop {
+            let v: Value = list(alice.clone()).await.json().await.unwrap();
+            if v["recordings"][0]["summary"]["inputs"]["down"]["answered"] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    // The last viewer leaves: the recording ends.
+    drop(ws);
+    let rec = within("recording", async {
+        loop {
+            let v: Value = list(alice.clone()).await.json().await.unwrap();
+            if let Some(r) = v["recordings"].as_array().unwrap().first().filter(|r| !r["ended_ms"].is_null()) {
+                return r.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!((rec["lease_id"].as_str(), rec["user"].as_str()), (Some(lease.as_str()), Some("alice")), "{rec}");
+    assert_eq!(rec["end_reason"], "viewers_left", "{rec}");
+    let id = rec["id"].as_str().unwrap();
+    let file = |name: &str| {
+        let url = format!("{}/v1/admin/recordings/{id}/{name}", env.url);
+        let token = alice.clone();
+        async move { http().get(url).bearer_auth(token).send().await.unwrap() }
+    };
+
+    let video = file("video-1.mp4").await;
+    assert_eq!(video.headers()["content-type"], "video/mp4");
+    let video = video.bytes().await.unwrap();
+    assert_eq!(&video[4..8], b"ftyp", "an MP4 file");
+    let events = file("events.jsonl").await.text().await.unwrap();
+    let down = events.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|l| l["kind"] == "down");
+    assert_eq!(down.map(|d| (d["x"].clone(), d["y"].clone())), Some((json!(0.123), json!(0.456))), "{events}");
+    let spans = file("spans.jsonl").await.text().await.unwrap();
+    assert!(!events.contains("hunter2") && !spans.contains("hunter2"), "no typed text");
+    let spans: Vec<Value> = spans
+        .lines()
+        .flat_map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            v["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap().clone()
+        })
+        .collect();
+    let answered = |name: &str| {
+        let s = spans.iter().find(|s| s["name"] == name).unwrap_or_else(|| panic!("no {name}: {spans:?}"));
+        s["attributes"].as_array().unwrap().iter().find(|a| a["key"] == "seiji.input.answered").unwrap()["value"]
+            ["boolValue"]
+            .clone()
+    };
+    assert_eq!(answered("input down"), true);
+    assert_eq!(answered("input up"), false, "the screen never answered it");
+    let meta: Value = http()
+        .get(format!("{}/v1/admin/recordings/{id}", env.url))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(meta["summary"]["inputs"]["down"]["total_ms_p50"], 50.0, "{meta}");
+    assert_eq!(meta["summary"]["unanswered_count"], 1, "{meta}");
+    assert_eq!(file("../seiji.db").await.status(), 404);
+    assert_eq!(file("meta.json.tmp").await.status(), 404);
+}

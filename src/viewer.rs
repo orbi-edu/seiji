@@ -11,9 +11,12 @@
 //! screen as H.264 for all its viewers and takes their touches and keys over one persistent HID
 //! connection; it stops when the last viewer leaves or the lease ends. With `viewer.webrtc` on, a
 //! page can take the stream and send its input over WebRTC instead (`rtc`), and keeps the
-//! WebSocket for the rest.
+//! WebSocket for the rest. With session recordings on, every hub records its stream and what its
+//! viewers do (`recording`).
 
+mod mp4;
 mod pipeline;
+mod recording;
 mod rtc;
 mod trace;
 
@@ -251,6 +254,10 @@ struct Hub {
     /// A keyframe asked for inside `KEYFRAME_GAP`, or when the helper was not there to take it.
     pending: AtomicBool,
     stats: StreamStats,
+    /// The recording of this stretch of watching, while recordings are on.
+    recorder: StdMutex<Option<Arc<recording::Recorder>>>,
+    /// A recording could not start: not tried again for this hub.
+    record_failed: AtomicBool,
 }
 
 impl Hub {
@@ -274,7 +281,13 @@ impl Hub {
                 frame_bytes: AtomicU64::new(0),
                 last_frame_at_ms: AtomicI64::new(0),
             },
+            recorder: StdMutex::new(None),
+            record_failed: AtomicBool::new(false),
         }
+    }
+
+    fn recorder(&self) -> Option<Arc<recording::Recorder>> {
+        self.recorder.lock().expect("recorder mutex").clone()
     }
 
     /// Hands a command to the helper; `false` when no helper runs (it is restarting) or its
@@ -402,19 +415,30 @@ impl Hub {
         self.send(ScreenCommand::Encode(opts));
     }
 
-    fn on_event(&self, event: ScreenEvent, lease_id: &str, trace: &trace::Trace) {
+    fn on_event(&self, event: ScreenEvent, lease_id: &str, viewers: &Viewers) {
+        let rec = self.recorder();
         match event {
             ScreenEvent::Ready => {
                 tracing::debug!(lease = %lease_id, "screen helper ready");
-                // A helper that starts while the trace is on writes its debug lines to it too.
-                if trace.on() {
+                // A helper that starts while the trace or a recording is on writes its debug lines too.
+                if viewers.trace.on() || rec.is_some() {
                     self.send(ScreenCommand::Debug(true));
                 }
             }
-            ScreenEvent::Warning(w) => tracing::warn!(lease = %lease_id, "seiji-sim: {w}"),
-            ScreenEvent::Log(line) => trace
-                .write(|| serde_json::json!({ "ev": "helper", "lease": lease_id, "at_us": now_us(), "line": line })),
+            ScreenEvent::Warning(w) => {
+                tracing::warn!(lease = %lease_id, "seiji-sim: {w}");
+                if let Some(r) = &rec {
+                    r.event(&serde_json::json!({ "ev": "warning", "lease": lease_id, "at_us": now_us(), "line": w }));
+                }
+            }
+            ScreenEvent::Log(line) => viewers.note(
+                rec.as_deref(),
+                || serde_json::json!({ "ev": "helper", "lease": lease_id, "at_us": now_us(), "line": line }),
+            ),
             ScreenEvent::Format(f) => {
+                if let Some(r) = &rec {
+                    r.format(&f.description, f.width, f.height);
+                }
                 let text: Arc<str> = format_message(&f).into();
                 *self.format.lock().expect("format mutex") = Some(text.clone());
                 let _ = self.video.send(Video::Format(text));
@@ -424,7 +448,12 @@ impl Hub {
                 self.stats.frame_bytes.fetch_add(f.data.len() as u64, Ordering::Relaxed);
                 self.stats.last_frame_at_ms.store(f.captured_us / 1000, Ordering::Relaxed);
                 let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) as u32;
-                let _ = self.video.send(Video::Frame(Arc::new(frame_message(seq, &f, now_us()))));
+                let received_us = now_us();
+                if let Some(r) = &rec {
+                    let encoded_us = f.encoded_us.unwrap_or(f.captured_us);
+                    r.made(seq, f.key, &f.data, f.captured_us, encoded_us, received_us);
+                }
+                let _ = self.video.send(Video::Frame(Arc::new(frame_message(seq, &f, received_us))));
             }
         }
     }
@@ -488,6 +517,8 @@ pub struct Viewers {
     fps: AtomicU8,
     /// The viewer trace, off until an admin turns it on.
     trace: trace::Trace,
+    /// Session recordings (`/v1/admin/recordings`).
+    pub recordings: recording::Recordings,
     /// Where diagnosis reports go (`/v1/admin/viewer/diag`); the lock keeps appends whole.
     diag_file: StdMutex<std::path::PathBuf>,
 }
@@ -499,6 +530,8 @@ pub struct ViewerSettings {
     pub webrtc: bool,
     /// The viewer trace is on.
     pub trace: bool,
+    /// Session recordings are on.
+    pub record: bool,
     /// The frame rate of every stream.
     pub fps: u8,
 }
@@ -513,6 +546,7 @@ impl Viewers {
             webrtc: AtomicBool::new(cfg.webrtc.enabled),
             fps: AtomicU8::new(cfg.fps),
             trace: trace::Trace::new(data_dir.join("viewer-trace.jsonl")),
+            recordings: recording::Recordings::new(&cfg.recording, data_dir),
             diag_file: StdMutex::new(data_dir.join("viewer-diag.jsonl")),
         }
     }
@@ -528,6 +562,7 @@ impl Viewers {
             pace_max_ms: self.pace_max_ms.load(Ordering::Relaxed),
             webrtc: self.webrtc.load(Ordering::Relaxed),
             trace: self.trace.on(),
+            record: self.recordings.on(),
             fps: self.fps.load(Ordering::Relaxed),
         }
     }
@@ -555,7 +590,8 @@ impl Viewers {
     }
 
     /// Turns the viewer trace on, as a new file in place of the last one, or off. Every
-    /// running helper writes its debug lines while it is on, and they go to the trace.
+    /// running helper writes its debug lines while it is on (or its lease records), and they go
+    /// to the trace.
     pub fn set_trace(&self, on: bool) -> std::io::Result<()> {
         if on {
             self.trace.start()?;
@@ -563,9 +599,22 @@ impl Viewers {
             self.trace.stop();
         }
         for hub in self.hubs.lock().expect("hubs mutex").values() {
-            hub.send(ScreenCommand::Debug(on));
+            hub.send(ScreenCommand::Debug(on || hub.recorder().is_some()));
         }
         Ok(())
+    }
+
+    /// Writes the line `event` builds to the trace, if it is on, and to `rec`; builds nothing
+    /// when neither takes it.
+    fn note(&self, rec: Option<&recording::Recorder>, event: impl FnOnce() -> serde_json::Value) {
+        if !self.trace.on() && rec.is_none() {
+            return;
+        }
+        let v = event();
+        if let Some(r) = rec {
+            r.event(&v);
+        }
+        self.trace.write(|| v);
     }
 
     /// Appends a page's diagnosis report, with when it came, to `<dataDir>/viewer-diag.jsonl`
@@ -896,7 +945,8 @@ impl Drop for Joined {
 fn join(
     pool: &Arc<Pool>,
     ctx: &DeviceCtx,
-    rt: &LeaseRuntime,
+    rt: &Arc<LeaseRuntime>,
+    user: &str,
 ) -> Result<(Joined, broadcast::Receiver<Video>), ViewError> {
     let max = pool.config.viewer.max_viewers_per_lease;
     let mut hubs = pool.viewers.hubs.lock().expect("hubs mutex");
@@ -917,16 +967,17 @@ fn join(
     let rx = hub.video.subscribe();
     hubs.insert(ctx.lease_id.clone(), hub.clone());
     drop(hubs);
-    tokio::spawn(run_hub(pool.clone(), ctx.clone(), hub.clone()));
+    tokio::spawn(run_hub(pool.clone(), ctx.clone(), rt.clone(), user.to_string(), hub.clone()));
     Ok((Joined { pool: pool.clone(), lease_id: ctx.lease_id.clone(), hub }, rx))
 }
 
 /// Runs the helper while anyone watches (again 1 s after it ends), keeps the lease from idling
-/// out, adapts the bitrate and logs stats.
-async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, hub: Arc<Hub>) {
+/// out, adapts the bitrate, logs stats, and records while recordings are on.
+async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, rt: Arc<LeaseRuntime>, user: String, hub: Arc<Hub>) {
     let lease_id = ctx.lease_id.clone();
     let ticker = {
-        let (hub, store, lease_id) = (hub.clone(), pool.store.clone(), lease_id.clone());
+        let (pool, ctx, rt, hub, lease_id) = (pool.clone(), ctx.clone(), rt.clone(), hub.clone(), lease_id.clone());
+        let store = pool.store.clone();
         tokio::spawn(async move {
             let mut touch = tokio::time::interval(TOUCH_EVERY);
             let mut log = tokio::time::interval(STATS_LOG_EVERY);
@@ -941,7 +992,10 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, hub: Arc<Hub>) {
                     }
                     // The first tick is at once: the start of watching counts too.
                     _ = touch.tick() => { let _ = store.touch_lease(&lease_id, now()); }
-                    _ = rate.tick() => hub.recover(),
+                    _ = rate.tick() => {
+                        hub.recover();
+                        sync_recording(&pool, &ctx, &rt, &user, &hub);
+                    }
                     _ = keyframes.tick() => hub.flush_keyframe(),
                     _ = log.tick() => {
                         let st = &hub.stats;
@@ -968,7 +1022,7 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, hub: Arc<Hub>) {
         *hub.commands.lock().expect("commands mutex") = Some(cmd_tx);
         let pump = async {
             while let Some(event) = ev_rx.recv().await {
-                hub.on_event(event, &lease_id, &pool.viewers.trace);
+                hub.on_event(event, &lease_id, &pool.viewers);
             }
         };
         let (result, ()) = tokio::join!(pool.devices.screen(&ctx, hub.opts(), cmd_rx, ev_tx, &hub.cancel), pump);
@@ -982,10 +1036,111 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, hub: Arc<Hub>) {
         }
     }
     ticker.abort();
-    let mut hubs = pool.viewers.hubs.lock().expect("hubs mutex");
-    if hubs.get(&lease_id).is_some_and(|h| Arc::ptr_eq(h, &hub)) {
-        hubs.remove(&lease_id);
+    {
+        let mut hubs = pool.viewers.hubs.lock().expect("hubs mutex");
+        if hubs.get(&lease_id).is_some_and(|h| Arc::ptr_eq(h, &hub)) {
+            hubs.remove(&lease_id);
+        }
     }
+    let rec = hub.recorder.lock().expect("recorder mutex").take();
+    if let Some(rec) = rec {
+        let reason = if rt.cancel.is_cancelled() { "lease_ended" } else { "viewers_left" };
+        end_recording(pool, ctx, rt, rec, reason).await;
+    }
+}
+
+/// How often a recording takes the app's new log lines, and how far back each look goes.
+const APP_LOG_EVERY: Duration = Duration::from_secs(60);
+const APP_LOG_LAST: u64 = 75;
+/// The longest one look at the log may take.
+const APP_LOG_WAIT: Duration = Duration::from_secs(20);
+
+/// Every second: starts the hub's recording once recordings are on, ends it once they are off.
+fn sync_recording(pool: &Arc<Pool>, ctx: &DeviceCtx, rt: &Arc<LeaseRuntime>, user: &str, hub: &Hub) {
+    let on = pool.viewers.recordings.on();
+    match hub.recorder() {
+        None if on && !hub.record_failed.load(Ordering::Relaxed) => {
+            let model = pool.config.ios.as_ref().and_then(|i| i.models.get(&ctx.model));
+            let info = recording::Info {
+                lease: ctx.lease_id.clone(),
+                user: user.to_string(),
+                platform: ctx.platform.as_str().to_string(),
+                model: ctx.model.clone(),
+                runtime: model.map(|m| m.runtime.clone()),
+            };
+            let rec = match pool.viewers.recordings.start(info) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    hub.record_failed.store(true, Ordering::Relaxed);
+                    tracing::warn!(lease = %ctx.lease_id, "cannot start a recording: {e}");
+                    return;
+                }
+            };
+            tracing::info!(lease = %ctx.lease_id, recording = %rec.id, "recording started");
+            // Set before the format is read: a format that comes meanwhile reaches it either way.
+            *hub.recorder.lock().expect("recorder mutex") = Some(rec.clone());
+            let format = hub.format.lock().expect("format mutex").clone();
+            if let Some(v) = format.and_then(|f| serde_json::from_str::<serde_json::Value>(&f).ok()) {
+                let dim = |k: &str| v[k].as_u64().unwrap_or(0) as u32;
+                rec.format(v["description"].as_str().unwrap_or_default(), dim("width"), dim("height"));
+            }
+            hub.send(ScreenCommand::Debug(true));
+            // The video starts at a keyframe.
+            hub.keyframe(true);
+            if ctx.platform == Platform::Ios {
+                tokio::spawn(collect_app_log(pool.clone(), ctx.clone(), rt.clone(), rec));
+            }
+        }
+        Some(rec) if !on => {
+            *hub.recorder.lock().expect("recorder mutex") = None;
+            hub.send(ScreenCommand::Debug(pool.viewers.trace.on()));
+            tokio::spawn(end_recording(pool.clone(), ctx.clone(), rt.clone(), rec, "turned_off"));
+        }
+        Some(rec) => rec.tick(),
+        None => {}
+    }
+}
+
+async fn collect_app_log(pool: Arc<Pool>, ctx: DeviceCtx, rt: Arc<LeaseRuntime>, rec: Arc<recording::Recorder>) {
+    let mut every = tokio::time::interval(APP_LOG_EVERY);
+    every.tick().await;
+    loop {
+        tokio::select! {
+            _ = rec.stop.cancelled() => return,
+            _ = every.tick() => fetch_app_log(&pool, &ctx, &rt, &rec, APP_LOG_LAST).await,
+        }
+    }
+}
+
+/// The installed app's log lines of the last `last_seconds`, into the recording. It reads the
+/// log only, so it does not take the op lock: holding it would stall the viewers' input.
+async fn fetch_app_log(pool: &Pool, ctx: &DeviceCtx, rt: &LeaseRuntime, rec: &recording::Recorder, last_seconds: u64) {
+    let app = rt.app.lock().expect("app mutex").clone();
+    let Some(app) = app else { return };
+    let Some(bundle_id) = app.bundle_id.as_deref() else { return };
+    let predicate = crate::ios::app_log_predicate(bundle_id, app.executable.as_deref());
+    let op = DeviceOp::LogShow { last_seconds, predicate: Some(predicate) };
+    match tokio::time::timeout(APP_LOG_WAIT, pool.devices.device_op(ctx, &op)).await {
+        Ok(Ok(text)) => rec.app_log(&text),
+        Ok(Err(e)) => tracing::debug!(recording = %rec.id, "cannot read the app's log: {e:#}"),
+        Err(_) => tracing::debug!(recording = %rec.id, "reading the app's log timed out"),
+    }
+}
+
+/// Takes the app's last log lines, then ends the recording.
+async fn end_recording(
+    pool: Arc<Pool>,
+    ctx: DeviceCtx,
+    rt: Arc<LeaseRuntime>,
+    rec: Arc<recording::Recorder>,
+    reason: &'static str,
+) {
+    if ctx.platform == Platform::Ios && !rec.ended() {
+        let last = (rec.elapsed_s() + 5).clamp(1, APP_LOG_LAST);
+        fetch_app_log(&pool, &ctx, &rt, &rec, last).await;
+    }
+    pool.viewers.recordings.end(&rec, reason);
+    tracing::info!(lease = %ctx.lease_id, recording = %rec.id, reason, "recording ended");
 }
 
 // ---- a viewer's WebSocket ----
@@ -1091,6 +1246,14 @@ impl ClientMsg {
     /// down or up, a key, a button. Moves are left out: there are too many.
     fn timed(&self) -> Option<f64> {
         if matches!(self, ClientMsg::Touch { phase: TouchPhase::Move, .. }) { None } else { self.page_ts() }
+    }
+
+    /// Where a touch is, for a recording (the trace leaves it out).
+    fn point(&self) -> Option<(f64, f64)> {
+        match self {
+            ClientMsg::Touch { x, y, .. } => Some((*x, *y)),
+            _ => None,
+        }
     }
 
     /// What kind of input it is, for the trace: no coordinates, keys or text.
@@ -1304,6 +1467,9 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
     let mut to_log = tokio::time::interval(PIPELINE_TO_LOG);
     to_log.tick().await;
     let viewer = &live.sid[..6];
+    if let Some(r) = hub.recorder() {
+        r.viewer_joined(viewer, live.control);
+    }
     while close.is_none() {
         tokio::select! {
             v = video.recv() => match v {
@@ -1331,7 +1497,7 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
                         let ms = (written_us - f.received_us) as f64 / 1000.0;
                         pipe.lock().expect("pipeline mutex").server.push(ms);
                     }
-                    live.pool.viewers.trace.write(|| {
+                    live.pool.viewers.note(hub.recorder().as_deref(), || {
                         let at = |i: usize| f.message.get(i..i + 8).map(|b| i64::from_be_bytes(b.try_into().expect("8 bytes")));
                         serde_json::json!({
                             "ev": "frame", "lease": live.ctx.lease_id, "viewer": viewer, "seq": f.seq, "key": f.key,
@@ -1375,7 +1541,12 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
                 }
                 Some(Ctl::Decoder { hold }) => flow.hold = usize::from(hold.min(MAX_HOLD)),
                 Some(Ctl::Report(r)) => pipe.lock().expect("pipeline mutex").page = Some(*r),
-                Some(Ctl::Trace(t)) => t.write(&live.pool.viewers.trace, &live.ctx.lease_id, viewer),
+                Some(Ctl::Trace(t)) => {
+                    let rec = hub.recorder();
+                    for line in t.lines(&live.ctx.lease_id, viewer) {
+                        live.pool.viewers.note(rec.as_deref(), || line);
+                    }
+                }
                 // The page closed its socket.
                 None => close = Some(None),
             },
@@ -1391,8 +1562,10 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
             }
             _ = to_page.tick() => {
                 let mut m = pipe.lock().expect("pipeline mutex").message();
-                // The page reports what it showed while the trace is on.
-                m["trace"] = live.pool.viewers.trace.on().into();
+                // The page reports what it showed while the trace or a recording is on.
+                let record = hub.recorder().is_some_and(|r| !r.ended());
+                m["trace"] = (live.pool.viewers.trace.on() || record).into();
+                m["record"] = record.into();
                 let m = text(m);
                 if !put(&mut sink, m).await {
                     close = Some(None);
@@ -1412,6 +1585,9 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
         let _ = put(&mut sink, Message::Close(Some(frame))).await;
     }
     let _ = input.await;
+    if let Some(r) = hub.recorder() {
+        r.viewer_left(viewer, live.control);
+    }
 }
 
 /// Reads the page on its own task, so input reaches the device while a video frame is still
@@ -1841,7 +2017,7 @@ async fn run_input(
             m = rx.recv() => m,
         };
         let Some((msg, read_at)) = msg else { break };
-        let (timed, page_ts, kind) = (msg.timed(), msg.page_ts(), msg.kind());
+        let (timed, page_ts, kind, point) = (msg.timed(), msg.page_ts(), msg.kind(), msg.point());
         let text_input =
             matches!(msg, ClientMsg::Type { .. } | ClientMsg::Paste { .. } | ClientMsg::PasteAndType { .. });
         let reply = input.apply(msg).await;
@@ -1863,15 +2039,27 @@ async fn run_input(
                 pipe.text.push(ms(read_at.elapsed()));
             }
         }
-        input.pool.viewers.trace.write(|| {
+        let rec = input.hub.recorder();
+        let trace = &input.pool.viewers.trace;
+        if trace.on() || rec.is_some() {
             let done_us = now_us();
             let us = |d: Duration| d.as_micros() as f64 / 1000.0;
-            serde_json::json!({
+            let v = serde_json::json!({
                 "ev": "input", "lease": input.ctx.lease_id, "viewer": input.viewer, "kind": kind, "ts": page_ts,
                 "read_us": done_us - read_at.elapsed().as_micros() as i64, "lock_ms": stamp.lock.map(us),
                 "pace_ms": stamp.pace.map(us), "sent_us": stamp.sent.map(|(_, at)| at), "done_us": done_us,
-            })
-        });
+            });
+            // The trace keeps no coordinates; a recording keeps where each touch was.
+            if let Some(r) = &rec {
+                let mut with_point = v.clone();
+                if let Some((x, y)) = point {
+                    with_point["x"] = x.into();
+                    with_point["y"] = y.into();
+                }
+                r.event(&with_point);
+            }
+            trace.write(|| v);
+        }
         // The page times the rest of the input's way to the screen from these.
         if let (Some(ts), Some((at, sent_us))) = (timed, stamp.sent) {
             let read_us = sent_us - at.duration_since(read_at).as_micros() as i64;
@@ -2064,7 +2252,7 @@ async fn ws(
     let secret = cookie(&headers).ok_or(ViewError::Unauthorized)?.to_string();
     let v = pool.check_session(&sid, &secret)?;
     let (ctx, rt) = pool.viewer_ctx(&v)?;
-    let (joined, video) = join(&pool, &ctx, &rt)?;
+    let (joined, video) = join(&pool, &ctx, &rt, &v.user.name)?;
     let live = Live { pool: pool.clone(), sid, secret, control: v.control, ctx, rt, joined };
     let mut resp = upgrade.max_message_size(MAX_CLIENT_MESSAGE).on_upgrade(move |socket| session(live, video, socket));
     no_store(resp.headers_mut());

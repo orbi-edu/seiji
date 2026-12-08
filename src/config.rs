@@ -284,6 +284,8 @@ pub struct Viewer {
     pub pace_max_ms: u32,
     /// The stream and input over WebRTC (UDP), next to the WebSocket.
     pub webrtc: Webrtc,
+    /// Session recordings: the screen, every input and frame with its stages, and the app's log.
+    pub recording: Recording,
 }
 
 impl Default for Viewer {
@@ -297,7 +299,29 @@ impl Default for Viewer {
             session_hours: 12,
             pace_max_ms: 80,
             webrtc: Webrtc::default(),
+            recording: Recording::default(),
         }
+    }
+}
+
+/// Session recordings (`<dataDir>/recordings/`). An admin turns them on and off while Seiji runs
+/// (`PUT /v1/admin/viewer`); this is the state at start.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Recording {
+    /// On at start: every viewer session is recorded.
+    pub enabled: bool,
+    /// The reaper deletes a recording this long after it ended, 1-720.
+    pub retention_hours: u64,
+    /// The most bytes all recordings may take: the recording that passes it stops there.
+    pub max_bytes: u64,
+    /// An OTLP/HTTP collector (`<url>/v1/traces`) that also gets every recording's spans.
+    pub otlp_endpoint: Option<String>,
+}
+
+impl Default for Recording {
+    fn default() -> Self {
+        Self { enabled: false, retention_hours: 72, max_bytes: 20 << 30, otlp_endpoint: None }
     }
 }
 
@@ -495,6 +519,15 @@ impl Config {
             && let Some(problem) = v.webrtc.problem()
         {
             bail!("{problem}");
+        }
+        let r = &v.recording;
+        if !(1..=720).contains(&r.retention_hours) || r.max_bytes < 64 << 20 {
+            bail!("viewer.recording: retentionHours 1-720, maxBytes at least 67108864 (64 MiB)");
+        }
+        if let Some(url) = &r.otlp_endpoint
+            && !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            bail!("viewer.recording.otlpEndpoint must start with https:// or http://");
         }
         if config.forward.max_per_lease == 0 {
             bail!("forward.maxPerLease must be > 0");
