@@ -38,6 +38,14 @@ final class Encoder {
     /// A forced keyframe is being encoded. The frames behind it are not forced too: with three
     /// frames in flight, a request (or the start) would otherwise send three in a row.
     private var keyframeInFlight = false
+    /// Reference frames to ask for, tried in order (`nil`: the encoder's own choice). Fewer
+    /// keep WebKit's decoder short, but some encoders make only keyframes with 1: after
+    /// `allKeysLimit` keyframes in a row that nobody asked for, the next session tries the next.
+    private static let referenceCounts: [Int?] = [1, 2, nil]
+    private static let allKeysLimit = 10
+    private var referenceChoice = 0
+    private var unaskedKeyframes = 0
+    private var fallBack = false
     /// Encoded frames not written (stdout backlog or over the payload limit).
     private var dropped = 0
     /// Flags, capture time and encode time before each sample.
@@ -71,18 +79,23 @@ final class Encoder {
     /// (Re)creates the session if the output size or screen changed. The next frame is then an
     /// IDR and is preceded by a new `format`.
     func configure(width: Int, height: Int, screen: (width: Int, height: Int)?) throws {
-        if session != nil, let stream, width == stream.width, height == stream.height,
+        lock.lock()
+        let fallingBack = fallBack
+        fallBack = false
+        lock.unlock()
+        if !fallingBack, session != nil, let stream, width == stream.width, height == stream.height,
            screen?.width == stream.screen?.width, screen?.height == stream.screen?.height { return }
         invalidate()
         lock.lock()
         needKeyframe = true
         keyframeTooBig = false
         keyframeInFlight = false
+        unaskedKeyframes = 0
         lock.unlock()
         generation += 1
         stream = Stream(generation: generation, width: width, height: height, screen: screen)
         session = try makeSession(width: width, height: height)
-        debugLog("encoder session \(generation): \(width)x\(height) fps=\(fps) bitrate=\(bitrate)")
+        note("encoder session \(generation): \(width)x\(height) fps=\(fps) bitrate=\(bitrate) references=\(Self.referenceCounts[referenceChoice].map(String.init) ?? "default") \(encoderName())")
     }
 
     func setBitrate(_ value: Int) {
@@ -155,6 +168,18 @@ final class Encoder {
             return
         }
         let keyframe = Self.isKeyframe(sample)
+        if keyframe && !requestedKeyframe {
+            unaskedKeyframes += 1
+            if unaskedKeyframes == Self.allKeysLimit, referenceChoice + 1 < Self.referenceCounts.count {
+                let from = Self.referenceCounts[referenceChoice].map(String.init) ?? "default"
+                referenceChoice += 1
+                let to = Self.referenceCounts[referenceChoice].map(String.init) ?? "the encoder's default"
+                fallBack = true
+                Output.shared.error("the encoder made only keyframes with \(from) reference frames; trying \(to)")
+            }
+        } else if !keyframe {
+            unaskedKeyframes = 0
+        }
         if keyframe, let format = CMSampleBufferGetFormatDescription(sample),
            let description = Self.avcC(format) {
             if stream.generation != formatGeneration || description != lastDescription {
@@ -323,10 +348,13 @@ final class Encoder {
         // each keyframe (2-4 times a delta frame) is a burst that delays the frames behind it.
         set(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 0))
         set(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 0))
-        // One reference frame. With long-term references and low-latency rate control, the SPS
-        // declared 6 (`max_num_ref_frames`), and WebKit's decoder held ~7 frames before output
-        // (120 ms at 60 fps). With 1 it holds ~2 (37 ms), and the two temporal layers stay.
-        set(session, kVTCompressionPropertyKey_ReferenceBufferCount, NSNumber(value: 1))
+        // Few reference frames. With long-term references and low-latency rate control, the
+        // SPS declared 6 (`max_num_ref_frames`), and WebKit's decoder held ~7 frames before
+        // output (120 ms at 60 fps). With 1 it holds ~2 (37 ms), and the two temporal layers
+        // stay. An encoder that makes only keyframes with it gets the next count (`referenceCounts`).
+        if let count = Self.referenceCounts[referenceChoice] {
+            set(session, kVTCompressionPropertyKey_ReferenceBufferCount, NSNumber(value: count))
+        }
         // Two temporal layers: every other frame is one nothing refers to, so the daemon can skip
         // it for a viewer that falls behind and go on without a keyframe.
         set(session, kVTCompressionPropertyKey_BaseLayerFrameRateFraction, NSNumber(value: 0.5))
@@ -343,6 +371,19 @@ final class Encoder {
     /// there is none.
     private func dataRateLimits() -> CFArray {
         [NSNumber(value: Double(bitrate) * 1.5 / 8), NSNumber(value: 1)] as CFArray
+    }
+
+    /// Which encoder the session uses, for the debug lines.
+    private func encoderName() -> String {
+        guard let session else { return "" }
+        func copy(_ key: CFString) -> CFTypeRef? {
+            var value: CFTypeRef?
+            _ = withUnsafeMutablePointer(to: &value) { VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: $0) }
+            return value
+        }
+        let id = copy(kVTCompressionPropertyKey_EncoderID) as? String
+        let hardware = copy(kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) as? Bool
+        return "encoder=\(id ?? "?") hardware=\(hardware.map(String.init) ?? "?")"
     }
 
     @discardableResult

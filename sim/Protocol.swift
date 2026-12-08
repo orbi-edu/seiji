@@ -22,6 +22,12 @@ func debugLog(_ message: @autoclosure () -> String) {
     FileHandle.standardError.write(Data("seiji-sim[debug]: \(message())\n".utf8))
 }
 
+/// A line on stderr whether or not debug is on, for what happens once per session: the daemon
+/// writes it to the viewer trace while that is on, and keeps the last of stderr for errors.
+func note(_ message: String) {
+    FileHandle.standardError.write(Data("seiji-sim: \(message)\n".utf8))
+}
+
 /// Unix time in microseconds.
 func unixMicros() -> UInt64 {
     var ts = timespec()
