@@ -34,6 +34,7 @@ Use this map to find the document for your task.
 |---|---|
 | [architecture.md](architecture.md) | See the components, the privilege chain, the sequence diagrams, the data model and the design decisions. |
 | [testing.md](testing.md) | Run the tests and check a real host. |
+| [viewer-performance.md](viewer-performance.md) | See where the viewer's time goes, what made it slow or broken, what is still open, and how to measure it. |
 
 ## Diagrams
 
