@@ -432,6 +432,35 @@ async fn a_decoder_that_holds_frames_resumes_after_a_stall() {
     assert!(after.len() > 30, "and the stream goes on: {} frames in 1.5 s", after.len());
 }
 
+#[tokio::test]
+async fn a_page_that_has_not_measured_its_decoder_gets_the_frames_it_holds_out_for() {
+    // Like WebKit's: a frame shows (and is acknowledged) once 3 later ones came. The page reports
+    // that only after 30 frames out, and a still screen sends few.
+    const HOLD: usize = 3;
+    let env = setup_with(2, json!({"viewer": {"fps": 60}})).await;
+    env.fake.still.store(true, Ordering::SeqCst);
+    let (token, lease) = device(&env, "alice").await;
+    let mut ws = open(&env, &token, &lease, false).await.ws().await;
+    format(&mut ws).await;
+    let mut got: Vec<u32> = Vec::new();
+    // Only the keyframes the page asks for come, at most one each `KEYFRAME_GAP`.
+    for _ in 0..7 {
+        send(&mut ws, json!({"t": "keyframe"})).await;
+        let _ = tokio::time::timeout(Duration::from_millis(700), async {
+            loop {
+                if let Msg::Frame { seq, .. } = next(&mut ws).await {
+                    got.push(seq);
+                    if got.len() > HOLD {
+                        send(&mut ws, json!({"t": "ack", "seq": got[got.len() - 1 - HOLD]})).await;
+                    }
+                }
+            }
+        })
+        .await;
+    }
+    assert!(got.len() > HOLD + 1, "the decoder got the frames it needs to show a picture: {got:?}");
+}
+
 /// A frame's flags, frame number, and whether nothing refers to it (its first NAL unit has
 /// `nal_ref_idc` 0; the sample starts at byte 29, after a 4-byte length).
 fn frame_kind(b: &[u8]) -> (bool, u32, bool) {
@@ -445,6 +474,8 @@ async fn a_viewer_a_little_behind_skips_only_frames_nothing_refers_to() {
     let (token, lease) = device(&env, "alice").await;
     let mut ws = open(&env, &token, &lease, false).await.ws().await;
     format(&mut ws).await;
+    // A page whose decoder holds no frames, as it measured.
+    send(&mut ws, json!({"t": "decoder", "hold": 0})).await;
 
     // Acknowledge nothing for 450 ms. With no round trip yet, the viewer is behind past 400 ms
     // (300 ms plus half the 200 ms budget) and would resync at a keyframe past 500 ms.

@@ -79,6 +79,10 @@ const MAX_IN_FLIGHT: usize = 60;
 const RTT_WINDOW: Duration = Duration::from_secs(10);
 /// The most frames a page may say its decoder holds (`decoder`).
 const MAX_HOLD: u8 = 16;
+/// The frames a page's decoder is taken to hold until the page has measured it (after 30
+/// frames out). WebKit's holds up to 7 before its first output: judged by none, a page whose
+/// first frames sit in its decoder looks congested, gets no more, and never shows a picture.
+const UNMEASURED_HOLD: usize = 8;
 /// Keyframe requests to the helper are at least this far apart.
 const KEYFRAME_GAP: Duration = Duration::from_millis(500);
 /// A finger left down this long without a move is lifted, and the device is free again.
@@ -1301,7 +1305,7 @@ struct Flow {
 
 impl Flow {
     fn new() -> Self {
-        Self { in_flight: VecDeque::new(), base_rtt: None, need_key: true, resync: false, hold: 0 }
+        Self { in_flight: VecDeque::new(), base_rtt: None, need_key: true, resync: false, hold: UNMEASURED_HOLD }
     }
 
     /// The page needs a keyframe: its decoder was reset or fell behind.
