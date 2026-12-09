@@ -220,10 +220,12 @@
     };
   }
 
-  function onFrame(view, sw, sh, capturedUs, seq, at) {
+  function onFrame(view, sw, sh, capturedUs, seq, at, repeat) {
     if (!rec) return;
     const ph = rec.phase;
     ph.shown++;
+    // A repeat shows the picture before again: no input or stall is read from it.
+    if (repeat) return;
     const q = V.state().decodeQueue;
     if (q > ph.queueMax) ph.queueMax = q;
     const f = { at, cap: capturedUs, seq, phase: ph.name };

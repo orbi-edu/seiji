@@ -411,7 +411,9 @@
     });
     traced = { frames: [], inputs: [] };
   }, 1000);
-  function onShown(capturedUs, at) {
+  function onShown(capturedUs, at, repeat) {
+    // A repeat shows the picture before again: it answers no input.
+    if (repeat) return;
     shown.push([capturedUs, at]);
     while (shown.length && at - shown[0][1] > 1000) shown.shift();
     for (let i = awaiting.length - 1; i >= 0; i--) {
@@ -491,13 +493,13 @@
           canvas.height = frame.displayHeight;
         }
         g2d.drawImage(frame, 0, 0);
-        onShown(frame.timestamp, performance.now());
+        onShown(frame.timestamp, performance.now(), entry !== undefined && entry[2]);
         const now = Date.now();
         stats.age = now + clockOffset - frame.timestamp / 1000;
         sample("age", stats.age);
         stats.frames.push(now);
         // The canvas as drawn: what the user sees.
-        if (diagHooks.frame) diagHooks.frame(canvas, canvas.width, canvas.height, frame.timestamp, entry ? entry[0] : null, performance.now());
+        if (diagHooks.frame) diagHooks.frame(canvas, canvas.width, canvas.height, frame.timestamp, entry ? entry[0] : null, performance.now(), entry !== undefined && entry[2]);
         frame.close();
         veil.hidden = true;
       },
@@ -555,7 +557,7 @@
     configuring = false;
     const queued = held;
     held = [];
-    for (const [seq, key, capturedUs, buf] of queued) decode(seq, key, capturedUs, buf);
+    for (const [seq, key, capturedUs, buf, repeat] of queued) decode(seq, key, capturedUs, buf, repeat);
     if (droppedKey) {
       droppedKey = false;
       if (!queued.length) send({ t: "keyframe" });
@@ -564,13 +566,15 @@
 
   function onFrame(buf) {
     const view = new DataView(buf);
+    // Flags: bit 0 a keyframe, bit 1 a repeat of the picture before.
     const key = (view.getUint8(0) & 1) === 1;
+    const repeat = (view.getUint8(0) & 2) === 2;
     const seq = view.getUint32(1);
     const capturedUs = Number(view.getBigInt64(5));
     const encodedUs = Number(view.getBigInt64(13));
     const receivedUs = Number(view.getBigInt64(21));
     if (diagHooks.arrive) {
-      diagHooks.arrive({ seq, key, capturedUs, encodedUs, receivedUs, at: performance.now(), bytes: buf.byteLength });
+      diagHooks.arrive({ seq, key, repeat, capturedUs, encodedUs, receivedUs, at: performance.now(), bytes: buf.byteLength });
     }
     stats.bytes.push([Date.now(), buf.byteLength]);
     sample("encode", (encodedUs - capturedUs) / 1000);
@@ -587,7 +591,7 @@
     }
     if (!ready && configuring && (key || held.length) && held.length < MAX_HELD) {
       if (key) held = [];
-      held.push([seq, key, capturedUs, buf]);
+      held.push([seq, key, capturedUs, buf, repeat]);
       return;
     }
     if (!ready || (waitingKey && !key)) {
@@ -596,12 +600,12 @@
       send({ t: "ack", seq });
       return;
     }
-    decode(seq, key, capturedUs, buf);
+    decode(seq, key, capturedUs, buf, repeat);
   }
 
-  function decode(seq, key, capturedUs, buf) {
+  function decode(seq, key, capturedUs, buf, repeat) {
     waitingKey = false;
-    decoding.set(capturedUs, [seq, performance.now()]);
+    decoding.set(capturedUs, [seq, performance.now(), repeat]);
     decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: capturedUs, data: new Uint8Array(buf, 29) }));
   }
 

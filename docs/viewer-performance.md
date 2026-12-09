@@ -83,7 +83,8 @@ What is left on the production host is mostly the link: the upload and the way d
 - **Symptom:** in a [session recording](mcp.md#session-recordings) on the production host, the slowest keys spent about 1 s in decode, and the viewer diagnosis counted decoder stalls of about 1 s.
 - **Cause:** WebKit's decoder holds one more frame than the stream's reference frames. After the fallback of finding 6, that host's stream has 2, so the decoder holds 3, but the helper still sent 2 repeats. The rate control also skips some of them, mostly right after a keyframe. The last picture before a pause then waited for the next change.
 - **Evidence:** the frames read just before the device paused for 1.1 s were shown 1.1 s later, just after the next one came. Locally, with 2 reference frames, 92 % of the frames in Tern waited for exactly 3 more. The helper's lines show `the encoder skipped a frame` right after repeats were sent.
-- **Fix:** the helper repeats the last picture as many times as the decoder holds (one more than the session's reference frames, 7 with the encoder's own choice), and sends a skipped repeat again, up to twice as many more.
+- **Fix:** the helper repeats the last picture as many times as the decoder holds (one more than the session's reference frames, 7 with the encoder's own choice), and sends a skipped repeat again, up to twice as many more. (#39) On the production host, keys went from 704 to 358 ms at p50 and from 1689 to 904 ms at p95 in a recording of the diagnosis, and the slowest key from 2151 to 1192 ms, almost all of it the device.
+- **Then:** the repeats themselves still waited in the decoder through each pause of the device, and the diagnosis, the page's answers and the recording's stalls took them for new pictures: a device pause showed as decoder time. The helper now marks repeats (bit 4 of its frame flags, bit 1 of the page's), and none of them count a repeat as an answer or the end of a stall.
 
 ## Open problems
 

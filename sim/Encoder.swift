@@ -136,7 +136,8 @@ final class Encoder {
         self.session = nil
     }
 
-    func encode(_ buffer: CVPixelBuffer, capturedMicros: UInt64, forceKeyframe: Bool) {
+    /// `isRepeat`: the picture of the frame before, sent again for decoders that hold frames.
+    func encode(_ buffer: CVPixelBuffer, capturedMicros: UInt64, forceKeyframe: Bool, isRepeat: Bool) {
         guard let session, let stream else { return }
         lock.lock()
         // A keyframe already on its way serves this request too: it reaches every viewer after it.
@@ -151,7 +152,7 @@ final class Encoder {
             duration: .invalid, frameProperties: options.isEmpty ? nil : options as CFDictionary, infoFlagsOut: nil
         ) { [weak self] status, flags, sample in
             self?.output(status: status, flags: flags, sample: sample, stream: stream,
-                         capturedMicros: capturedMicros, requestedKeyframe: keyframe)
+                         capturedMicros: capturedMicros, requestedKeyframe: keyframe, isRepeat: isRepeat)
         }
         if status != noErr {
             lock.lock()
@@ -166,7 +167,7 @@ final class Encoder {
     // MARK: - Output
 
     private func output(status: OSStatus, flags: VTEncodeInfoFlags, sample: CMSampleBuffer?,
-                        stream: Stream, capturedMicros: UInt64, requestedKeyframe: Bool) {
+                        stream: Stream, capturedMicros: UInt64, requestedKeyframe: Bool, isRepeat: Bool) {
         lock.lock()
         defer { lock.unlock() }
         inFlight -= 1
@@ -225,10 +226,10 @@ final class Encoder {
             debugLog("dropping a \(length)-byte \(keyframe ? "key" : "delta") frame over the \(Output.maxPayload)-byte payload limit (\(dropped) dropped)")
             return
         }
-        // Flags (bit 0: keyframe; bit 1: the encode time follows), the capture time, the time
-        // the encoder handed the frame over, then the sample.
+        // Flags (bit 0: keyframe; bit 1: the encode time follows; bit 4: a repeat of the picture
+        // before), the capture time, the time the encoder handed the frame over, then the sample.
         var message = Output.message(.frame, payloadLength: Self.frameHeader + length)
-        message.append((keyframe ? 1 : 0) | 2)
+        message.append((keyframe ? 1 : 0) | 2 | (isRepeat && !keyframe ? 16 : 0))
         for value in [capturedMicros, unixMicros()] {
             for shift in stride(from: 56, through: 0, by: -8) {
                 message.append(UInt8(truncatingIfNeeded: value >> UInt64(shift)))
@@ -255,7 +256,7 @@ final class Encoder {
             debugLog("stdout backlog: dropped a \(keyframe ? "key" : "delta") frame (\(dropped) dropped)")
             return
         }
-        debugLog("frame \(keyframe ? "key" : "delta") \(length) B, capture→queued \(Double(unixMicros() - capturedMicros) / 1000) ms")
+        debugLog("frame \(keyframe ? "key" : "delta")\(isRepeat && !keyframe ? " repeat" : "") \(length) B, capture→queued \(Double(unixMicros() - capturedMicros) / 1000) ms")
     }
 
     private func sendFormat(_ description: Data, stream: Stream) -> Bool {

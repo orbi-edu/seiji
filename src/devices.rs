@@ -81,6 +81,8 @@ pub struct VideoFrame {
     pub encoded_us: Option<i64>,
     /// AVCC: a 4-byte big-endian length before each NAL unit.
     pub data: Bytes,
+    /// The picture of the frame before, sent again so a decoder that holds frames shows it.
+    pub repeat: bool,
 }
 
 /// What the screen helper reports.
@@ -495,9 +497,10 @@ fn parse_message(kind: u8, payload: Vec<u8>) -> Result<Option<ScreenEvent>> {
     match kind {
         MSG_FORMAT => Ok(Some(ScreenEvent::Format(parse_format(&payload)?))),
         MSG_FRAME => {
-            // Flags (bit 0: keyframe; bit 1: the encode time follows), capture time, [encode
-            // time,] then the sample. An older helper sets bit 2 when an 8-byte long-term
-            // reference token follows the times (skipped) and bit 3 on a refresh (ignored).
+            // Flags (bit 0: keyframe; bit 1: the encode time follows; bit 4: a repeat of the
+            // picture before), capture time, [encode time,] then the sample. An older helper sets
+            // bit 2 when an 8-byte long-term reference token follows the times (skipped) and bit
+            // 3 on a refresh (ignored).
             let flags = payload.first().copied().unwrap_or(0);
             let timed = flags & 2 == 2;
             let header = 9 + if timed { 8 } else { 0 } + if flags & 4 == 4 { 8 } else { 0 };
@@ -512,6 +515,7 @@ fn parse_message(kind: u8, payload: Vec<u8>) -> Result<Option<ScreenEvent>> {
                 captured_us,
                 encoded_us,
                 data: Bytes::from(payload).slice(header..),
+                repeat: flags & 16 == 16,
             })))
         }
         MSG_STATUS => {
@@ -1078,9 +1082,15 @@ mod tests {
         timed.extend_from_slice(&1_795_548_363_004_000i64.to_be_bytes());
         timed.extend_from_slice(&[0, 0, 0, 1, 0x65]);
         let Some(ScreenEvent::Frame(f)) = parse_message(MSG_FRAME, timed).unwrap() else { panic!() };
-        assert_eq!((f.key, f.encoded_us), (true, Some(1_795_548_363_004_000)));
+        assert_eq!((f.key, f.encoded_us, f.repeat), (true, Some(1_795_548_363_004_000), false));
         assert_eq!(&f.data[..], &[0, 0, 0, 1, 0x65]);
         assert!(parse_message(MSG_FRAME, vec![3; 17]).is_err(), "a timed frame needs a sample");
+        let mut repeat = vec![2u8 | 16];
+        repeat.extend_from_slice(&1_795_548_363_000_000i64.to_be_bytes());
+        repeat.extend_from_slice(&1_795_548_363_004_000i64.to_be_bytes());
+        repeat.extend_from_slice(&[0, 0, 0, 1, 0x41]);
+        let Some(ScreenEvent::Frame(f)) = parse_message(MSG_FRAME, repeat).unwrap() else { panic!() };
+        assert!(f.repeat && !f.key, "a repeat of the picture before");
         // An older helper's frame: a token (bit 2) after the times, and bit 3.
         let mut old = vec![2u8 | 4 | 8];
         old.extend_from_slice(&1_795_548_363_000_000i64.to_be_bytes());
