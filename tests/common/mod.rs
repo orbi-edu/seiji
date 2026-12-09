@@ -262,7 +262,13 @@ impl Devices for FakeDevices {
             let mut data = (nal.len() as u32).to_be_bytes().to_vec();
             data.extend_from_slice(&nal);
             let encoded_us = Some(captured_us + 2_000);
-            ScreenEvent::Frame(VideoFrame { key, captured_us, encoded_us, data: bytes::Bytes::from(data) })
+            ScreenEvent::Frame(VideoFrame {
+                key,
+                captured_us,
+                encoded_us,
+                data: bytes::Bytes::from(data),
+                repeat: false,
+            })
         };
         events.send(ScreenEvent::Ready).await?;
         events.send(ScreenEvent::Format(format)).await?;

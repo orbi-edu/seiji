@@ -281,6 +281,8 @@ struct Segment {
 struct Made {
     seq: u32,
     key: bool,
+    /// The picture of the frame before, sent again: it answers no input and ends no stall.
+    repeat: bool,
     capture_us: i64,
     encode_us: i64,
     read_us: i64,
@@ -477,10 +479,14 @@ impl Recorder {
                     return;
                 };
                 let seq = seq as u32;
-                // How late this frame is, past the viewer's usual frame age.
+                // How late this frame is, past the viewer's usual frame age. A repeat shows a
+                // picture the page already has: it neither ends a stall nor sets the usual age.
                 let mut late = None;
                 if let Some(f) = st.frames.iter_mut().rev().find(|f| f.seq == seq) {
                     f.shown.push((viewer.clone(), received, shown));
+                    if f.repeat {
+                        return;
+                    }
                     let age = shown - f.read_us as f64 / 1000.0;
                     let ages = st.ages.entry(viewer.clone()).or_default();
                     if let Some(floor) = ages.iter().copied().reduce(f64::min) {
@@ -497,11 +503,14 @@ impl Recorder {
                     return;
                 }
                 let decode = shown - received;
+                // New pictures made in the gap; all of them when the ring no longer holds it.
+                let covered = st.frames.front().is_some_and(|f| f.seq <= last_seq.wrapping_add(1));
+                let new_between = st.frames.iter().filter(|f| f.seq > last_seq && f.seq < seq && !f.repeat).count();
                 if let Some(late) = late.filter(|l| *l > STALL_MS) {
                     // It reached Seiji in time and the page showed it late: the link or the decoder.
                     let from = (shown - late).max(last_ms);
                     self.stall_span(&mut st, &viewer, (last_seq, from), (seq, shown), "late", decode);
-                } else if seq > last_seq.wrapping_add(1) {
+                } else if seq > last_seq.wrapping_add(1) && (!covered || new_between > 0) {
                     // Frames made in the gap never reached the page.
                     self.stall_span(&mut st, &viewer, (last_seq, last_ms), (seq, shown), "skipped", decode);
                 }
@@ -569,8 +578,11 @@ impl Recorder {
         }
     }
 
-    /// A frame the helper made: into the video, and kept to time what it answers.
-    pub(super) fn made(&self, seq: u32, key: bool, sample: &[u8], capture_us: i64, encode_us: i64, read_us: i64) {
+    /// A frame the helper made, read at `read_us`: into the video, and kept to time what it
+    /// answers.
+    pub(super) fn made(&self, seq: u32, f: &crate::devices::VideoFrame, read_us: i64) {
+        let (key, sample, capture_us) = (f.key, &f.data[..], f.captured_us);
+        let encode_us = f.encoded_us.unwrap_or(capture_us);
         let mut st = self.state.lock().expect("recording mutex");
         if st.ended.is_some() {
             return;
@@ -602,14 +614,15 @@ impl Recorder {
             }
         }
         let line = json!({
-            "ev": "made", "seq": seq, "key": key, "bytes": sample.len(), "capture_us": capture_us,
-            "encode_us": encode_us, "read_us": read_us,
+            "ev": "made", "seq": seq, "key": key, "repeat": f.repeat, "bytes": sample.len(),
+            "capture_us": capture_us, "encode_us": encode_us, "read_us": read_us,
         });
         self.line(&mut st, &line);
         if st.frames.len() >= FRAME_RING {
             st.frames.pop_front();
         }
-        st.frames.push_back(Made { seq, key, capture_us, encode_us, read_us, written: vec![], shown: vec![] });
+        let repeat = f.repeat;
+        st.frames.push_back(Made { seq, key, repeat, capture_us, encode_us, read_us, written: vec![], shown: vec![] });
     }
 
     pub(super) fn viewer_joined(&self, viewer: &str, control: bool) {
@@ -1061,11 +1074,11 @@ mod tests {
         // An avcC: version 1, High profile, one SPS, one PPS.
         rec.format("AWQAH//hAARnZAAfAQACaM4=", 402, 874);
         let key = [0, 0, 0, 2, 0x65, 0];
-        rec.made(0, true, &key, 1_000_000, 1_002_000, 1_003_000);
+        rec.made(0, &vf(true, false, &key, 1_000_000, 1_002_000), 1_003_000);
         let input = json!({"ev": "input", "viewer": "v1", "kind": "down", "ts": 5.0, "read_us": 1_100_000,
             "sent_us": 1_101_000, "done_us": 1_101_500, "x": 0.25, "y": 0.75});
         rec.event(&input);
-        rec.made(1, false, &[0, 0, 0, 2, 0x41, 1], 1_140_000, 1_143_000, 1_144_000);
+        rec.made(1, &vf(false, false, &[0, 0, 0, 2, 0x41, 1], 1_140_000, 1_143_000), 1_144_000);
         rec.event(&json!({"ev": "frame", "viewer": "v1", "seq": 1, "written_us": 1_145_000, "read_us": 1_144_000}));
         rec.event(&json!({"ev": "shown", "viewer": "v1", "seq": 1, "received_ms": 1_180.0, "shown_ms": 1_200.0}));
         rec.event(&json!({"ev": "answer", "viewer": "v1", "ts": 5.0, "seen_ms": 1_070.0, "capture_us": 1_140_000,
@@ -1136,7 +1149,7 @@ mod tests {
         // Seiji reads each frame at `made_ms`; the page receives it 70 ms later and shows it at `shown_ms`.
         let frame = |seq: u32, made_ms: f64, shown_ms: f64| {
             let us = (made_ms * 1000.0) as i64;
-            rec.made(seq, false, &[0, 0, 0, 2, 0x41, 0], us - 6000, us - 1000, us);
+            rec.made(seq, &vf(false, false, &[0, 0, 0, 2, 0x41, 0], us - 6000, us - 1000), us);
             rec.event(&json!({"ev": "shown", "viewer": "v1", "seq": seq, "received_ms": made_ms + 70.0, "shown_ms": shown_ms}));
         };
         for n in 1..=5 {
@@ -1153,6 +1166,31 @@ mod tests {
         assert_eq!(stalls[0]["ms"], 900.0, "from when it was due to when it showed");
         assert_eq!(stalls[0]["decode_ms"], 930.0);
         assert_eq!(stalls[0]["frames_made"], 0);
+    }
+
+    #[test]
+    fn repeats_held_through_a_device_pause_are_no_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = recordings(dir.path(), 1 << 30);
+        let rec = r.start(info()).unwrap();
+        let frame = |seq: u32, repeat: bool, made_ms: f64, shown_ms: f64| {
+            let us = (made_ms * 1000.0) as i64;
+            rec.made(seq, &vf(false, repeat, &[0, 0, 0, 2, 0x41, 0], us - 6000, us - 1000), us);
+            rec.event(&json!({"ev": "shown", "viewer": "v1", "seq": seq, "received_ms": made_ms + 70.0, "shown_ms": shown_ms}));
+        };
+        for n in 1..=5 {
+            let at = 1000.0 + f64::from(n) * 16.0;
+            frame(n, false, at, at + 100.0);
+        }
+        // The last change shows on time; its 3 repeats wait in the decoder while the device draws
+        // nothing for 1 s, and come out with the next change.
+        for n in 6..=8 {
+            frame(n, true, 1100.0 + f64::from(n) * 16.0, 2300.0);
+        }
+        frame(9, false, 2200.0, 2300.0);
+        r.end(&rec, "turned_off");
+        let meta = r.meta(&rec.id).unwrap();
+        assert_eq!(meta["summary"]["stall_count"], 0, "{meta}");
     }
 
     #[test]
@@ -1187,5 +1225,10 @@ mod tests {
             log,
             "2026-12-08 20:47:01.100 Df Demo[1:2] one\n  more of one\n2026-12-08 20:47:02.000 Df Demo[1:2] two\n2026-12-08 20:47:03.000 Df Demo[1:2] three\n"
         );
+    }
+
+    fn vf(key: bool, repeat: bool, data: &[u8], captured_us: i64, encoded_us: i64) -> crate::devices::VideoFrame {
+        let data = bytes::Bytes::copy_from_slice(data);
+        crate::devices::VideoFrame { key, captured_us, encoded_us: Some(encoded_us), data, repeat }
     }
 }

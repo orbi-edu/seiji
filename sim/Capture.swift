@@ -308,7 +308,8 @@ final class Capture {
             repeatsOwed = encoder.heldFrames
             extraRepeats = 2 * repeatsOwed
         }
-        encoder.encode(output, capturedMicros: unixMicros(), forceKeyframe: keyframe)
+        // An unchanged screen gives the picture before again: a repeat.
+        encoder.encode(output, capturedMicros: unixMicros(), forceKeyframe: keyframe, isRepeat: !changed)
         if let since = stalledSince {
             debugLog("capture resumed after \(Double(now - since) / 1e6) ms")
             stalledSince = nil

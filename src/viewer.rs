@@ -184,6 +184,8 @@ struct Encoded {
     /// The hub's frame number; viewers acknowledge it.
     seq: u32,
     key: bool,
+    /// The picture of the frame before, sent again (`VideoFrame::repeat`).
+    repeat: bool,
     /// No other frame refers to it: a viewer may skip it without a keyframe after.
     droppable: bool,
     /// Unix microseconds when the daemon read the frame from the helper.
@@ -450,8 +452,7 @@ impl Hub {
                 let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) as u32;
                 let received_us = now_us();
                 if let Some(r) = &rec {
-                    let encoded_us = f.encoded_us.unwrap_or(f.captured_us);
-                    r.made(seq, f.key, &f.data, f.captured_us, encoded_us, received_us);
+                    r.made(seq, &f, received_us);
                 }
                 let _ = self.video.send(Video::Frame(Arc::new(frame_message(seq, &f, received_us))));
             }
@@ -470,17 +471,19 @@ fn format_message(f: &ScreenFormat) -> String {
     .to_string()
 }
 
-/// Flags (bit 0: keyframe), frame number, then the capture, encode and receipt times in Unix
-/// microseconds (the encode time is the capture time for an older helper), then the sample.
+/// Flags (bit 0: keyframe; bit 1: a repeat of the picture before), frame number, then the
+/// capture, encode and receipt times in Unix microseconds (the encode time is the capture time
+/// for an older helper), then the sample.
 fn frame_message(seq: u32, f: &VideoFrame, received_us: i64) -> Encoded {
     let mut out = Vec::with_capacity(FRAME_HEADER + f.data.len());
-    out.push(u8::from(f.key));
+    out.push(u8::from(f.key) | u8::from(f.repeat) << 1);
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&f.captured_us.to_be_bytes());
     out.extend_from_slice(&f.encoded_us.unwrap_or(f.captured_us).to_be_bytes());
     out.extend_from_slice(&received_us.to_be_bytes());
     out.extend_from_slice(&f.data);
-    Encoded { seq, key: f.key, droppable: !f.key && unreferenced(&f.data), received_us, message: Bytes::from(out) }
+    let droppable = !f.key && unreferenced(&f.data);
+    Encoded { seq, key: f.key, repeat: f.repeat, droppable, received_us, message: Bytes::from(out) }
 }
 
 /// Whether no other frame refers to this AVCC sample: every slice in it has `nal_ref_idc` 0
@@ -1503,7 +1506,7 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
                             "ev": "frame", "lease": live.ctx.lease_id, "viewer": viewer, "seq": f.seq, "key": f.key,
                             "bytes": f.message.len(), "capture_us": at(5), "encode_us": at(13),
                             "read_us": f.received_us, "written_us": sent.then_some(written_us), "skipped": !sent,
-                            "droppable": f.droppable,
+                            "droppable": f.droppable, "repeat": f.repeat,
                         })
                     });
                 }
