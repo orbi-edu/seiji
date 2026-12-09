@@ -48,6 +48,8 @@ final class Encoder {
     private var fallBack = false
     /// Encoded frames not written (stdout backlog or over the payload limit).
     private var dropped = 0
+    /// Frames the rate control skipped (`skippedFrames`).
+    private var skipped = 0
     /// Flags, capture time and encode time before each sample.
     private static let frameHeader = 17
 
@@ -74,6 +76,22 @@ final class Encoder {
         lock.lock()
         defer { lock.unlock() }
         return (needKeyframe && !keyframeTooBig) || session == nil
+    }
+
+    /// The newest frames a decoder like WebKit's holds until more come: one more than the
+    /// session's reference frames (2 with one), and 7 with the encoder's own choice, the most
+    /// seen.
+    var heldFrames: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return (Self.referenceCounts[referenceChoice] ?? 6) + 1
+    }
+
+    /// Frames the rate control skipped so far: a skipped repeat must be sent again.
+    var skippedFrames: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return skipped
     }
 
     /// (Re)creates the session if the output size or screen changed. The next frame is then an

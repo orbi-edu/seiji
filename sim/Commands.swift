@@ -35,7 +35,11 @@ final class Commands {
                 return "key must be a HID usage 0-255"
             }
             guard let down = boolean(object["down"]) else { return "key needs \"down\": true|false" }
-            return hid.key(usage: UInt32(usage), down: down)
+            let error = hid.key(usage: UInt32(usage), down: down)
+            let sent = unixMicros()
+            // No usage: the debug lines carry no keys.
+            debugLog("key \(down ? "down" : "up") received_us=\(received) sent_us=\(sent) parse+send=\(sent - received) us")
+            return error
         }
         if let name = object["button"] {
             guard only(object, ["button", "down"]) else { return "unknown key in button line" }
