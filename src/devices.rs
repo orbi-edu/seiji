@@ -652,10 +652,19 @@ impl Devices for HostDevices {
         let id = ctx.device_id()?;
         match ctx.platform {
             Platform::Ios => {
-                let timeout = Duration::from_secs(self.config.ios.as_ref().map_or(180, |c| c.boot_timeout_seconds));
+                let ios_cfg = self.config.ios.as_ref();
+                let timeout = Duration::from_secs(ios_cfg.map_or(180, |c| c.boot_timeout_seconds));
                 let deadline = Instant::now() + timeout;
                 let spec = CmdSpec::new("/usr/bin/xcrun").args(["simctl", "bootstatus", id, "-b"]);
                 self.runner.run(&ctx.account, spec, timeout, cancel).await?.check("simctl bootstatus")?;
+                if ios_cfg.is_some_and(|c| c.stop_push_daemon) {
+                    // A failure costs only the speed it would bring: the device still works.
+                    let spec = ios::stop_push_daemon(id);
+                    let stopped = self.runner.run(&ctx.account, spec, SHORT, cancel).await?;
+                    if let Err(e) = stopped.check("stop apsd") {
+                        tracing::warn!(lease = %ctx.lease_id, "cannot stop the push daemon: {e:#}");
+                    }
+                }
                 loop {
                     let remaining = deadline
                         .checked_duration_since(Instant::now())
