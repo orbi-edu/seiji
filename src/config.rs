@@ -137,6 +137,15 @@ pub struct Ios {
     pub default_model: String,
     #[serde(default = "default_ios_boot_timeout")]
     pub boot_timeout_seconds: u64,
+    /// Stop the push daemon (`apsd`) in each simulator after boot. Where the host cannot give a
+    /// simulator its push certificate (a tenant account that never logged in), `apsd`
+    /// reconnects several times a second and floods `cfprefsd`, which slows every app.
+    #[serde(default = "default_stop_push_daemon")]
+    pub stop_push_daemon: bool,
+}
+
+fn default_stop_push_daemon() -> bool {
+    true
 }
 
 fn default_ios_boot_timeout() -> u64 {

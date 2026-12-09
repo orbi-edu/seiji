@@ -162,6 +162,12 @@ pub fn log_stream(udid: &str, predicate: &str) -> CmdSpec {
     simctl(["spawn", udid, "log", "stream", "--style", "compact", "--level", "debug", "--predicate", predicate])
 }
 
+/// Stops the simulator's push daemon (`apsd`) until the device boots again (`ios.stopPushDaemon`).
+/// `simctl push` reaches the notification system without it.
+pub fn stop_push_daemon(udid: &str) -> CmdSpec {
+    simctl(["spawn", udid, "launchctl", "bootout", "system/com.apple.apsd"])
+}
+
 /// Default log filter for an app: its process when known, its subsystem otherwise.
 pub fn app_log_predicate(bundle_id: &str, executable: Option<&str>) -> String {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
