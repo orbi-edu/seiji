@@ -86,6 +86,12 @@ What is left on the production host is mostly the link: the upload and the way d
 - **Fix:** the helper repeats the last picture as many times as the decoder holds (one more than the session's reference frames, 7 with the encoder's own choice), and sends a skipped repeat again, up to twice as many more. (#39) On the production host, keys went from 704 to 358 ms at p50 and from 1689 to 904 ms at p95 in a recording of the diagnosis, and the slowest key from 2151 to 1192 ms, almost all of it the device.
 - **Then:** the repeats themselves still waited in the decoder through each pause of the device, and the diagnosis, the page's answers and the recording's stalls took them for new pictures: a device pause showed as decoder time. The helper now marks repeats (bit 4 of its frame flags, bit 1 of the page's), and none of them count a repeat as an answer or the end of a stall.
 
+### 9. A WebKit page could stay on its first frames
+
+- **Symptom:** on the production host, 5 of 6 new viewers in Tern showed no picture; their recordings showed the server writing 2 frames and skipping the rest.
+- **Cause:** a page measures its decoder's hold only after 30 frames came out, and the daemon took an unmeasured page to hold none. WebKit's decoder kept the first 2 frames for more to come, so the page acknowledged nothing; the daemon judged it congested and waited for those acknowledgements before it sent anything more.
+- **Fix:** until a page has measured its decoder, the daemon takes it to hold 8, the most WebKit's holds; the page sends its first measurement whatever it is, so a Chrome page goes to 0.
+
 ## Open problems
 
 ### Keys are slow on the production host's simulator
@@ -99,11 +105,11 @@ While keys come, the simulator on the production host drops from 60 fps to 20–
 
 A recording shows the device itself pausing: during a burst of keys the helper made no frame for 1.1 s, because the screen did not change. Keys and touches go through the same HID connection of the helper, so the cost is in the simulator's handling of key events, not in sending them. The helper's `key down|up … parse+send=` debug lines measure the send itself.
 
-Not the cause: the iOS version, the device model, the text field (keys with no focused field cost the same), the network, the daemon and the encoder. The host was idle (one lease). The suspect is how the simulator runs there: as a tenant account without a graphical session, under `os_user` isolation. It is not verified. A `spindump` of the host during a burst of keys shows which process spends the time.
+Not the cause: the iOS version, the device model, the text field (keys with no focused field cost the same), the network, the daemon and the encoder. The host was idle (one lease).
 
-### A WebKit page may stay on "Connecting…" at the start
+The device's own logs point at the push daemon. On the production host, `apsd` reconnects to the push service about 13 times a second: TLS connects, then it asks the host for the device's certificate, gets `Could not get certificate from simulator … MobileActivation … "Failed to create reference key."`, closes and tries again. A local simulator connects once. The loop floods `cfprefsd`, which every app asks for its preferences: 1779 errors a second on the production host against about 0 locally. The keys wait for it: during a burst of 40 keys, Safari locally handled each key as it came, with no preference reloads; on the production host it began 1 to 5 s late, with about 1300–1500 reloads from `cfprefsd`, some 35–50 for each key. Taps ask for far fewer preferences.
 
-A page reports its decoder's hold only after 30 frames came out. Before that, the daemon assumes 0. If the first frames reach a WebKit decoder and the screen then stays still, the decoder holds them, the daemon waits for their acknowledgement, and the page shows nothing. It happened once on the production host. A fix: assume a hold for WebKit pages until the page measures it.
+Stopping `apsd` in the device (`simctl spawn <udid> launchctl bootout system/com.apple.apsd`) cut the `cfprefsd` errors on the production host about 40 times, from about 7300 to 180 a second. Its effect on the keys is still to be measured. The likely root: under `os_user` the simulator runs as a tenant account that never logged in, so the host cannot create the key the device asks for. `simctl push` did not need `apsd` in a local test.
 
 ## What does not help
 

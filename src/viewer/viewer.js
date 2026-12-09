@@ -155,7 +155,8 @@
       resetLoss();
       lastPong = performance.now();
       ping();
-      send({ t: "decoder", hold: decoderHold });
+      // A new socket starts at the server's guess; a hold measured on the last one still holds.
+      if (decoderHold !== null) send({ t: "decoder", hold: decoderHold });
       startRtc();
     };
     ws.onmessage = (ev) => (typeof ev.data === "string" ? onText(JSON.parse(ev.data)) : onFrame(ev.data));
@@ -435,8 +436,8 @@
   // frame), from one output to the next: the page says one more than the fewest, so that the
   // server never takes a frame the decoder still holds for one the link lost, and waits for it
   // forever. The server judges this page's lag past them, and a decoder that holds them is not
-  // stalled.
-  let decoderHold = 0;
+  // stalled. Until the first measurement the server assumes a hold (`null` here).
+  let decoderHold = null;
   const holds = [];
   function noteHold() {
     holds.push(decoding.size);
@@ -613,7 +614,7 @@
   // has stalled: let the stream go on. With nothing new behind it, it only waits for the next.
   setInterval(() => {
     const oldest = decoding.values().next().value;
-    if (oldest && performance.now() - oldest[1] > 1000 && decoding.size > decoderHold + 1) flushDecoding();
+    if (oldest && performance.now() - oldest[1] > 1000 && decoding.size > (decoderHold ?? 0) + 1) flushDecoding();
   }, 500);
 
   // ── WebRTC ─────────────────────────────────────────────────────────────
