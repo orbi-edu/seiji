@@ -28,8 +28,11 @@ use tokio_util::sync::CancellationToken;
 use super::mp4::Mp4Writer;
 use super::{now_ms, now_us};
 
-/// A gap this long between two frames a page showed, with frames made in between, is a stall.
+/// A page that shows no frame for this long while frames are made, or a frame that comes this
+/// much later than the viewer's frames usually do, is a stall.
 const STALL_MS: f64 = 250.0;
+/// The frame ages (made to shown) kept per viewer for its usual age, the lowest of them.
+const AGE_WINDOW: usize = 120;
 /// An input the page has not answered this long after it reached the helper never will be.
 const ANSWER_WAIT_US: i64 = 10_000_000;
 /// The frames kept to time the inputs and stalls they answer.
@@ -341,6 +344,8 @@ struct State {
     pending: Vec<Pending>,
     /// Per viewer: the last frame its page showed, and when.
     last_shown: HashMap<String, (u32, f64)>,
+    /// Per viewer: the ages (Seiji read it to the page showed it, ms) of its last frames.
+    ages: HashMap<String, VecDeque<f64>>,
     /// Per viewer: when it joined (ms) and whether it had control.
     viewers: HashMap<String, (i64, bool)>,
     batch: Vec<Value>,
@@ -365,6 +370,7 @@ impl State {
             frames: VecDeque::new(),
             pending: Vec::new(),
             last_shown: HashMap::new(),
+            ages: HashMap::new(),
             viewers: HashMap::new(),
             batch: Vec::new(),
             root_events: Vec::new(),
@@ -471,15 +477,33 @@ impl Recorder {
                     return;
                 };
                 let seq = seq as u32;
+                // How late this frame is, past the viewer's usual frame age.
+                let mut late = None;
                 if let Some(f) = st.frames.iter_mut().rev().find(|f| f.seq == seq) {
                     f.shown.push((viewer.clone(), received, shown));
+                    let age = shown - f.read_us as f64 / 1000.0;
+                    let ages = st.ages.entry(viewer.clone()).or_default();
+                    if let Some(floor) = ages.iter().copied().reduce(f64::min) {
+                        late = Some(age - floor);
+                    }
+                    if ages.len() >= AGE_WINDOW {
+                        ages.pop_front();
+                    }
+                    ages.push_back(age);
                 }
                 let last = st.last_shown.insert(viewer.clone(), (seq, shown));
-                if let Some((last_seq, last_ms)) = last
-                    && shown - last_ms > STALL_MS
-                    && seq > last_seq.wrapping_add(1)
-                {
-                    self.stall_span(&mut st, &viewer, (last_seq, last_ms), (seq, shown));
+                let Some((last_seq, last_ms)) = last else { return };
+                if shown - last_ms <= STALL_MS {
+                    return;
+                }
+                let decode = shown - received;
+                if let Some(late) = late.filter(|l| *l > STALL_MS) {
+                    // It reached Seiji in time and the page showed it late: the link or the decoder.
+                    let from = (shown - late).max(last_ms);
+                    self.stall_span(&mut st, &viewer, (last_seq, from), (seq, shown), "late", decode);
+                } else if seq > last_seq.wrapping_add(1) {
+                    // Frames made in the gap never reached the page.
+                    self.stall_span(&mut st, &viewer, (last_seq, last_ms), (seq, shown), "skipped", decode);
                 }
             }
             Some("answer") => {
@@ -879,18 +903,30 @@ impl Recorder {
         }
     }
 
-    /// A gap on a page while the helper made frames.
-    fn stall_span(&self, st: &mut State, viewer: &str, (from_seq, from_ms): (u32, f64), (to_seq, to_ms): (u32, f64)) {
+    /// A stall on a page: frames made in a gap never reached it (`skipped`), or a frame reached
+    /// Seiji in time and the page showed it late (`late`). `decode_ms`: the page's received to
+    /// shown of the frame that ended it.
+    fn stall_span(
+        &self,
+        st: &mut State,
+        viewer: &str,
+        (from_seq, from_ms): (u32, f64),
+        (to_seq, to_ms): (u32, f64),
+        kind: &str,
+        decode_ms: f64,
+    ) {
         let between = |f: &&Made| f.seq > from_seq && f.seq < to_seq;
         let sent = st.frames.iter().filter(between).filter(|f| f.written.iter().any(|(v, _)| v == viewer)).count();
         let keys = st.frames.iter().filter(between).filter(|f| f.key).count();
-        let made = to_seq - from_seq - 1;
+        let made = to_seq.saturating_sub(from_seq).saturating_sub(1);
         let (start, end) = ((from_ms * 1000.0) as i64, (to_ms * 1000.0) as i64);
         let video = st.video_at(start);
         let mut attrs = vec![
             ("seiji.recording.id", json!(self.id)),
             ("seiji.viewer", json!(viewer)),
+            ("seiji.stall.kind", json!(kind)),
             ("seiji.stall.ms", json!(to_ms - from_ms)),
+            ("seiji.stall.decode_ms", json!(decode_ms)),
             ("seiji.stall.frames_made", json!(made)),
             ("seiji.stall.frames_sent", json!(sent)),
             ("seiji.stall.keyframes_made", json!(keys)),
@@ -902,8 +938,9 @@ impl Recorder {
         st.summary.stall_count += 1;
         if st.summary.stalls.len() < MAX_LISTED {
             st.summary.stalls.push(json!({
-                "viewer": viewer, "at_ms": start / 1000, "ms": to_ms - from_ms, "frames_made": made,
-                "frames_sent": sent, "video": video.map(|(f, at)| json!({ "file": f, "offset_ms": at })),
+                "viewer": viewer, "kind": kind, "at_ms": start / 1000, "ms": to_ms - from_ms,
+                "decode_ms": decode_ms, "frames_made": made, "frames_sent": sent,
+                "video": video.map(|(f, at)| json!({ "file": f, "offset_ms": at })),
             }));
         }
     }
@@ -1088,6 +1125,34 @@ mod tests {
         assert_eq!(meta["summary"]["stall_count"], 1, "{meta}");
         assert_eq!(meta["summary"]["stalls"][0]["frames_made"], 6);
         assert_eq!(meta["summary"]["stalls"][0]["ms"], 900.0);
+        assert_eq!(meta["summary"]["stalls"][0]["kind"], "skipped");
+    }
+
+    #[test]
+    fn a_frame_shown_late_is_a_stall_even_when_none_was_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = recordings(dir.path(), 1 << 30);
+        let rec = r.start(info()).unwrap();
+        // Seiji reads each frame at `made_ms`; the page receives it 70 ms later and shows it at `shown_ms`.
+        let frame = |seq: u32, made_ms: f64, shown_ms: f64| {
+            let us = (made_ms * 1000.0) as i64;
+            rec.made(seq, false, &[0, 0, 0, 2, 0x41, 0], us - 6000, us - 1000, us);
+            rec.event(&json!({"ev": "shown", "viewer": "v1", "seq": seq, "received_ms": made_ms + 70.0, "shown_ms": shown_ms}));
+        };
+        for n in 1..=5 {
+            let at = 1000.0 + f64::from(n) * 16.0;
+            frame(n, at, at + 100.0); // the usual age: 100 ms
+        }
+        frame(6, 1200.0, 2200.0); // the decoder held it 930 ms
+        frame(7, 5000.0, 5100.0); // after a still screen, on time
+        r.end(&rec, "turned_off");
+        let meta = r.meta(&rec.id).unwrap();
+        let stalls = &meta["summary"]["stalls"];
+        assert_eq!(meta["summary"]["stall_count"], 1, "{meta}");
+        assert_eq!(stalls[0]["kind"], "late");
+        assert_eq!(stalls[0]["ms"], 900.0, "from when it was due to when it showed");
+        assert_eq!(stalls[0]["decode_ms"], 930.0);
+        assert_eq!(stalls[0]["frames_made"], 0);
     }
 
     #[test]
