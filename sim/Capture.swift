@@ -37,11 +37,6 @@ final class Capture {
     private static let maxInFlight = 3
     /// Pace of retries for pending work (keyframe, new session) on an unchanged screen.
     private static let retryInterval: UInt64 = 200_000_000
-    /// A decoder may hold the newest frames until more come: WebKit's holds 2 with one reference
-    /// frame. When the screen goes still, the last picture is encoded this many times more (each
-    /// a small frame with nothing changed), so every viewer shows it at once rather than at the
-    /// next change.
-    private static let repeats = 2
 
     private let io: NSObject
     private let pointScale: Double?
@@ -62,8 +57,17 @@ final class Capture {
     private var lastCaptureNanos: UInt64 = 0
     private var lastAttemptNanos: UInt64 = 0
     private var keyframeRequested = true
-    /// Repeats of the last picture still to send (see `repeats`).
+    /// A decoder may hold the newest frames until more come (`Encoder.heldFrames`: WebKit's
+    /// holds one more than the stream's reference frames). When the screen goes still, the last
+    /// picture is encoded that many times more (each a small frame with nothing changed), so
+    /// every viewer shows it at once rather than at the next change. These are the repeats
+    /// still to send.
     private var repeatsOwed = 0
+    /// The rate control skips some repeats (right after a keyframe, mostly), and a skipped one
+    /// never reaches the decoders: each is owed again, up to this many more per still screen.
+    private var extraRepeats = 0
+    /// `Encoder.skippedFrames` at the last tick.
+    private var skipsSeen = 0
     /// A change the capture could not take (the encoder or stdout was full): since when, and
     /// when it was last logged. Debug lines only.
     private var stalledSince: UInt64?
@@ -243,6 +247,15 @@ final class Capture {
         else { return }
         let seed = IOSurfaceGetSeed(surface)
         let changed = surface !== lastSurface || seed != lastSeed
+        // A frame the rate control skipped on a still screen never reaches the decoders: each
+        // skip owes one more repeat, up to `extraRepeats`.
+        let skips = encoder.skippedFrames
+        if !changed && skips > skipsSeen {
+            let extra = min(skips - skipsSeen, extraRepeats)
+            repeatsOwed += extra
+            extraRepeats -= extra
+        }
+        skipsSeen = skips
         // Work a static screen would never trigger again: a requested keyframe, one the
         // encoder or stdout dropped, or a session still to be created at a new size.
         let pending = keyframeRequested || encoder.needsKeyframe
@@ -289,7 +302,12 @@ final class Capture {
         lastCaptureNanos = now
         let keyframe = keyframeRequested
         keyframeRequested = false
-        repeatsOwed = repeating ? repeatsOwed - 1 : Self.repeats
+        if repeating {
+            repeatsOwed -= 1
+        } else {
+            repeatsOwed = encoder.heldFrames
+            extraRepeats = 2 * repeatsOwed
+        }
         encoder.encode(output, capturedMicros: unixMicros(), forceKeyframe: keyframe)
         if let since = stalledSince {
             debugLog("capture resumed after \(Double(now - since) / 1e6) ms")

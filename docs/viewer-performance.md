@@ -64,7 +64,7 @@ What is left on the production host is mostly the link: the upload and the way d
 
 - **Symptom:** a page that opened on a still screen stayed on "Connecting…".
 - **Cause:** a still screen sends no more frames, so the decoder kept the last ones.
-- **Fix:** when the screen goes still, the helper encodes the last picture 2 more times. (#33)
+- **Fix:** when the screen goes still, the helper encodes the last picture 2 more times. (#33) Finding 8 made the count follow the stream.
 
 ### 6. The production host's encoder made only keyframes
 
@@ -78,18 +78,27 @@ What is left on the production host is mostly the link: the upload and the way d
 - **Symptom:** finding 6 could not be seen from outside the host.
 - **Fix:** while the viewer trace is on, every helper writes its debug lines, and the trace keeps them as `helper` lines. Each encoder session writes its encoder ID. Diagnosis reports go to a file and survive restarts. (#34, #35)
 
+### 8. With 2 reference frames, the last picture before a pause showed up to 1 s late
+
+- **Symptom:** in a [session recording](mcp.md#session-recordings) on the production host, the slowest keys spent about 1 s in decode, and the viewer diagnosis counted decoder stalls of about 1 s.
+- **Cause:** WebKit's decoder holds one more frame than the stream's reference frames. After the fallback of finding 6, that host's stream has 2, so the decoder holds 3, but the helper still sent 2 repeats. The rate control also skips some of them, mostly right after a keyframe. The last picture before a pause then waited for the next change.
+- **Evidence:** the frames read just before the device paused for 1.1 s were shown 1.1 s later, just after the next one came. Locally, with 2 reference frames, 92 % of the frames in Tern waited for exactly 3 more. The helper's lines show `the encoder skipped a frame` right after repeats were sent.
+- **Fix:** the helper repeats the last picture as many times as the decoder holds (one more than the session's reference frames, 7 with the encoder's own choice), and sends a skipped repeat again, up to twice as many more.
+
 ## Open problems
 
 ### Keys are slow on the production host's simulator
 
-While keys come, the simulator on the production host drops from 60 fps to 20–24 fps, and a key takes 108 ms (p50) to 2.3 s (p95) to show. A burst of keys 30 ms apart builds a queue of about 1.4 s. Every kind of key does it, Shift and F13 too, not only text. Taps on the same device cost 38 ms and keep 60 fps. The daemon and the link add under 1 ms to each key: the time is spent between the helper sending the key and the app drawing it.
+While keys come, the simulator on the production host drops from 60 fps to 20–26 fps, and a key takes about 100 ms (p50) to 2.3 s (p95) to show. A burst of keys 30 ms apart builds a queue of about 1.3 s. Every kind of key does it, Shift and F13 too, not only text. Taps on the same device cost 38–45 ms and keep 60 fps. The daemon and the link add under 1 ms to each key: the time is spent between the helper sending the key and the app drawing it.
 
 | Keys 100 ms apart | Local, iOS 26.5 | Local, iOS 27.2, same model | Production host, iOS 27.2 |
 |---|---|---|---|
 | Device stage, p50 | 27 ms | 30 ms | 935 ms |
 | Simulator fps | 60 | 58 | 24 |
 
-Not the cause: the iOS version, the device model, the text field (keys with no focused field cost the same), the network and the daemon. The host was idle (one lease). The suspect is how the simulator runs there: as a tenant account without a graphical session, under `os_user` isolation. It is not verified.
+A recording shows the device itself pausing: during a burst of keys the helper made no frame for 1.1 s, because the screen did not change. Keys and touches go through the same HID connection of the helper, so the cost is in the simulator's handling of key events, not in sending them. The helper's `key down|up … parse+send=` debug lines measure the send itself.
+
+Not the cause: the iOS version, the device model, the text field (keys with no focused field cost the same), the network, the daemon and the encoder. The host was idle (one lease). The suspect is how the simulator runs there: as a tenant account without a graphical session, under `os_user` isolation. It is not verified. A `spindump` of the host during a burst of keys shows which process spends the time.
 
 ### A WebKit page may stay on "Connecting…" at the start
 
