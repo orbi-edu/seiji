@@ -169,6 +169,7 @@ Exercises the real host path for one user, as the daemon would, without a lease 
 | `maestro --version` | only when `maestro` is configured | `maestro.bin --version` with `maestro.javaHome`. |
 | `axe --version` | `--platform ios` | `axe.bin --version` as the user's account (30 s limit). |
 | `seiji-sim --version` | `--platform ios` | `viewer.simBin --version` as the user's account (30 s limit). |
+| `simulator preferences table` | `--platform ios` | Creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666` if it does not exist, as `seiji serve` does at startup, and prints its state. Under `os_user` it fails unless the mode is `666`, because the simulators of every tenant account must write it; in shared mode it fails when the daemon account cannot write it. Without it, simulators keep no preference cache, and keys take seconds ([troubleshooting.md](troubleshooting.md#keys-are-seconds-late)). |
 | `create <platform> <model>` | always | Creates a device of the platform's `defaultModel`: simulator `seiji-doctor-<8 hex>`, or an emulator on the first free even port of `android.consolePortRange` that no active lease holds. |
 | `boot` | always | Waits for boot with the configured boot timeout. |
 | `screenshot` | always | Captures a JPEG through `sips`. |
@@ -186,6 +187,8 @@ uid=601(seiji-alice) gid=20(staff) groups=20(staff),701(seiji-tenants)
 <axe version>
 == seiji-sim --version
 seiji-sim 0.1.0
+== simulator preferences table
+apple.sim.cfprefs.user.daemonv: shared, mode 666
 == create ios iphone-16
 device <UDID>
 == boot

@@ -33,6 +33,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Manifest** | `manifest.json` of a run (schema `seiji.run.v1`): status, verdict, device, app, input, step records, and every file with its size and SHA-256. |
 | **MCP** | The Model Context Protocol: the JSON-RPC protocol through which AI agents list and call Seiji's tools. |
 | **Op lock** | The lock of one lease that serializes its device operations (boot, install, device tools, screen reads, screenshots, runs, viewer input), so one device has at most one driver at a time. |
+| **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |
 | **Reaper** | The 15 s loop in `seiji serve` that releases leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |

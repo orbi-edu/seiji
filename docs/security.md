@@ -13,6 +13,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Maestro flows](#maestro-flows)
 - [Recorded runs and evidence](#recorded-runs-and-evidence)
 - [Android and the shared adb server](#android-and-the-shared-adb-server)
+- [Simulators share one preferences table](#simulators-share-one-preferences-table)
 - [Uploads and downloads](#uploads-and-downloads)
 - [The viewer](#the-viewer)
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
@@ -242,6 +243,14 @@ If users must not reach each other's devices, offer only iOS: leave out the `and
 
 > **Note:** Android on EC2 Mac (Hypervisor.framework on bare metal) is not verified.
 
+## Simulators share one preferences table
+
+Every iOS simulator on the host, of every account, keeps the change counters of its preferences in one POSIX shared memory object, `apple.sim.cfprefs.user.daemonv`. The simulator runtime fixes the name. `seiji serve` creates the object at startup with mode `0666`, because a simulator can keep its preference cache only when its account can write the object ([viewer-performance.md](viewer-performance.md#10-keys-took-seconds-on-the-simulators-of-every-account-but-one)).
+
+So any local process can read and write the counters of every tenant's simulators. The counters hold no preference values. A process that writes them can make other tenants' apps reload their preferences more often, or miss a change until the next one. A process that reads them can see when a preferences domain changes in another tenant's simulator.
+
+Before Seiji created the object, the first account that booted a simulator owned it with mode `0644`: every other account could read that account's counters, and only that account's simulators kept a preference cache.
+
 ## Uploads and downloads
 
 | Path | Control |
@@ -386,6 +395,7 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 - **No token expiry, roles or rate limits.** Evidence links need the token too (see [`publicUrl` links](#publicurl-links)).
 - **Viewer link and sessions.** A viewer link opens for anyone in its first 60 s. A session lives up to `viewer.sessionHours` unless its lease ends first. Disabling or removing the user ends it, and so does disabling or removing the admin who asked for a link to another user's lease; nothing else revokes it. Without an `https://` `publicUrl` the cookie is not `Secure`. The viewer works on iOS only. See [The viewer](#the-viewer).
 - **The screen helper uses private frameworks.** `seiji-sim` drives the simulator through SimulatorKit's `SimDeviceLegacyHIDClient` and the framebuffer IOSurface, like AXe. A new Xcode can break it. It was verified on Xcode 27.2 with an iOS 26.5 runtime under `shared` isolation; `seiji doctor` checks it as the tenant. idb reports that iOS 27 runtimes may drop this legacy input path; if they do, touches stop working in the viewer while the picture keeps playing.
+- **Simulators share one preferences table.** Every account can write it. See [Simulators share one preferences table](#simulators-share-one-preferences-table).
 - **Tunnels use the shared loopback.** Any local process can connect to an open tunnel's port on the host while it is open, and so reach the developer's dev server. See [Tunnels (`seiji forward`)](#tunnels-seiji-forward).
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
 

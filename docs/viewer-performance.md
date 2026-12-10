@@ -6,7 +6,6 @@ This document records how the viewer spends its time, what made it slow or broke
 
 - [Where the time of a tap goes](#where-the-time-of-a-tap-goes)
 - [Findings](#findings)
-- [Open problems](#open-problems)
 - [What does not help](#what-does-not-help)
 - [How to measure](#how-to-measure)
 
@@ -92,24 +91,13 @@ What is left on the production host is mostly the link: the upload and the way d
 - **Cause:** a page measures its decoder's hold only after 30 frames came out, and the daemon took an unmeasured page to hold none. WebKit's decoder kept the first 2 frames for more to come, so the page acknowledged nothing; the daemon judged it congested and waited for those acknowledgements before it sent anything more.
 - **Fix:** until a page has measured its decoder, the daemon takes it to hold 8, the most WebKit's holds; the page sends its first measurement whatever it is, so a Chrome page goes to 0.
 
-## Open problems
+### 10. Keys took seconds on the simulators of every account but one
 
-### Keys are slow on the production host's simulator
-
-While keys come, the simulator on the production host drops from 60 fps to 20–26 fps, and a key takes about 100 ms (p50) to 2.3 s (p95) to show. A burst of keys 30 ms apart builds a queue of about 1.3 s. Every kind of key does it, Shift and F13 too, not only text. Taps on the same device cost 38–45 ms and keep 60 fps. The daemon and the link add under 1 ms to each key: the time is spent between the helper sending the key and the app drawing it.
-
-| Keys 100 ms apart | Local, iOS 26.5 | Local, iOS 27.2, same model | Production host, iOS 27.2 |
-|---|---|---|---|
-| Device stage, p50 | 27 ms | 30 ms | 935 ms |
-| Simulator fps | 60 | 58 | 24 |
-
-A recording shows the device itself pausing: during a burst of keys the helper made no frame for 1.1 s, because the screen did not change. Keys and touches go through the same HID connection of the helper, so the cost is in the simulator's handling of key events, not in sending them. The helper's `key down|up … parse+send=` debug lines measure the send itself.
-
-Not the cause: the iOS version, the device model, the text field (keys with no focused field cost the same), the network, the daemon and the encoder. The host was idle (one lease).
-
-The device's own logs point at the push daemon. On the production host, `apsd` reconnects to the push service about 13 times a second: TLS connects, then it asks the host for the device's certificate, gets `Could not get certificate from simulator … MobileActivation … "Failed to create reference key."`, closes and tries again. A local simulator connects once. The loop floods `cfprefsd`, which every app asks for its preferences: 1779 errors a second on the production host against about 0 locally. The keys wait for it: during a burst of 40 keys, Safari locally handled each key as it came, with no preference reloads; on the production host it began 1 to 5 s late, with about 1300–1500 reloads from `cfprefsd`, some 35–50 for each key. Taps ask for far fewer preferences.
-
-Stopping `apsd` in the device (`simctl spawn <udid> launchctl bootout system/com.apple.apsd`, now done at every boot: `ios.stopPushDaemon`) cut the `cfprefsd` errors on the production host from about 1500 to 1 a second, near the local figure. It helps the keys only in part: in the same burst, Safari began 1.1 s late instead of 5.2 s (the 5.2 s from one run on a new device), and still reloaded its preferences from `cfprefsd` some 1650 times, about 40 for each key, where a local simulator reloads none. So `apsd` adds load, but the main cost is that the production host's simulators keep no preference cache. The suspect for both is the same: under `os_user` the simulator runs as a tenant account that never logged in, so the host cannot create the key `apsd` asks for, and the preference cache, which lasts only while change notices reach the process, may never hold. A device in a tenant account with a login session, on the same host, tells.
+- **Symptom:** on the production host, a key took about 100 ms (p50) to 2.3 s (p95) to show, a burst of keys 30 ms apart built a queue of about 1.3 s, and the simulator dropped from 60 to 20–26 fps while keys came. Taps cost 38–45 ms. In the first 3 minutes after a boot it was worse: Safari handled keys 3 to 10 s after they were sent.
+- **Cause:** a simulator's `cfprefsd` writes a change counter for each preferences domain into the POSIX shared memory object `apple.sim.cfprefs.user.daemonv`, and its apps keep their cached values while the counter does not move. The runtime fixes the name, so all simulators of all accounts on the host share one object. The first account that booted a simulator after the host started created it with mode `0644`. The `cfprefsd` of every other account could not open it to write (`cfprefsd could not create a shmem named apple.sim.cfprefs.user.daemonv` in the device log) and kept its counters on a private page, while its apps read the first account's counters, which never matched theirs. Every lookup of a preference became a round trip to `cfprefsd`, and the keys waited behind them.
+- **Evidence:** on the production host the object belonged to another tenant, mode `644`. In 6 s, SpringBoard logged `Contents Need Refresh: Yes (Cached: 21, Newest: 511, …)` 26195 times in a tenant's simulator and 0 times in the owner's, and `cfprefsd` wrote 69203 log lines in 10 s against 494. The host's admin account was hit the same way, and so was an iOS 26.5 runtime, so neither the iOS version nor the tenant setup mattered. The name and the fallback come from the runtime's `CoreFoundation` (`-[CFPrefsDaemon _initializeShmemPage:]`, `-[_CFXPreferences shmemForRole:name:]`).
+- **Fix:** `seiji serve` creates the object at startup, before any simulator boots, with mode `0666`, and `seiji doctor` checks it (`simulator preferences table`). Every account's `cfprefsd` then writes the counters its apps read. When the object was made `0666` on the production host, SpringBoard's count fell to 0 for the three accounts tested, `cfprefsd` wrote 80–390 lines in 10 s, and Safari handled each key as it was sent, 50 s after a boot. If an account created the object before the daemon started, the daemon logs an error ([troubleshooting.md](troubleshooting.md#keys-are-seconds-late)). [security.md](security.md#simulators-share-one-preferences-table) says what the shared object exposes.
+- **Before that:** the device logs first pointed at the push daemon, which reconnected about 13 times a second because the host could not give it a certificate. Stopping it at every boot (`ios.stopPushDaemon`) cut the `cfprefsd` errors from about 1500 to 1 a second and the first key's delay from 5.2 to 1.1 s, but Safari still reloaded its preferences about 40 times for each key. (#42)
 
 ## What does not help
 
