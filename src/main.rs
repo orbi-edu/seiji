@@ -436,6 +436,9 @@ fn build_pool(config: Config) -> Result<Arc<Pool>> {
 async fn serve(config: Config) -> Result<()> {
     init_tracing();
     let addr = format!("{}:{}", config.listen.host, config.listen.port);
+    if config.ios.is_some() {
+        share_prefs_table();
+    }
     let pool = build_pool(config)?;
     pool.recover().await?;
     let shutdown = CancellationToken::new();
@@ -465,6 +468,17 @@ async fn serve(config: Config) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// Creates the simulators' preferences table before any simulator does (`src/simprefs.rs`).
+fn share_prefs_table() {
+    use seiji::simprefs::{NAME, REMEDY, Table, share};
+    match share(NAME) {
+        Ok(Table::Created) => tracing::info!("created the simulators' preferences table {NAME} with mode 666"),
+        Ok(Table::Shared) => {}
+        Ok(table) => tracing::error!("the simulators' preferences table {NAME} is {table}: {REMEDY}"),
+        Err(e) => tracing::warn!("cannot check the simulators' preferences table: {e:#}"),
+    }
 }
 
 /// Exercises the real host path for one user without touching their budget.
@@ -504,6 +518,14 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
             "{}",
             runner.run(&account, spec, Duration::from_secs(30), &never).await?.check("seiji-sim --version")?.text()
         );
+        step("simulator preferences table");
+        let table = seiji::simprefs::share(seiji::simprefs::NAME)?;
+        println!("{}: {table}", seiji::simprefs::NAME);
+        let uid = match &account.os_user {
+            Some(os_user) => tenant::lookup(os_user)?.with_context(|| format!("no macOS account {os_user:?}"))?.uid,
+            None => unsafe { libc::geteuid() },
+        };
+        anyhow::ensure!(table.serves(uid), "{} cannot write it: {}", account.name, seiji::simprefs::REMEDY);
     }
 
     let model =

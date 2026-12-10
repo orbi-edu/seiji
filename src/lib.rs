@@ -11,6 +11,7 @@ pub mod maestro;
 pub mod mcp;
 pub mod pool;
 pub mod runs;
+pub mod simprefs;
 pub mod store;
 pub mod tenant;
 pub mod viewer;

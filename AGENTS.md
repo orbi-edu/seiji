@@ -46,6 +46,7 @@ document in the same commit.
 | `src/evidence.rs` | Evidence: copy-out from the tenant, manifest and SHA-256s, Markdown summary, step parsers, zip. |
 | `src/devices.rs` | The `Devices` trait and `HostDevices`: lifecycle, input, captures, device ops, XCTest, crashes. |
 | `src/ios.rs` | Command builders for `simctl`, AXe and `seiji-sim`, and the install, XCTest and crash scripts. |
+| `src/simprefs.rs` | The preferences table that every iOS simulator on the host shares: `seiji serve` creates it with mode `0666`, `seiji doctor` checks it. |
 | `src/maestro.rs` | Maestro CLI calls with a driver port for each lease. |
 | `src/exec.rs` | `Runner`: runs a command as a user's account, captures output or streams it to a file, kills or interrupts process groups. |
 | `src/tenant.rs` | Root helpers and tenant account provisioning. Security-critical. |
