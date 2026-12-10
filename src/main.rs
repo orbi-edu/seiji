@@ -521,11 +521,12 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
         step("simulator preferences table");
         let table = seiji::simprefs::share(seiji::simprefs::NAME)?;
         println!("{}: {table}", seiji::simprefs::NAME);
-        let uid = match &account.os_user {
-            Some(os_user) => tenant::lookup(os_user)?.with_context(|| format!("no macOS account {os_user:?}"))?.uid,
-            None => unsafe { libc::geteuid() },
+        let usable = match &account.os_user {
+            // Every tenant's simulators must write it, not only this user's.
+            Some(_) => table.is_shared(),
+            None => table.serves(unsafe { libc::geteuid() }),
         };
-        anyhow::ensure!(table.serves(uid), "{} cannot write it: {}", account.name, seiji::simprefs::REMEDY);
+        anyhow::ensure!(usable, "{table}: {}", seiji::simprefs::REMEDY);
     }
 
     let model =

@@ -506,14 +506,15 @@ When a run does not pass, Seiji adds a screenshot of the screen to the result. I
 
 **Cause:** All simulators on the host share one table of preference change counters, a POSIX shared memory object. An account booted a simulator before `seiji serve` started, for example an admin who opened Simulator after the host restarted, and created the table with mode `0644`. Only that account's simulators can write it. The apps in every other account's simulators keep no preference cache and ask `cfprefsd` for every value. [viewer-performance.md](viewer-performance.md#10-keys-took-seconds-on-the-simulators-of-every-account-but-one) has the details.
 
-**Fix:** Reboot the host. Or remove the table as root and restart the daemon, which creates it again with mode `0666`. The restart releases every lease (`server_shutdown`). A simulator that keeps running uses the old table until it boots again.
+**Fix:** Reboot the host. Or stop the daemon, so that no lease boots a simulator, remove the table as root, and start the daemon again, which creates it with mode `0666`. Stopping releases every lease (`server_shutdown`). Do not boot a simulator by hand meanwhile: it would create the table again with mode `0644`.
 
 ```sh
+sudo launchctl bootout system/dev.seiji.daemon
 sudo /usr/bin/python3 -c 'import _posixshmem; _posixshmem.shm_unlink("apple.sim.cfprefs.user.daemonv")'
-sudo launchctl kill SIGTERM system/dev.seiji.daemon
+sudo launchctl bootstrap system /Library/LaunchDaemons/dev.seiji.daemon.plist
 ```
 
-Then check it:
+Then check it. The step `simulator preferences table` must print `shared, mode 666` or `created, mode 666`:
 
 ```sh
 sudo -u seiji seiji doctor alice --platform ios

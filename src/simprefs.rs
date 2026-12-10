@@ -35,6 +35,11 @@ pub enum Table {
 }
 
 impl Table {
+    /// Whether the simulators of every account can write the table.
+    pub fn is_shared(self) -> bool {
+        matches!(self, Table::Created | Table::Shared)
+    }
+
     /// Whether the simulators of the account `uid` can write the table.
     pub fn serves(self, uid: u32) -> bool {
         match self {
@@ -60,37 +65,45 @@ pub const REMEDY: &str = "the simulators of other accounts keep no preference ca
 late. Reboot the host, or remove the table as root and restart seiji: see \"Keys are seconds late\" in \
 docs/troubleshooting.md";
 
+/// The umask is process-wide: two callers that clear and restore it at once could leave it cleared.
+static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `shm_open(name, O_RDWR | O_CREAT | O_EXCL, mode)` with the umask cleared, so the object gets
+/// `mode` exactly.
+fn create_exclusive(name: &CString, mode: u32) -> io::Result<libc::c_int> {
+    let _umask = UMASK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `name` is a valid C string; umask and shm_open keep no pointer.
+    unsafe {
+        let old = libc::umask(0);
+        let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode as libc::c_uint);
+        let error = io::Error::last_os_error();
+        libc::umask(old);
+        if fd < 0 { Err(error) } else { Ok(fd) }
+    }
+}
+
 /// Creates the table `name` with mode `0666` if it does not exist, or reports who can write it.
 ///
-/// The process umask applies to `shm_open`, so this clears it for the call. Call it before other
-/// threads create files.
+/// It clears the process umask for the call, so call it before other threads create files.
 pub fn share(name: &str) -> Result<Table> {
     let cname = CString::new(name)?;
-    // SAFETY: `cname` is a valid C string; umask and shm_open take no pointers we keep.
-    let fd = unsafe {
-        let old = libc::umask(0);
-        let fd =
-            libc::shm_open(cname.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, SHARED_MODE as libc::c_uint);
-        libc::umask(old);
-        fd
-    };
-    if fd >= 0 {
-        // SAFETY: `fd` is the descriptor shm_open just returned.
-        let sized = unsafe { libc::ftruncate(fd, BYTES) };
-        let error = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        if sized != 0 {
-            // A table of size 0 would make cfprefsd's own ftruncate decide; leave none behind.
-            unsafe { libc::shm_unlink(cname.as_ptr()) };
-            return Err(error).with_context(|| format!("sizing the shared memory object {name}"));
+    match create_exclusive(&cname, SHARED_MODE) {
+        Ok(fd) => {
+            // SAFETY: `fd` is the descriptor shm_open just returned.
+            let sized = unsafe { libc::ftruncate(fd, BYTES) };
+            let error = io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            if sized != 0 {
+                // A table of size 0 would make cfprefsd's own ftruncate decide; leave none behind.
+                unsafe { libc::shm_unlink(cname.as_ptr()) };
+                return Err(error).with_context(|| format!("sizing the shared memory object {name}"));
+            }
+            return Ok(Table::Created);
         }
-        return Ok(Table::Created);
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(error) => return Err(error).with_context(|| format!("creating the shared memory object {name}")),
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::EEXIST) {
-        return Err(error).with_context(|| format!("creating the shared memory object {name}"));
-    }
-    // SAFETY: as above.
+    // SAFETY: `cname` is a valid C string.
     let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0 as libc::c_uint) };
     if fd < 0 {
         let error = io::Error::last_os_error();
@@ -147,14 +160,8 @@ mod tests {
         unlink(&n);
         let c = CString::new(n.as_str()).unwrap();
         // What a simulator's cfprefsd leaves: mode 0644, owned by the account that booted first.
-        let fd = unsafe {
-            let old = libc::umask(0);
-            let fd = libc::shm_open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o644 as libc::c_uint);
-            libc::umask(old);
-            fd
-        };
-        assert!(fd >= 0, "{}", io::Error::last_os_error());
-        unsafe { libc::close(fd) };
+        let fd = create_exclusive(&c, 0o644);
+        unsafe { libc::close(fd.unwrap()) };
         let found = share(&n);
         unlink(&n);
         let me = unsafe { libc::geteuid() };
