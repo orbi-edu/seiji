@@ -1,7 +1,75 @@
 # Plan: building the cluster
 
-> **Status:** plan for [cluster.md](cluster.md), not started. Each step is one pull request. A
-> step lists what it needs first and what proves it done.
+> **Status:** in progress. This file is the source of truth for the work on [cluster.md](cluster.md):
+> what is done, what comes next, and how each step is built and checked. Each step is one pull
+> request, and that pull request updates the [Progress](#progress) table. Someone who picks the
+> work up with no other context starts at [How to work on this plan](#how-to-work-on-this-plan),
+> then [Progress](#progress).
+
+## Contents
+
+- [How to work on this plan](#how-to-work-on-this-plan)
+- [Progress](#progress)
+- [Milestones](#milestones)
+- [Decisions taken for the plan](#decisions-taken-for-the-plan)
+- [Shared contracts](#shared-contracts)
+- [Cluster](#cluster)
+- [Linux](#linux)
+- [Control node](#control-node)
+- [Releases and updates](#releases-and-updates)
+- [Infrastructure](#infrastructure)
+
+## How to work on this plan
+
+1. **Read first:** [AGENTS.md](../../AGENTS.md), [cluster.md](cluster.md), then the step below.
+   AGENTS.md rules apply to every step: English, short sentences, docs in the same pull request,
+   a test that fails before a bug fix, the privilege boundary, the billing rules.
+2. **One step, one branch, one pull request.** Branch `cluster/<step>-<slug>`, for example
+   `cluster/c1-async-store`. A step may split into several pull requests when it is large; each
+   leaves `main` working.
+3. **Before every push:** `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
+   `cargo test --locked`. All three pass. `tests/tern.rs::admin_watches_another_users_device_from_the_users_tab`
+   fails on `main` on some machines without a matching Tern build; a step does not fix or skip it.
+4. **The single-host mode keeps working at every step.** Without a `cluster` section, `seiji
+   serve` behaves as before the step. Existing tests change only when the behavior they check
+   changes on purpose.
+5. **Interfaces are part of the step.** A new MCP argument or field goes into
+   [mcp.md](../mcp.md); a config key into [configuration.md](../configuration.md); a command into
+   [cli.md](../cli.md); an end reason into [concepts.md](../concepts.md) and
+   [glossary.md](../glossary.md); a root command or a trust change into
+   [security.md](../security.md).
+6. **Infrastructure steps (I1–I5) change real hosts, Kubernetes or Cloudflare.** Each needs the
+   operator's approval right before it runs. Code steps never change production.
+7. **Progress:** the step's pull request sets its row in [Progress](#progress) to `done` with the
+   pull request number, and writes down anything the next steps must know under the step's
+   **Notes**.
+
+## Progress
+
+| Step | Status | Pull request | Notes |
+|---|---|---|---|
+| Design | done | #44 | [cluster.md](cluster.md) |
+| C1 | in progress | | |
+| C2 | not started | | |
+| C3 | not started | | |
+| C4 | not started | | |
+| C5 | not started | | |
+| C6 | not started | | |
+| C7 | not started | | |
+| C8 | not started | | |
+| C9 | not started | | |
+| C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
+| C11 | not started | | |
+| L1 | in progress | | |
+| L2 | not started | | |
+| K1 | not started | | |
+| K2 | not started | | |
+| K3 | not started | | waits for the bucket (I5) for a real host |
+| R1 | in progress | | |
+| R2 | not started | | needs the signing key and a GitHub Environment |
+| R3 | not started | | |
+| R4 | not started | | |
+| I1–I5 | not started | | each needs approval before it runs |
 
 ## Milestones
 
@@ -9,7 +77,7 @@
 |---|---|---|
 | M1. Foundation | C1, C2, L1, R1 | One host as today, on async and single-request writes; Seiji builds on Linux; releases carry binaries |
 | M2. Replicated store | C3, C4, K1 | The state lives in rqlite; nodes publish what they run against a model catalog; a control node image exists |
-| M3. Join | C5, C6, K2, I2 | A cluster starts with `seiji cluster init`; the control node runs on a plain host, in a container or in Kubernetes (yours: Kubernetes); a host joins with `seiji node join` over Mesh, a tailnet or a LAN |
+| M3. Join | C5, C6, K2, I2 | A cluster starts with `seiji cluster init`; the control node runs on a plain host, in a container or in Kubernetes; a host joins with `seiji node join` over Mesh, a tailnet or a LAN |
 | M4. Two device nodes | C7, I1, I3 | The Mac and the Linux Android host serve one URL; leases land on the node that can run them |
 | M5. Failover and cut over | C8, C9, I4 | A lost node costs only its leases, and no node is a leader to lose; production runs as a cluster |
 | M6. Operations | C10, C11, R2, R3, R4, K3, I5 | S3, remote admin, signed updates rolled out node by node, backups |
@@ -50,255 +118,326 @@ flowchart LR
 
 ## Decisions taken for the plan
 
-Until you choose otherwise, the plan uses these defaults. Each can change without redoing a step.
+Until the operator chooses otherwise, the plan uses these defaults. Each can change without
+redoing a step.
 
 | Decision | Default | Changes when |
 |---|---|---|
-| Third vote | a control node; it runs anywhere, and yours runs in your Kubernetes cluster (decided) | a second control node in another failure domain |
-| Node network | Cloudflare Mesh, since people are already on WARP; Tailscale and LAN are built and tested too | you pick Tailscale for the first cluster |
+| Third vote | a control node; it runs anywhere (the first one runs in Kubernetes) | a second control node in another failure domain |
+| Node network | Cloudflare Mesh; Tailscale and LAN are built and tested too | the operator picks Tailscale |
 | Update mode | `approve`: a person starts each rollout | the first releases went through without trouble; then `auto` |
 | Canary | the node with the fewest users | the cluster grows |
 | Isolation on Linux | `shared` first | a second team uses Android |
 | Builds and evidence | on the node's disk until C10 | the bucket exists (I5) |
+| Versions | one version for the binary, the plugin and the release tag (`vX.Y.Z`) | never |
+
+## Shared contracts
+
+These shapes are fixed early so that later steps build on them. A step that must change one says
+so in its pull request and updates this section.
+
+### The store request API (C1)
+
+All SQL goes through two calls on an internal backend, so the SQLite file and rqlite run the same
+statements:
+
+```rust
+pub struct Stmt { pub sql: &'static str /* or String */, pub params: Vec<Value> }
+pub enum Value { Null, Integer(i64), Real(f64), Text(String), Blob(Vec<u8>) }
+pub struct Rows { pub rows: Vec<Vec<Value>> }          // one per query, columns by index
+pub struct Exec { pub rows_affected: u64, pub last_insert_id: i64, pub returning: Rows }
+
+async fn query(&self, stmt: Stmt) -> Result<Rows>;
+async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>>;
+```
+
+- A statement that fails rolls back its whole request when `transaction` is true.
+- No `Store` method reads, decides in Rust, then writes. A condition goes into the SQL
+  (`INSERT … SELECT … WHERE`, a `CHECK` assertion on a temporary table, `RETURNING`).
+- Rows decode by column index through small helpers (`i64_at`, `opt_text_at`, …), the same for
+  both backends.
+- Time comes from Rust (`now()`) as a parameter, as today, except where a step says the database
+  clock decides (heartbeats and lost-node checks use `unixepoch()`).
+
+### Assertions
+
+A condition that must abort a request uses a named `CHECK` on a temporary table, so the error says
+which check failed and both backends behave the same:
+
+```sql
+CREATE TEMP TABLE _assert (ok INTEGER NOT NULL, CONSTRAINT budget_left CHECK (ok));
+INSERT INTO _assert SELECT …;
+DROP TABLE _assert;
+```
+
+The store maps a failed named constraint to the user-facing error Seiji shows today.
+
+### Node identity
+
+`cluster.nodeId` is the node's id in every table (`leases.node_id`, `nodes.id`). Without a
+`cluster` section the node id is `local`.
+
+### The node API (C5)
+
+`/node/v1/…` on its own listener, mutual TLS with the cluster CA, a `Seiji-Node-Api: 1` header on
+every request and response. A request on behalf of a user carries the user id; the receiving node
+re-reads the user from the store and runs today's checks.
 
 ## Cluster
 
-### C1. Async `Store`
+### C1. Async `Store` behind the request API
 
-Behaviour does not change. `Store` turns async (the SQLite file is driven on a blocking thread),
-and its ~70 callers await it. This removes the blocking that a network store would add on a
-Tokio thread.
+Behaviour does not change.
 
-- Needs: nothing.
-- Done: the whole suite passes unchanged; `cargo clippy` and `cargo fmt --check` are clean.
+- **Build:**
+  - `src/store.rs`: an internal backend with `query` and `execute` ([Shared contracts](#the-store-request-api-c1));
+    the SQLite backend runs them on a blocking thread (`tokio::task::spawn_blocking`) over the
+    one connection behind a mutex; every public `Store` method becomes `async` and goes through
+    the backend.
+  - Callers in `src/pool.rs`, `src/runs.rs`, `src/mcp.rs`, `src/http.rs`, `src/viewer.rs`,
+    `src/forward.rs`, `src/main.rs` (CLI commands get a runtime) and `tests/` await them.
+  - Multi-step methods (`add_user`, `remove_user`, migrations) keep their logic in this step but
+    run through `execute` with `transaction = true` where they write.
+- **Tests:** the whole suite, unchanged.
+- **Done:** the suite passes; `Store` has no method that holds the SQLite connection across an
+  `await`.
 
 ### C2. One logical change, one request
 
-Every multi-step write becomes a single batch of statements with conditions in SQL: admission
-(user, budget, `maxConcurrent`, capacity, insert), `end_lease` (conditional update with
-`RETURNING`, so only one caller destroys the device), `remove_user`, migrations. The admission
-lock stays for now; the batch is what makes it safe without the lock later.
-
-- Needs: C1.
-- Done: a new test races two admissions for the last slot through the store alone and gets one
-  lease; the suite passes.
+- **Build:**
+  - Admission: one `execute` request with named assertions for the user (exists, enabled),
+    budget (unless unlimited), `maxConcurrent` and the platform's capacity, then the `INSERT` of
+    the `booting` lease. The admission lock stays; it now guards only port selection.
+  - `end_lease`: `UPDATE … WHERE id = ? AND status != 'ended' RETURNING id`; `true` when a row came
+    back.
+  - `remove_user`: an assertion that the user has no active lease, then the deletes, in one
+    request.
+  - `add_user`: the seat check as an assertion.
+  - Migrations: a `meta` table with `schema_version`; each migration is one request that checks
+    and raises it.
+  - A partial unique index on active leases' driver ports.
+- **Tests:** two admissions for the last slot, raced through the store with no lock, give one
+  lease and one "host is full"; a budget, a concurrency and a disabled-user refusal return
+  today's messages; `end_lease` called twice returns `true` once.
+- **Done:** the suite passes, plus the new tests.
 
 ### C3. rqlite backend
 
-`Store` gains an rqlite transport (HTTP, mutual TLS) next to the SQLite file. Same SQL. A config
-key picks it. CI runs the suite twice: on SQLite, and on a local `rqlited` (rqlite tests skip when
-`rqlited` is not on `PATH`, as the Tern tests do for `tern`). `seiji cluster import` loads an
-existing `seiji.db` into rqlite.
-
-- Needs: C2.
-- Done: both CI jobs pass; a three-node `rqlited` on one machine survives killing one voter in a
-  test.
+- **Build:**
+  - `src/store.rs`: an rqlite backend over HTTP (`reqwest`, already a dependency):
+    `/db/execute?transaction` for writes, `/db/query?level=strong` for reads that decide and
+    `level=weak` for lists; JSON values mapped to `Value`; per-statement errors mapped like
+    SQLite's; optional mutual TLS.
+  - Config: a `store` section (`kind: "sqlite" | "rqlite"`, URL, TLS files), default SQLite at
+    today's path; [configuration.md](../configuration.md).
+  - `seiji cluster import <seiji.db>`: loads a SQLite file into an empty rqlite (`/db/load`).
+- **Tests:** the store tests run on both backends (rqlite when `rqlited` is on `PATH`, skipped
+  otherwise); a three-node `rqlited` on one machine keeps serving after one voter is killed. CI
+  installs a pinned `rqlited` and runs both.
+- **Done:** both CI runs pass.
 
 ### C4. Nodes, heartbeat and the model catalog
 
-The `cluster` config section with `role` (`device` or `control`), the `nodes` and `models` tables,
-the heartbeat with capabilities and host facts, `leases.node_id`, and `seiji cluster nodes`,
-`status`, `drain`, `undrain`, `models`. A node runs the catalog models its host has; a single host
-fills the catalog from its `ios.models` and `android.models` at start, so today's config keeps
-working.
-
-- Needs: C2.
-- Done: an in-process test runs two Seiji nodes on one shared database (a SQLite file is enough
-  for cluster logic); each lists the other; a node without a model's runtime does not offer it.
+- **Build:**
+  - Config `cluster`: `nodeId`, `role` (`device` | `control`), `advertise` (list), `publicUrl`,
+    `labels`, `heartbeatSeconds`, `workerLostSeconds`.
+  - Tables `nodes` and `models`; `leases.node_id`. The heartbeat task writes the node's row
+    (capabilities, host facts, commit, state, `heartbeat_at = unixepoch()`).
+  - The catalog: a single host fills `models` from `ios.models` and `android.models` at start when
+    the table is empty, so today's config keeps working; a node offers the catalog models its host
+    can run (iOS: device type and runtime that `simctl` lists; Android: the AVD and `/dev/kvm`).
+  - `seiji cluster nodes | status | drain | undrain | models` (local store).
+  - A test harness that starts several Seiji nodes in one process on one shared database.
+- **Tests:** two in-process nodes list each other with models and capacity; a node without a
+  model's runtime does not offer it; drain shows in `nodes`.
+- **Done:** the suite passes, plus the new tests; the single host shows itself as node `local`.
 
 ### C5. Cluster CA and the node API
 
-`seiji cluster ca init` makes the offline root and the enrollment intermediate. The node API
-(`/node/v1/…`) on its own listener: mutual TLS only, versioned, with the deny list checked on every
-handshake.
+- **Build:**
+  - `seiji cluster ca init`: an offline root and an enrollment intermediate (`rcgen`); files with
+    mode `600`.
+  - The node API listener: `rustls` with client certificates required, the CA chain checked, the
+    deny list (`revoked_certs` table) checked per connection, the version header checked.
+  - A node API client with the node's certificate.
+- **Tests:** a client without a certificate, with one from another CA, with a revoked one, or with
+  an unknown version header is refused; a valid one gets through.
+- **Done:** the suite passes, plus the new tests; [security.md](../security.md) has the CA.
 
-- Needs: C4.
-- Done: a node refuses a client without a certificate, one from another CA, one on the deny list,
-  and a node API version it does not know.
+### C6. Starting and joining
 
-### C6. Starting and joining: `cluster init`, tokens, `node join`, renewal
-
-`sudo seiji cluster init --role control|device` starts a cluster on its first node (root and
-enrollment CA, `rqlited` as the only voter, config, services, the first admin token). On the
-control node: `seiji cluster token create` (role, voter or replica, labels, lifetime, uses,
-approval), the enrollment endpoint, certificate signing and renewal, `approve`, `remove`. On the
-host: `sudo seiji node join` (key pair, host facts, address discovery for Tailscale, Mesh and LAN,
-reachability check of the control node and every peer, files and config, launchd or systemd
-services, tenant accounts, `rqlited -join`, first heartbeat, `seiji doctor --cluster`) and
-`sudo seiji node leave`. The [security.md](../security.md) review for the new root commands.
-
-- Needs: C5.
-- Done: in a test, a cluster starts with `init` and a second node joins it with a token and the
-  CA hash; a wrong hash, an expired token and a used token are refused; `remove` cuts the node
-  off at its next handshake; a certificate renews before it expires. On a real host, starting and
-  joining take one command each.
+- **Build:**
+  - `sudo seiji cluster init --role control|device`: CAs, `rqlited` as the only voter, config,
+    services (launchd or systemd), the first admin token, shown once.
+  - Join tokens (`join_tokens` table, stored hashed): `seiji cluster token create` with role,
+    voter or replica, labels, lifetime, uses, approval.
+  - The enrollment endpoint on the control node (server TLS, token auth), certificate signing,
+    renewal before expiry, `approve`, `remove` (drain, revoke, leave Raft).
+  - `sudo seiji node join <url> --token … --ca sha256:… [--network auto|tailscale|mesh|lan]
+    [--advertise host:port]…`: key pair, host facts, address discovery, reachability check,
+    files, config, services, tenant accounts, `rqlited -join`, first heartbeat,
+    `seiji doctor --cluster`. `sudo seiji node leave`.
+  - `seiji doctor --cluster`: quorum, every peer on every address, mutual TLS, certificate expiry,
+    clock skew, version skew.
+- **Tests:** init then join in one process (services and accounts behind a test seam); wrong CA
+  hash, expired, used and revoked tokens refused; renewal before expiry; `remove` cuts the node
+  off at its next handshake.
+- **Done:** the suite passes, plus the new tests; [security.md](../security.md) reviews the new
+  root commands; [cli.md](../cli.md) documents them.
 
 ### C7. Placement and routing
 
-Admission picks a node by model, labels and free slots, and boots on it through the node API.
-Lease tools, `release_device`, `share_screen`, screenshots, viewer links and the forward
-WebSocket go to the lease's home node. Peers pick a node address by order and `site` label.
-`list_device_models` and `budget_status` read the cluster. `acquire_device` gains `labels` and its
-result `node`.
-
-- Needs: C6.
-- Done: with two in-process nodes on `FakeDevices`, an agent on node A acquires a model that only
-  node B has, drives it, opens a viewer through B's URL, and releases it; the ledger shows one
-  lease on B.
+- **Build:**
+  - Admission across nodes: candidates by model, labels, fresh heartbeat, `active` state, free
+    slots; the C2 request gains the node assertion; the next candidate on a node refusal.
+  - Boot on the home node over the node API; lease tools, `release_device`, `share_screen`,
+    screenshots and viewer links forwarded to the home node; the forward WebSocket redirected to
+    the home node's `publicUrl`.
+  - Address choice by order and `site` label.
+  - `acquire_device` gains `labels`; its result and `budget_status` gain `node`;
+    `list_device_models` reads the cluster. [mcp.md](../mcp.md).
+- **Tests:** two in-process nodes on `FakeDevices`: an agent on A acquires a model only B has,
+  drives it, opens its viewer through B's URL and releases it; the ledger shows one lease on B; a
+  full B with a free A for the same model places on A.
+- **Done:** the suite passes, plus the new tests.
 
 ### C8. Activity on the home node, split reaper
 
-The home node keeps activity in memory, writes `last_activity_at` at most every 30 s and at the
-end, and reaps its own leases. Billing stays the same.
-
-- Needs: C7.
-- Done: the existing reaper tests pass per node; a test shows at most one activity write per
-  30 s during a burst of operations.
+- **Build:** activity in memory on the home node, written at most every 30 s and at the end; the
+  lease reaper per home node.
+- **Tests:** the reaper tests per node; at most one activity write per 30 s in a burst;
+  `server_restart` still bills to the last activity written.
+- **Done:** the suite passes, plus the new tests.
 
 ### C9. Lost nodes and cluster jobs, with no leader
 
-Every node runs the cluster jobs as conditional writes ([cluster.md](cluster.md#cluster-jobs-without-a-leader)):
-marking lost nodes and ending their leases `worker_lost` (new end reason in
-[concepts.md](../concepts.md) and [glossary.md](../glossary.md)), retention with per-item claims,
-schema migrations guarded by `meta.schema_version`. A node cut off from the store stops its own
-leases after `workerLostSeconds`.
-
-- Needs: C8.
-- Done: in-process tests with three nodes on one database: stopping node B's heartbeat ends only
-  B's leases as `worker_lost`, once, while A and C both run the job; two nodes running retention
-  at once delete each item once; two nodes starting with a new schema migrate once; a node that
-  cannot write ends its own leases and nobody else's.
+- **Build:** the jobs in [cluster.md](cluster.md#cluster-jobs-without-a-leader) on every node:
+  lost nodes and `worker_lost`, retention claims, guarded migrations; self-fencing of a node that
+  cannot write for `workerLostSeconds`; a returning node deletes devices whose lease ended.
+  `worker_lost` in [concepts.md](../concepts.md) and [glossary.md](../glossary.md).
+- **Tests:** three in-process nodes: B's heartbeat stops, A and C both run the job, B's leases end
+  once as `worker_lost`; two nodes running retention delete each item once; two nodes migrate
+  once; a node that cannot write ends only its own leases.
+- **Done:** the suite passes, plus the new tests.
 
 ### C10. Builds and evidence in S3
 
-Uploads, run files and retention in S3; downloads from any node; Roles Anywhere for nodes outside
-AWS.
-
-- Needs: C9 and the bucket (I5).
-- Done: a run's files download from a node that did not run it; retention deletes the objects.
+- **Build:** builds, run files and retention in S3; downloads from any node; credentials from the
+  environment or IAM Roles Anywhere.
+- **Tests:** against an S3-compatible server when one is on `PATH` (skipped otherwise): a run's
+  files download from a node that did not run it; retention deletes the objects.
+- **Done:** the suite passes; a real bucket only at I5.
 
 ### C11. Admin API and a remote CLI
 
-`seiji cluster …` and `seiji user …` work from an admin's machine against the control node's admin
-API with an admin token, so no one needs SSH to a host for day-to-day work.
-
-- Needs: C6.
-- Done: adding a user, making a join token and draining a node work from a laptop; a non-admin
-  token gets `403`.
+- **Build:** admin endpoints for users, tokens, nodes, models and rollouts on the control node;
+  `seiji cluster …` and `seiji user …` with `--url` and an admin token from the keychain.
+- **Tests:** each command works against an in-process control node; a non-admin token gets `403`.
+- **Done:** the suite passes, plus the new tests; [cli.md](../cli.md).
 
 ## Linux
 
 ### L1. Linux build of the Android path
 
-iOS code behind `cfg(target_os = "macos")`; screenshots encoded inside Seiji instead of `sips`;
-a CI job builds and tests on Linux (Android and core tests).
-
-- Needs: nothing. Runs beside C1.
-- Done: `cargo test` passes on Linux and macOS in CI; `seiji doctor --platform android` passes on
-  a Linux machine with KVM and the Android SDK, in `shared` mode.
+- **Build:**
+  - Compile on Linux: iOS-only code behind `cfg(target_os = "macos")` where it does not compile
+    elsewhere (the simulator preferences table, the Darwin signatures in `src/tenant.rs`); on
+    Linux the root helpers refuse with a clear error until L2, and `isolation.mode: "os_user"`
+    fails validation there.
+  - Screenshots: one JPEG path inside Seiji (the `image` crate: decode PNG, fit in 2000 px,
+    JPEG quality 85) for both platforms, replacing `sips`.
+  - CI: a Linux job (fmt, clippy, tests) beside the macOS one.
+- **Tests:** the suite on macOS and Linux; a screenshot test checks size and JPEG output.
+- **Done:** both CI jobs pass. On a real Linux host with KVM, `seiji doctor --platform android`
+  passes in `shared` mode (checked at I1).
 
 ### L2. Linux root helpers and services
 
-`exec-as`, `exec-drop`, `kill-as` on Linux (no launchd step, same order of privilege drop), the
-`nftables` IMDS rule, systemd units, and the [security.md](../security.md) review those need.
-
-- Needs: L1.
-- Done: `seiji doctor` passes for a tenant account on Linux; the security review is in the PR.
+- **Build:** `exec-as`, `exec-drop`, `kill-as` on Linux (no launchd step; `initgroups`, `setgid`,
+  `setuid`, then a failed `setuid(0)`); tenant provisioning on Linux; systemd units; the
+  `nftables` IMDS rule in the install docs; the [security.md](../security.md) review.
+- **Tests:** the helper argument and validation tests on Linux; a root test in CI on the Linux
+  runner (it has passwordless sudo) that provisions a tenant and runs a command as it.
+- **Done:** both CI jobs pass; `seiji doctor` for a tenant on a real Linux host at I1.
 
 ## Control node
 
 ### K1. Container image
 
-A multi-arch Linux image with `seiji` and a pinned `rqlited`, built by the release workflow and
-signed. Runs as a non-root user with a read-only root filesystem. Its first start on an empty
-volume runs `seiji cluster init`, with the CAs given as secrets.
-
-- Needs: L1.
-- Done: the image starts, answers `/healthz`, and joins a test rqlite cluster as a voter.
+- **Build:** a `Dockerfile` (Linux, multi-arch): `seiji` and a pinned `rqlited` with checksums;
+  non-root user; read-only root filesystem; one data volume; first start on an empty volume runs
+  `seiji cluster init` with the CAs from secrets. The release workflow builds and pushes it.
+- **Tests:** CI builds the image, starts it, checks `/healthz`, and joins it to a test rqlite
+  cluster.
+- **Done:** CI passes.
 
 ### K2. Control node packaging
 
-Three ways to run the control node, all tested:
-
-- **Plain host:** `seiji cluster init --role control` installs the systemd unit (Linux) or the
-  launchd job (macOS) and `rqlited`.
-- **Container:** a `compose.yaml` example with one volume.
-- **Kubernetes:** `deploy/k8s/`: the StatefulSet (one replica), the PersistentVolumeClaim, the
-  Service, the PodDisruptionBudget, a NetworkPolicy that admits only the node network and the
-  connector, and the Secret references. Overlays for the three node networks: the Tailscale
-  operator annotation, a cloudflared route for Mesh, an internal load balancer for a LAN or a
-  peered VPC.
-
-- Needs: K1, C3, C6.
-- Done: in CI, a control node starts each way (a Linux runner, Docker, kind); in kind, a
-  rescheduled pod keeps its Raft identity; a node outside joins it.
+- **Build:** the plain-host path (`seiji cluster init --role control`), a `compose.yaml`, and
+  `deploy/k8s/` (StatefulSet of one, PersistentVolumeClaim, Service, PodDisruptionBudget,
+  NetworkPolicy, Secret references) with overlays for Tailscale, Mesh and a LAN.
+- **Tests:** CI starts a control node each way (Linux runner, Docker, kind); in kind a rescheduled
+  pod keeps its Raft identity; a node outside joins it.
+- **Done:** CI passes; [install.md](../install.md) has the three ways.
 
 ### K3. Backups
 
-An hourly rqlite backup to S3 and a restore runbook.
-
-- Needs: K2, I5.
-- Done: a restore into an empty cluster brings back users, leases and runs.
+- **Build:** an hourly rqlite backup to S3; a restore runbook.
+- **Tests:** a restore into an empty cluster brings back users, leases and runs (S3-compatible
+  server in CI when available).
+- **Done:** CI passes; the runbook in [install.md](../install.md).
 
 ## Releases and updates
 
 ### R1. Release artifacts
 
-On a published release: `seiji` for macOS arm64 and Linux x86_64 and arm64, `seiji-sim`, the
-control node image, with SHA-256 files, next to the Tern plugin. The build records the commit
-(`seiji --version`).
-
-- Needs: L1 for the Linux artifacts (macOS can ship first).
-- Done: a test release has every artifact, and each binary reports the tag's commit.
+- **Build:** on a published release: `seiji` for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`
+  and `aarch64-unknown-linux-gnu`, `seiji-sim` for macOS arm64, each as a `.tar.gz` with a
+  `.sha256`, next to the Tern plugin. One version: `Cargo.toml`, `tern-plugin/plugin.toml` and the
+  tag agree, and the workflow checks it. Each binary reports the tag's commit.
+- **Tests:** the workflow runs on a test tag in a fork or with `workflow_dispatch` (dry run without
+  upload).
+- **Done:** a dry run builds every artifact.
 
 ### R2. Signed manifest
 
-`release-manifest.json` with versions, schema range, host requirements and checksums, signed with
-ed25519 in a GitHub Environment with required reviewers.
-
-- Needs: R1, the Environment and the signing key.
-- Done: a release without the reviewer's approval has no signature; `seiji release verify`
-  checks a manifest against the pinned key.
+- **Build:** `release-manifest.json` (version, commit, channel, schema range, `updates_from`, host
+  requirements, artifacts with URLs, sizes, SHA-256) and its ed25519 signature, made in a GitHub
+  Environment with required reviewers; `seiji release verify <manifest> <sig>` against a pinned
+  public key.
+- **Tests:** verify accepts the real signature and refuses a changed manifest, a wrong key and an
+  older version.
+- **Done:** a dry run makes and verifies a manifest. Needs the Environment and the key, created
+  by the operator or with the operator's approval.
 
 ### R3. Root updater
 
-`seiji updater` (root, launchd and systemd), its root-owned config, download, verify, atomic
-install, version check, rollback; a single host updates when it has no lease and the hour is in
-the window. Needs the [security.md](../security.md) review for a new root subcommand.
-
-- Needs: R2.
-- Done: on a test host, an approved release installs with no lease ended; a release whose daemon
-  fails its health check goes back to the previous version by itself; an older or unsigned
-  manifest is refused.
+- **Build:** `seiji updater` as root (launchd, systemd): its root-owned config, the loopback
+  question to the daemon, download, verify, atomic install, version check, rollback, the window.
+  The [security.md](../security.md) review.
+- **Tests:** against a local release server in a test: an approved release installs; an unsigned,
+  older or wrong-checksum one is refused; a daemon that fails its health check is rolled back.
+- **Done:** the suite passes, plus the new tests.
 
 ### R4. Cluster rollout
 
-The `rollout` row: policy, insert by the first node that finds a release, turns taken with one
-conditional write, drain, health gate, pause and resume, and the pause of a turn held too long.
-A control node on a plain host takes the same path; one in a container or in Kubernetes
-follows its image through that deployment tooling.
-
-- Needs: R3 and C9.
-- Done: on a three-node test cluster, a release reaches every node in turn with no lease ended and
-  never two nodes at once; a broken release stops after the canary; a node that dies during its
-  turn pauses the rollout instead of blocking it.
+- **Build:** the `rollout` row in [cluster.md](cluster.md#the-rollout): insert by the first node
+  that finds a release, turns, drain, health, soak, pause, resume, abort, and the pause of a turn
+  held too long; `seiji cluster update …`.
+- **Tests:** three in-process nodes with fake updaters: a release reaches each node in turn, never
+  two at once, with no lease ended; a failing canary pauses it; a node that dies on its turn
+  pauses it.
+- **Done:** the suite passes, plus the new tests.
 
 ## Infrastructure
 
-These steps change hosts, Kubernetes or Cloudflare, so each gets its own approval before it runs.
+These steps change hosts, Kubernetes or Cloudflare. Each needs the operator's approval right
+before it runs; the plan only prepares the runbook.
 
 | Step | What | Needs |
 |---|---|---|
 | I1 | The Linux Android host: an instance with KVM, the SDK and AVDs, Seiji in `shared` mode | L1 (L2 for tenant accounts) |
-| I2 | The control node in your Kubernetes cluster, on the chosen node network, with its Secret from the secrets manager | K2, C6 |
+| I2 | The control node in the operator's Kubernetes cluster, on the chosen node network, with its Secret from the secrets manager | K2, C6 |
 | I3 | The node network for the Mac and the Linux host (Mesh profile and Gateway policies, or tailnet tags and ACLs), and the public entry: the shared tunnel with a connector on every node, one tunnel and hostname per device node, Access hostnames | C6 |
 | I4 | Cut over: load today's `seiji.db` into rqlite (`seiji cluster import`), join the Mac and the Linux host, move the public hostname to the shared tunnel, `seiji doctor --cluster` on every node | C9, I1, I2, I3 |
-| I5 | The S3 bucket and its policies | your bucket and account |
-
-## First steps
-
-1. C1, L1 and R1 (macOS) start together: they touch different code.
-2. C2, then C3, C4 and K1 side by side.
-3. C5, C6 and K2: the first `seiji node join`, against a control node on kind.
-4. I1, I2 and I3 once their steps are in and approved; then C7 to C9 and I4.
-5. C10, C11, R2 to R4 and K3 as the bucket and the signing key arrive.
+| I5 | The S3 bucket and its policies | the operator's bucket and account |
