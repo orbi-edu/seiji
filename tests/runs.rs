@@ -14,7 +14,7 @@ async fn ready_device(
     env: &Env,
     user: &str,
 ) -> (String, rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig>, String) {
-    let token = add_user(env, user, QUOTA);
+    let token = add_user(env, user, QUOTA).await;
     let c = client(env, &token).await;
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     let app = upload(env, &token, "Demo.zip", "ZIP").await;
@@ -101,7 +101,7 @@ async fn run_actions_records_every_step_with_video_logs_crashes_and_hashes() {
     assert_eq!(zip.status(), 200);
     assert!(zip.bytes().await.unwrap().starts_with(b"PK"));
 
-    let bob = add_user(&env, "bob", QUOTA);
+    let bob = add_user(&env, "bob", QUOTA).await;
     let other = http.get(format!("{}/v1/runs/{run_id}/evidence.zip", env.url)).bearer_auth(&bob).send().await.unwrap();
     assert_eq!(other.status(), 404);
     let bob_c = client(&env, &bob).await;
@@ -203,7 +203,7 @@ async fn evidence_quota_refuses_new_runs_and_retention_frees_it() {
     let second = call(&c, "run_actions", json!({"actions": [{"screenshot": {"name": "b"}}]})).await;
     assert!(is_err(&second) && text(&second).contains("evidence quota full"), "{}", text(&second));
 
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let dir = seiji::evidence::run_dir(&env.pool.config, user.id, first["run_id"].as_str().unwrap());
     assert!(dir.exists());
     {
@@ -259,7 +259,7 @@ async fn native_device_operations_default_to_the_installed_app() {
 async fn a_run_cut_by_a_restart_stays_readable_and_counts_against_the_quota() {
     let env = setup(2).await;
     let (_, c, lease_id) = ready_device(&env, "alice").await;
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let run = seiji::store::RunRow {
         id: "r_interrupted0".into(),
         user_id: user.id,
@@ -273,7 +273,7 @@ async fn a_run_cut_by_a_restart_stays_readable_and_counts_against_the_quota() {
         bytes: 0,
         summary: None,
     };
-    env.pool.store.insert_run(&run).unwrap();
+    env.pool.store.insert_run(&run).await.unwrap();
     let dir = seiji::evidence::run_dir(&env.pool.config, user.id, &run.id);
     std::fs::create_dir_all(dir.join("steps")).unwrap();
     std::fs::write(dir.join("steps/000-tap.png"), PNG).unwrap();

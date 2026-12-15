@@ -53,7 +53,7 @@ async fn dead_port() -> u16 {
 }
 
 async fn device(env: &Env, user: &str) -> (String, String) {
-    let token = add_user(env, user, QUOTA);
+    let token = add_user(env, user, QUOTA).await;
     let c = client(env, &token).await;
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     (token, lease["lease_id"].as_str().unwrap().to_string())

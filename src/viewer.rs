@@ -801,20 +801,25 @@ struct Viewing {
 
 impl Pool {
     /// A one-time link to the caller's ready iOS lease.
-    pub fn create_viewer(&self, user: &User, lease_id: Option<&str>, control: bool) -> anyhow::Result<ViewerLink> {
-        let lease = self.peek_lease(user, lease_id)?;
+    pub async fn create_viewer(
+        &self,
+        user: &User,
+        lease_id: Option<&str>,
+        control: bool,
+    ) -> anyhow::Result<ViewerLink> {
+        let lease = self.peek_lease(user, lease_id).await?;
         self.issue_ticket(user.id, lease, control)
     }
 
     /// A one-time link to any user's ready iOS lease, for an admin. The session acts as the
     /// lease's owner. For another user's lease it also ends when the admin is disabled or
     /// removed; on the admin's own lease it is the owner's session like any other.
-    pub fn create_admin_viewer(&self, admin: &User, lease_id: &str, control: bool) -> anyhow::Result<ViewerLink> {
-        let admin = self.fresh_user(admin)?;
+    pub async fn create_admin_viewer(&self, admin: &User, lease_id: &str, control: bool) -> anyhow::Result<ViewerLink> {
+        let admin = self.fresh_user(admin).await?;
         if !self.config.admin_users.contains(&admin.name) {
             anyhow::bail!("admin access required");
         }
-        let (owner, lease) = self.admin_lease(lease_id)?;
+        let (owner, lease) = self.admin_lease(lease_id).await?;
         let link = self.issue_ticket(admin.id, lease, control)?;
         tracing::info!(admin = %admin.name, user = %owner.name, lease = %link.lease_id, control, "admin viewer link");
         Ok(link)
@@ -866,11 +871,11 @@ impl Pool {
         Ok((sid, secret, lifetime))
     }
 
-    fn viewing(&self, sid: &str, headers: &HeaderMap) -> Result<Viewing, ViewError> {
-        self.check_session(sid, cookie(headers).ok_or(ViewError::Unauthorized)?)
+    async fn viewing(&self, sid: &str, headers: &HeaderMap) -> Result<Viewing, ViewError> {
+        self.check_session(sid, cookie(headers).ok_or(ViewError::Unauthorized)?).await
     }
 
-    fn check_session(&self, sid: &str, secret: &str) -> Result<Viewing, ViewError> {
+    async fn check_session(&self, sid: &str, secret: &str) -> Result<Viewing, ViewError> {
         let (user_id, requester_id, lease_id, control) = {
             let sessions = self.viewers.sessions.lock().expect("sessions mutex");
             let s = sessions.get(sid).ok_or(ViewError::Unauthorized)?;
@@ -879,16 +884,18 @@ impl Pool {
             }
             (s.user_id, s.requester_id, s.lease_id.clone(), s.control)
         };
-        let user = self.store.user_by_id(user_id)?.filter(|u| !u.disabled).ok_or(ViewError::Unauthorized)?;
+        let user = self.store.user_by_id(user_id).await?.filter(|u| !u.disabled).ok_or(ViewError::Unauthorized)?;
         if requester_id != user_id {
             self.store
-                .user_by_id(requester_id)?
+                .user_by_id(requester_id)
+                .await?
                 .filter(|a| !a.disabled && self.config.admin_users.contains(&a.name))
                 .ok_or(ViewError::Unauthorized)?;
         }
         let lease = self
             .store
-            .lease(&lease_id)?
+            .lease(&lease_id)
+            .await?
             .filter(|l| l.user_id == user.id)
             .ok_or_else(|| ViewError::Gone("The device was released.".into()))?;
         match lease.status {
@@ -994,11 +1001,11 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, rt: Arc<LeaseRuntime>, user: S
             loop {
                 tokio::select! {
                     _ = hub.cancel.cancelled() => {
-                        let _ = store.touch_lease(&lease_id, now());
+                        let _ = store.touch_lease(&lease_id, now()).await;
                         break;
                     }
                     // The first tick is at once: the start of watching counts too.
-                    _ = touch.tick() => { let _ = store.touch_lease(&lease_id, now()); }
+                    _ = touch.tick() => { let _ = store.touch_lease(&lease_id, now()).await; }
                     _ = rate.tick() => {
                         hub.recover();
                         sync_recording(&pool, &ctx, &rt, &user, &hub);
@@ -1390,8 +1397,8 @@ struct Live {
 
 impl Live {
     /// Why the stream ended for this viewer.
-    fn ended(&self) -> CloseFrame {
-        match self.pool.check_session(&self.sid, &self.secret) {
+    async fn ended(&self) -> CloseFrame {
+        match self.pool.check_session(&self.sid, &self.secret).await {
             Err(e) => e.close(),
             Ok(_) => ViewError::Gone("The device is being released.".into()).close(),
         }
@@ -1528,7 +1535,7 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
                     flow.want_key();
                     hub.keyframe(false);
                 }
-                Err(broadcast::error::RecvError::Closed) => close = Some(Some(live.ended())),
+                Err(broadcast::error::RecvError::Closed) => close = Some(Some(live.ended().await)),
             },
             c = ctl_rx.recv() => match c {
                 Some(Ctl::Ack(seq)) => flow.ack(seq, &hub),
@@ -1563,7 +1570,7 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
                 }
             }
             _ = recheck.tick() => {
-                if let Err(e) = live.pool.check_session(&live.sid, &live.secret) {
+                if let Err(e) = live.pool.check_session(&live.sid, &live.secret).await {
                     close = Some(Some(e.close()));
                 }
             }
@@ -1579,7 +1586,7 @@ async fn session(live: Live, mut video: broadcast::Receiver<Video>, socket: WebS
                 }
             }
             _ = to_log.tick() => pipe.lock().expect("pipeline mutex").log(&live.ctx.lease_id, viewer),
-            _ = hub.cancel.cancelled() => close = Some(Some(live.ended())),
+            _ = hub.cancel.cancelled() => close = Some(Some(live.ended().await)),
         }
     }
     // Queued input is dropped: nothing more reaches the device once the page is gone or its
@@ -1845,7 +1852,7 @@ impl Input {
         };
         if self.touched.is_none_or(|t| t.elapsed() >= INPUT_TOUCH_EVERY) {
             self.touched = Some(Instant::now());
-            let _ = self.pool.store.touch_lease(&self.ctx.lease_id, now());
+            let _ = self.pool.store.touch_lease(&self.ctx.lease_id, now()).await;
         }
         reply
     }
@@ -2131,7 +2138,7 @@ fn page_error(e: ViewError) -> Response {
 }
 
 async fn page(State(pool): State<Arc<Pool>>, Path(sid): Path<String>, headers: HeaderMap) -> Response {
-    if let Err(e) = pool.viewing(&sid, &headers) {
+    if let Err(e) = pool.viewing(&sid, &headers).await {
         return page_error(e);
     }
     // `connect-src 'self'` does not cover WebSockets in every browser: name this host's ws URLs.
@@ -2183,7 +2190,7 @@ async fn info(
     Path(sid): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ViewError> {
-    let v = pool.viewing(&sid, &headers)?;
+    let v = pool.viewing(&sid, &headers).await?;
     let (_, rt) = pool.viewer_ctx(&v)?;
     let model = pool.config.ios.as_ref().and_then(|i| i.models.get(&v.lease.model));
     let hub = hub_of(&pool, &v.lease.id);
@@ -2220,7 +2227,7 @@ async fn stats(
     Path(sid): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ViewError> {
-    let v = pool.viewing(&sid, &headers)?;
+    let v = pool.viewing(&sid, &headers).await?;
     let hub = hub_of(&pool, &v.lease.id).ok_or_else(|| ViewError::Gone("No active stream.".into()))?;
     let st = &hub.stats;
     let count = st.frame_count.load(Ordering::Relaxed);
@@ -2257,7 +2264,7 @@ async fn ws(
         return Err(ViewError::CrossOrigin);
     }
     let secret = cookie(&headers).ok_or(ViewError::Unauthorized)?.to_string();
-    let v = pool.check_session(&sid, &secret)?;
+    let v = pool.check_session(&sid, &secret).await?;
     let (ctx, rt) = pool.viewer_ctx(&v)?;
     let (joined, video) = join(&pool, &ctx, &rt, &v.user.name)?;
     let live = Live { pool: pool.clone(), sid, secret, control: v.control, ctx, rt, joined };
@@ -2271,7 +2278,7 @@ async fn screenshot(
     Path(sid): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ViewError> {
-    let v = pool.viewing(&sid, &headers)?;
+    let v = pool.viewing(&sid, &headers).await?;
     let (ctx, _) = pool.viewer_ctx(&v)?;
     let jpeg = pool.devices.screenshot(&ctx).await?;
     let name = format!("{}-{}.jpg", v.lease.id, now());
