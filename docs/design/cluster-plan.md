@@ -61,7 +61,7 @@
 | C8 | not started | | |
 | C9 | not started | | |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
-| C11 | not started | | |
+| C11 | done | | `/v1/admin/…` for users (add, remove, quota, disable/enable, token), usage, nodes (list, drain, undrain), models; `--remote` on `seiji user`, `usage`, `cluster nodes\|drain\|undrain\|models`. Join-token endpoints come with C6, rollouts with the updater steps. See [C11 notes](#c11-admin-api-and-a-remote-cli) |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
 | K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
@@ -424,6 +424,25 @@ Behaviour does not change.
   `seiji cluster …` and `seiji user …` with `--url` and an admin token from the keychain.
 - **Tests:** each command works against an in-process control node; a non-admin token gets `403`.
 - **Done:** the suite passes, plus the new tests; [cli.md](../cli.md).
+- **Notes:**
+  - One implementation: `src/admin.rs` holds each operation (checks, store calls, messages) and
+    the listings (`Users`, `Usage`, `Nodes`, `Models`, serde both ways). `src/http.rs` serves them
+    through `admin_op` (the `adminUsers` check first, then `AdminError` → `400`/`404`/`409`/`500`);
+    `src/main.rs` prints from the same types whether it read the store (`Target::Local`) or the
+    API (`Target::Remote`). A new admin command adds a function to `admin.rs`, a route, and both
+    arms in `main.rs`.
+  - The UX is `--remote` (global flag), not `--url`: the server and token are those of
+    `seiji login`, through `client::AdminApi` (the same credential as `seiji token print`, so
+    `SEIJI_URL` with `SEIJI_TOKEN` works in tests and CI). `--remote` reads no config.
+    `seiji cluster status` and `import` refuse it; a new local-only `cluster` subcommand is refused
+    the same way by the wildcard arm of `cluster_cmd`.
+  - User routes take the user's name (`/v1/admin/users/{name}/…`); the older
+    `PUT /v1/admin/users/{id}/limits` (Tern's admin panel) keeps the id. `GET /v1/admin/users`
+    gained `os_user` per user and `seats`.
+  - A refused store write is classified by reading the store again (no user → `404`; seats full,
+    name taken, devices held → `409`); the store methods are unchanged. Token answers carry
+    `Cache-Control: no-store`.
+  - Not in this step: join tokens and enrollment (C6), rollouts (the updater steps).
 
 ## Linux
 

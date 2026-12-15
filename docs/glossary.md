@@ -4,7 +4,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 
 | Term | Meaning |
 |---|---|
-| **Admin** | A user whose name is in `adminUsers` in the config. Admins can list users and change budgets and concurrency through the admin HTTP endpoints, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
+| **Admin** | A user whose name is in `adminUsers` in the config. Through the admin HTTP endpoints, which `seiji user`, `seiji usage` and `seiji cluster` call with `--remote`, admins can add, remove, disable and enable users, rotate their tokens and change their quotas, read usage, drain nodes, change the model catalog, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
 | **adb** | The Android Debug Bridge (`<android.sdkRoot>/platform-tools/adb`); all emulators on the host share one adb server on port 5037, because Maestro hardcodes that port. |
 | **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency, the node's state and the node's capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
 | **Admission lock** | The in-process lock of `seiji serve` around port selection and the admission request, so two calls in one process never pick the same port. |

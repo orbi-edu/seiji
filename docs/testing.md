@@ -56,7 +56,7 @@ You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android
 7. Run the rqlite pass: the store, end-to-end, admin, runs and cluster tests with the store on rqlite. Each test starts its own `rqlited` (with `-fk`, on free ports, in a temp dir) and stops it at the end. It fails, instead of skipping, when `rqlited` is not on `PATH`:
 
    ```sh
-   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs --test cluster
+   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster
    ```
 
 CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` and on `ubuntu-latest`. Both run `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`. The Linux job installs `rqlited` 10.10.2 first (pinned, with its SHA-256 checked), so its `cargo test` runs the rqlite tests of `tests/store.rs` too, and then it runs the rqlite pass. Then it runs `sudo scripts/ci-linux-root.sh target/debug/seiji`, the root test of the Linux root helpers: it installs the binary and the sudoers rule, creates the daemon account and a tenant with `seiji tenant provision`, runs `/usr/bin/id`, `env` and `pwd` through `sudo -u seiji sudo -n seiji exec-as`, and checks the uid, the groups, the pidfile, the environment and the working directory. It checks that `kill-as` stops the tenant's process and cannot reach another tenant's, and that unknown, outside, system and admin accounts (`sudo`, `adm`, `wheel`, root group) are refused. It changes the machine, so run it only on a throwaway one, such as a container.
@@ -69,6 +69,7 @@ CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` 
 | `tests/common/db.rs` | The store a test runs on (`TestDb`: the SQLite file or a throwaway `rqlited`), `SEIJI_TEST_STORE`, and `Rqlited`, which starts one node, a joining node or a node with mutual TLS |
 | `tests/e2e.rs` | Leases, budgets, uploads, the reaper and `run_flow`. Real HTTP server, real MCP client, real store (SQLite, or rqlite in the rqlite pass) and real `Pool` |
 | `tests/admin.rs` | Admin authorization (401/403), admin listing, admin PUT limits, `/v1/me` `is_admin`, unlimited budget admission and metering, zero-vs-unlimited, concurrency/capacity/time enforcement with unlimited budgets, CLI partial update preservation, and the schema migration |
+| `tests/admin_api.rs` | The admin API of the CLI (users, usage, nodes, models): each route for an admin, `403` for a non-admin, the token shown once, and the real `seiji … --remote` against the in-process server |
 | `tests/runs.rs` | Recorded runs (`run_actions`, `run_xctest`), evidence files and hashes, the HTTP downloads, the evidence quota and retention, and the native device tools |
 | `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock, on SQLite and on rqlite: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations. The `store` config section. On rqlite only: a three-node cluster that loses voters, mutual TLS, and `seiji cluster import` |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain: several nodes in one process on one store, the `seiji cluster` CLI, and the `cluster` config checks |
@@ -123,6 +124,19 @@ Each test starts its own server on `127.0.0.1` and a free port. Tests that need 
 | `large_finite_budget_admits_without_overflow` | A user with `monthly_minutes: i64::MAX` acquires a device without i64 overflow in the budget comparison |
 | `config_refuses_a_zero_build_limit` | `Config::parse` accepts `defaultQuota.maxBuilds: 3` and refuses `0` with `defaultQuota: monthlyMinutes must be >= 0 and the other limits >= 1` |
 | `config_accepts_os_user_isolation_on_every_platform` | `Config::parse` accepts `isolation.mode: "os_user"` on macOS and Linux |
+
+### `tests/admin_api.rs`
+
+Each test starts its own server with `adminUsers: ["alice"]` and the users `alice` and `bob`.
+
+| Test | What it checks |
+|---|---|
+| `a_non_admin_gets_403_from_every_admin_route_and_changes_nothing` | Bob gets `403` `admin access required` from every new admin route, and a wrong token `401`. No user is added, no quota or model changes, and Bob's token still works |
+| `an_admin_adds_a_user_whose_token_is_shown_once` | `POST /v1/admin/users` answers the new token, which then works on `/v1/me`. The list carries the quota given and the defaults, `seats`, and never the token. A full house gets `409`; a bad name, a bad quota and an unknown field `400` |
+| `an_admin_removes_a_user_that_holds_no_device` | `DELETE` refuses with `409` while the user holds a lease, removes the user after the release (the token then gets `401`), and answers `404` for a removed user |
+| `an_admin_disables_enables_rotates_and_sets_a_quota` | Disable makes the token `401`, enable undoes it. A rotated token works and the old one does not. `PUT …/quota` changes only the fields given, `max_builds: null` follows the default, an invalid quota and an unknown field get `400`, and an unknown user `404` on every user route |
+| `an_admin_reads_usage_and_manages_nodes_and_models` | Usage for the current month and `?month=2026-01`, `400` for a bad month. The node `local` with its capacity and models; drain and undrain with the CLI's messages, `404` for an unknown node. The catalog list, set (an Android model), `400` for a wrong spec, remove, and `404` for a removed model |
+| `the_remote_cli_manages_users_nodes_and_models` | The real `seiji … --remote` with `SEIJI_URL` and `SEIJI_TOKEN`: `user add` prints the token once and it works; `user list` shows the user and not its token; `user set`, `usage --month`, `user remove`; `cluster drain`, `nodes`, `undrain`; `cluster models set`, list and `remove`. `cluster status --remote` is refused, a non-admin gets `admin access required` and a wrong token `the server refused the token` |
 
 ### `tests/store.rs`
 

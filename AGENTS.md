@@ -42,6 +42,7 @@ document in the same commit.
 | `src/config.rs` | `seiji.json`: types, defaults, validation. |
 | `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes and the model catalog, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
+| `src/admin.rs` | The admin operations of `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain` and `models`, shared by the CLI on the store's host and the `/v1/admin/…` routes that the CLI's `--remote` calls. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
 | `src/actions.rs` | The `run_actions` step model: `Action`, `Selector`, validation, execution, `render_tree`, redaction. |
@@ -69,6 +70,7 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `tests/release.rs`, `tests/fixtures/release/` | `seiji release verify` against a manifest signed with throwaway test keys. |
 | `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`. |
+| `tests/admin_api.rs` | The admin API of the CLI: each route for an admin and `403` for others, tokens shown once, and the real CLI with `--remote`. |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, with several nodes in one process. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist, systemd unit. |
@@ -85,7 +87,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs` (needs `rqlited` on `PATH`) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs` (needs `rqlited` on `PATH`) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |

@@ -1502,8 +1502,18 @@ These routes exist besides `/mcp`. Error bodies of `/v1/apps`, `/v1/runs/…` an
 | `GET /v1/runs/{run_id}/evidence.zip` | Bearer token | `200`, the whole run as a zip |
 | `GET /v1/runs/{run_id}/report.md` | Bearer token | `200`, the Markdown of `export_evidence` |
 | `GET /v1/me` | Bearer token | `200` `{"user", "quota", "is_admin", "server"}` |
-| `GET /v1/admin/users` | Bearer token (admin) | `200` `{"users", "capacity", "in_use"}` |
+| `GET /v1/admin/users` | Bearer token (admin) | `200` `{"users", "capacity", "in_use", "max_builds_per_user", "seats"}` |
+| `POST /v1/admin/users` | Bearer token (admin) | `200` `{"user", "token"}`, the new user's token, once |
+| `DELETE /v1/admin/users/{name}` | Bearer token (admin) | `200` `{"message"}` |
+| `PUT /v1/admin/users/{name}/quota` | Bearer token (admin) | `200` `{"message"}` |
+| `POST /v1/admin/users/{name}/disable`, `…/enable` | Bearer token (admin) | `200` `{"message"}` |
+| `POST /v1/admin/users/{name}/token` | Bearer token (admin) | `200` `{"user", "token"}`, a new token, once |
 | `PUT /v1/admin/users/{id}/limits` | Bearer token (admin) | `200`, updated user entry |
+| `GET /v1/admin/usage` | Bearer token (admin) | `200` `{"month", "users", "cost_per_device_hour_usd"}` |
+| `GET /v1/admin/nodes` | Bearer token (admin) | `200` `{"nodes"}` |
+| `POST /v1/admin/nodes/{node}/drain`, `…/undrain` | Bearer token (admin) | `200` `{"message"}` |
+| `GET /v1/admin/models` | Bearer token (admin) | `200` `{"models"}` |
+| `PUT /v1/admin/models/{name}`, `DELETE /v1/admin/models/{name}` | Bearer token (admin) | `200` `{"message"}` |
 | `GET /v1/admin/leases` | Bearer token (admin) | `200` `{"leases"}`, every active lease with its user |
 | `POST /v1/admin/leases/{lease_id}/viewer` | Bearer token (admin) | `200`, a viewer link to any user's lease |
 | `GET /v1/admin/viewer` | Bearer token (admin) | `200` `{"settings", "defaults", "webrtc_problem", "trace_bytes", "recording_bytes", "recording_max_bytes"}` |
@@ -1693,7 +1703,7 @@ Lists all users with their quotas, current-month usage and active device count. 
 
 | Status | Body | Cause |
 |---|---|---|
-| `200` | `{"users": [...], "capacity": {"ios": N, "android": N}, "in_use": {"ios": N, "android": N}, "max_builds_per_user": N}` | Success |
+| `200` | `{"users": [...], "capacity": {"ios": N, "android": N}, "in_use": {"ios": N, "android": N}, "max_builds_per_user": N, "seats": N}` | Success |
 | `401` | plain text | Missing or invalid token |
 | `403` | `{"error": "admin access required"}` | The caller is not in `adminUsers` |
 
@@ -1703,6 +1713,7 @@ Each entry in `users`:
 |---|---|
 | `id` | integer |
 | `name` | string |
+| `os_user` | string, the tenant account under `os_user` isolation, else `null` |
 | `disabled` | boolean |
 | `is_admin` | boolean |
 | `monthly_minutes` | integer |
@@ -1733,6 +1744,77 @@ Unknown fields are rejected. `monthly_minutes` must be ≥ 0, `max_concurrent` m
 | `404` | `{"error": "user not found"}` | No user with that id |
 
 Lowering `max_concurrent` blocks new acquisitions but does not evict already-held devices. Reducing `monthly_minutes` can end leases on the next reaper pass. Lowering `max_builds` blocks new uploads but does not delete kept builds. The response carries the updated `used_minutes` and `active_devices`.
+
+### The admin API of the CLI
+
+These routes do what `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` do on the store's host; the CLI calls them with `--remote` ([cli.md](cli.md#remote-mode)). They run the same code, so the checks and the messages are the same. Each needs a bearer token of a user in `adminUsers`. Users are named in the path by name (`[a-z0-9-]`), not by id as in `PUT /v1/admin/users/{id}/limits`. Bodies are JSON, and an unknown field is an error. A change answers `200` `{"message": "<what the CLI prints>"}`. Every route can answer:
+
+| Status | Body | Cause |
+|---|---|---|
+| `400` | `{"error": "..."}` | A body that is not valid JSON of the route, or a value the command refuses (a bad name, a quota below its minimum, a bad month, a model without its fields) |
+| `401` | plain text | Missing, invalid or disabled token |
+| `403` | `{"error": "admin access required"}` | The caller is not in `adminUsers`. The route changes nothing |
+| `404` | `{"error": "no user \"<name>\""}`, ``{"error": "no node \"<node>\"; see `seiji cluster nodes`"}`` or `{"error": "no model \"<name>\" in the catalog"}` | No such user, node or model |
+| `409` | `{"error": "..."}` | The store refuses: all seats are taken, the name is in use, the user holds devices, or the tenant account of `os_user` isolation is missing |
+| `500` | `{"error": "..."}` | The store failed |
+
+#### `POST /v1/admin/users`
+
+Adds a user, as [`seiji user add`](cli.md#seiji-user). The body is `{"name": "carol", "quota": {...}}`; `quota` is optional and has the fields of [`PUT …/quota`](#put-v1adminusersnamequota). Each field left out takes its value from `defaultQuota`. The answer is `{"user": "carol", "token": "sj_…"}` with `Cache-Control: no-store`. This is the only time the token is shown: the server keeps its SHA-256 only, and no later answer carries it.
+
+#### `DELETE /v1/admin/users/{name}`
+
+Removes a user, its usage history, its builds and its runs, as `seiji user remove`. `409` while the user holds a device: disable the user first and wait for the reaper to release them. A tenant account is left in place.
+
+#### `PUT /v1/admin/users/{name}/quota`
+
+Changes a user's quota, as `seiji user set`. Each field is optional; a field left out keeps its value:
+
+```json
+{"monthly_minutes": 600, "monthly_unlimited": false, "max_concurrent": 2, "max_lease_minutes": 60, "idle_minutes": 15, "max_builds": 10}
+```
+
+`max_builds: null` makes the user follow `maxBuildsPerUser` (`--max-builds default`). The quota after the change must be valid: `monthly_minutes` ≥ 0, the others ≥ 1.
+
+#### `POST /v1/admin/users/{name}/disable` and `…/enable`
+
+`disable` blocks new devices and the user's token gets `401`; the reaper releases the devices the user holds within 15 s. `enable` undoes it.
+
+#### `POST /v1/admin/users/{name}/token`
+
+Gives the user a new token, as `seiji user rotate-token`; the old one stops working at once. No body. The answer is `{"user": "<name>", "token": "sj_…"}` with `Cache-Control: no-store`, shown once like the token of `POST /v1/admin/users`.
+
+#### `GET /v1/admin/usage`
+
+Device-minutes per user for a month, as `seiji usage`. `?month=YYYY-MM` (UTC) picks the month; the current one by default.
+
+```json
+{"month": "2026-12", "cost_per_device_hour_usd": 1.5, "users": [{"user": "alice", "used_seconds": 5400, "leases": 3, "monthly_minutes": 1200, "monthly_unlimited": false}]}
+```
+
+`cost_per_device_hour_usd` is `costPerDeviceHourUsd`, or `null`.
+
+#### `GET /v1/admin/nodes`
+
+The nodes, as `seiji cluster nodes`:
+
+```json
+{"nodes": [{"id": "mac-a", "role": "device", "state": "active", "commit": "f05d477e…", "heartbeat_age": 2, "platforms": {"ios": {"capacity": 2, "in_use": 1, "models": ["iphone-16"]}}}]}
+```
+
+`heartbeat_age` is in seconds. `platforms` has the platforms the node runs, with the catalog models its host offers.
+
+#### `POST /v1/admin/nodes/{node}/drain` and `…/undrain`
+
+`drain` sets the node to `draining`: it takes no new leases, and its leases run to their end. `undrain` sets it back to `active`. No body.
+
+#### `GET /v1/admin/models`
+
+The model catalog, as `seiji cluster models`: `{"models": [{"name": "iphone-16", "platform": "ios", "device_type": "…", "runtime": "…"}, {"name": "pixel-8", "platform": "android", "avd": "Pixel_8"}]}`.
+
+#### `PUT /v1/admin/models/{name}` and `DELETE /v1/admin/models/{name}`
+
+`PUT` adds the model or replaces the one of that name, as `seiji cluster models set`. The body is `{"platform": "ios", "device_type": "…", "runtime": "…"}` or `{"platform": "android", "avd": "…"}`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `DELETE` removes it; its leases run to their end.
 
 ### `GET /v1/admin/leases`
 

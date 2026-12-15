@@ -22,6 +22,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
+use crate::admin::{self, AdminError, Model, QuotaChange, UserEntry};
 use crate::mcp::{AuthedUser, SeijiMcp};
 use crate::pool::{AdminLimitsOutcome, Pool, sanitize_filename};
 use crate::store::{App, User, month_window, now};
@@ -233,74 +234,182 @@ async fn me(State(pool): State<Arc<Pool>>, Extension(AuthedUser(user)): Extensio
     .into_response()
 }
 
-/// A user entry for the admin endpoints.
-#[derive(serde::Serialize)]
-struct AdminUserEntry {
-    id: i64,
-    name: String,
-    disabled: bool,
-    is_admin: bool,
-    monthly_minutes: i64,
-    monthly_unlimited: bool,
-    max_concurrent: i64,
-    max_lease_minutes: i64,
-    idle_minutes: i64,
-    /// The user's own build limit; `None` (JSON null) follows `maxBuildsPerUser`.
-    max_builds: Option<i64>,
-    used_minutes: f64,
-    active_devices: usize,
+/// Runs an admin operation for a caller in `adminUsers` (`403` for anyone else): its result as
+/// JSON, or its refusal with the status it names. `op` runs only after the check.
+async fn admin_op<T: serde::Serialize>(
+    pool: &Pool,
+    caller: &User,
+    op: impl Future<Output = Result<T, AdminError>>,
+) -> Response {
+    if !pool.config.admin_users.contains(&caller.name) {
+        return bad(StatusCode::FORBIDDEN, "admin access required");
+    }
+    match op.await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            let status = match &e {
+                AdminError::Invalid(_) => StatusCode::BAD_REQUEST,
+                AdminError::NotFound(_) => StatusCode::NOT_FOUND,
+                AdminError::Conflict(_) => StatusCode::CONFLICT,
+                AdminError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            bad(status, e.to_string())
+        }
+    }
 }
 
-fn admin_entry(user: &User, is_admin: bool, used_seconds: i64, active_devices: usize) -> AdminUserEntry {
-    AdminUserEntry {
-        id: user.id,
-        name: user.name.clone(),
-        disabled: user.disabled,
-        is_admin,
-        monthly_minutes: user.quota.monthly_minutes,
-        monthly_unlimited: user.quota.monthly_unlimited,
-        max_concurrent: user.quota.max_concurrent,
-        max_lease_minutes: user.quota.max_lease_minutes,
-        idle_minutes: user.quota.idle_minutes,
-        max_builds: user.quota.max_builds,
-        used_minutes: (used_seconds as f64 / 60.0 * 10.0).round() / 10.0,
-        active_devices,
-    }
+fn admin_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, AdminError> {
+    serde_json::from_slice(body).map_err(|e| AdminError::Invalid(format!("invalid body: {e}")))
+}
+
+/// A response that carries a token: never kept by a cache.
+fn no_store(resp: Response) -> Response {
+    ([(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))], resp).into_response()
 }
 
 /// `GET /v1/admin/users`: list all users with quotas, usage and active devices.
 async fn admin_users(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller)): Extension<AuthedUser>) -> Response {
-    if !pool.config.admin_users.contains(&caller.name) {
-        return bad(StatusCode::FORBIDDEN, "admin access required");
-    }
-    let users = match pool.store.users().await {
-        Ok(u) => u,
-        Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    admin_op(&pool, &caller, admin::users(&pool.config, &pool.store)).await
+}
+
+/// The body of `POST /v1/admin/users`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddUserBody {
+    name: String,
+    #[serde(default)]
+    quota: QuotaChange,
+}
+
+/// `POST /v1/admin/users`: adds a user; the answer carries its token, once.
+async fn admin_add_user(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    body: axum::body::Bytes,
+) -> Response {
+    let op = async {
+        let body: AddUserBody = admin_body(&body)?;
+        admin::add_user(&pool.config, &pool.store, &body.name, &body.quota).await
     };
-    let active = match pool.store.active_leases().await {
-        Ok(a) => a,
-        Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    no_store(admin_op(&pool, &caller, op).await)
+}
+
+/// `DELETE /v1/admin/users/{name}`: removes a user that holds no device.
+async fn admin_remove_user(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::remove_user(&pool.config, &pool.store, &name)).await
+}
+
+/// `PUT /v1/admin/users/{name}/quota`: changes the fields the body has.
+async fn admin_set_quota(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let op = async {
+        let quota: QuotaChange = admin_body(&body)?;
+        admin::set_quota(&pool.store, &name, &quota).await
     };
-    let t = now();
-    let (from, to) = month_window(t);
-    let mut entries = Vec::with_capacity(users.len());
-    for u in &users {
-        let used_secs = match pool.store.used_seconds(u.id, from, to, t).await {
-            Ok(s) => s,
-            Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
-        };
-        let active_devices = active.iter().filter(|l| l.user_id == u.id).count();
-        entries.push(admin_entry(u, pool.config.admin_users.contains(&u.name), used_secs, active_devices));
-    }
-    let ios_in_use = active.iter().filter(|l| l.platform == crate::config::Platform::Ios).count();
-    let android_in_use = active.iter().filter(|l| l.platform == crate::config::Platform::Android).count();
-    Json(serde_json::json!({
-        "users": entries,
-        "capacity": { "ios": pool.config.capacity.ios, "android": pool.config.capacity.android },
-        "in_use": { "ios": ios_in_use, "android": android_in_use },
-        "max_builds_per_user": pool.config.max_builds_per_user,
-    }))
-    .into_response()
+    admin_op(&pool, &caller, op).await
+}
+
+/// `POST /v1/admin/users/{name}/disable`.
+async fn admin_disable_user(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::set_disabled(&pool.store, &name, true)).await
+}
+
+/// `POST /v1/admin/users/{name}/enable`.
+async fn admin_enable_user(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::set_disabled(&pool.store, &name, false)).await
+}
+
+/// `POST /v1/admin/users/{name}/token`: a new token for the user, shown once; the old one stops
+/// working.
+async fn admin_rotate_token(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    no_store(admin_op(&pool, &caller, admin::rotate_token(&pool.store, &name)).await)
+}
+
+/// `?month=` of `GET /v1/admin/usage`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    month: Option<String>,
+}
+
+/// `GET /v1/admin/usage`: device-minutes per user for a month.
+async fn admin_usage(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    Query(q): Query<UsageQuery>,
+) -> Response {
+    admin_op(&pool, &caller, admin::usage(&pool.config, &pool.store, q.month.as_deref())).await
+}
+
+/// `GET /v1/admin/nodes`: the nodes, as `seiji cluster nodes` shows them.
+async fn admin_nodes(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller)): Extension<AuthedUser>) -> Response {
+    admin_op(&pool, &caller, admin::nodes(&pool.store)).await
+}
+
+/// `POST /v1/admin/nodes/{node}/drain`.
+async fn admin_drain(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(node): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::set_node_state(&pool.store, &node, true)).await
+}
+
+/// `POST /v1/admin/nodes/{node}/undrain`.
+async fn admin_undrain(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(node): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::set_node_state(&pool.store, &node, false)).await
+}
+
+/// `GET /v1/admin/models`: the model catalog.
+async fn admin_models(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller)): Extension<AuthedUser>) -> Response {
+    admin_op(&pool, &caller, admin::models(&pool.store)).await
+}
+
+/// `PUT /v1/admin/models/{name}`: adds a model to the catalog, or changes it.
+async fn admin_set_model(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let op = async {
+        let model: Model = admin_body(&body)?;
+        admin::set_model(&pool.store, &name, &model).await
+    };
+    admin_op(&pool, &caller, op).await
+}
+
+/// `DELETE /v1/admin/models/{name}`.
+async fn admin_remove_model(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(name): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::remove_model(&pool.store, &name)).await
 }
 
 #[derive(serde::Deserialize)]
@@ -367,7 +476,7 @@ async fn admin_set_limits(
         Ok(a) => a.iter().filter(|l| l.user_id == user.id).count(),
         Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
-    Json(admin_entry(&user, pool.config.admin_users.contains(&user.name), used_secs, active_devices)).into_response()
+    Json(UserEntry::new(&pool.config, &user, used_secs, active_devices)).into_response()
 }
 
 /// `control` from the optional `{"control": <bool>}` body of a viewer link request.
@@ -711,8 +820,19 @@ pub fn router(pool: Arc<Pool>, shutdown: CancellationToken) -> Router {
         .route("/v1/runs/{run_id}/evidence.zip", get(evidence_zip))
         .route("/v1/runs/{run_id}/report.md", get(run_report))
         .route("/v1/me", get(me))
-        .route("/v1/admin/users", get(admin_users))
+        .route("/v1/admin/users", get(admin_users).post(admin_add_user))
+        .route("/v1/admin/users/{name}", delete(admin_remove_user))
+        .route("/v1/admin/users/{name}/quota", put(admin_set_quota))
+        .route("/v1/admin/users/{name}/disable", post(admin_disable_user))
+        .route("/v1/admin/users/{name}/enable", post(admin_enable_user))
+        .route("/v1/admin/users/{name}/token", post(admin_rotate_token))
         .route("/v1/admin/users/{id}/limits", put(admin_set_limits))
+        .route("/v1/admin/usage", get(admin_usage))
+        .route("/v1/admin/nodes", get(admin_nodes))
+        .route("/v1/admin/nodes/{node}/drain", post(admin_drain))
+        .route("/v1/admin/nodes/{node}/undrain", post(admin_undrain))
+        .route("/v1/admin/models", get(admin_models))
+        .route("/v1/admin/models/{name}", put(admin_set_model).delete(admin_remove_model))
         .route("/v1/admin/leases", get(admin_leases))
         .route("/v1/admin/leases/{lease_id}/viewer", post(admin_viewer_link))
         .route("/v1/admin/viewer", get(admin_viewer).put(admin_set_viewer))
