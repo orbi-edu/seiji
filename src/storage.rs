@@ -24,6 +24,22 @@ const SIGNED_FOR: Duration = Duration::from_secs(15 * 60);
 /// Tries of one upload; a 4xx answer is not tried again.
 const PUT_TRIES: u32 = 3;
 
+/// The environment variables the credentials chain reads. A device command never gets them
+/// (`Runner`), nor any other `AWS_*` variable of the daemon.
+pub const CREDENTIAL_VARIABLES: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_PROFILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_EC2_METADATA_DISABLED",
+];
+
 /// The bucket of `config`, as `rusty-s3` addresses it.
 pub(crate) fn bucket(config: &config::Storage) -> Result<Bucket> {
     let endpoint = match &config.endpoint {
@@ -38,8 +54,17 @@ pub(crate) fn bucket(config: &config::Storage) -> Result<Bucket> {
 pub struct Storage {
     bucket: Bucket,
     prefix: String,
+    /// Reads and deletes: 60 s without a byte ends a request.
     http: reqwest::Client,
+    /// Uploads: no read timeout, which would also cap the streamed body; each upload gets its
+    /// own timeout from its size ([`put_timeout`]).
+    put_http: reqwest::Client,
     credentials: credentials::Source,
+}
+
+/// How long an upload of `len` bytes may take: a minute, plus the time at 1 MiB/s.
+pub(crate) fn put_timeout(len: u64) -> Duration {
+    Duration::from_secs(60 + len / (1 << 20))
 }
 
 /// An object being read.
@@ -79,7 +104,8 @@ impl Storage {
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
             .build()?;
-        Ok(Self { bucket: bucket(config)?, prefix: config.prefix.clone(), http, credentials })
+        let put_http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build()?;
+        Ok(Self { bucket: bucket(config)?, prefix: config.prefix.clone(), http, put_http, credentials })
     }
 
     /// The key of a build: `<prefix>apps/<user id>/<app id>/<file name>`.
@@ -117,7 +143,7 @@ impl Storage {
         let file = file.map_err(|e| (e, false))?;
         let len = file.metadata().await.map_err(|e| (e.into(), false))?.len();
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-        let sent = self.http.put(url).header(CONTENT_LENGTH, len).body(body).send().await;
+        let sent = self.put_http.put(url).header(CONTENT_LENGTH, len).timeout(put_timeout(len)).body(body).send().await;
         let resp =
             sent.map_err(|e| (anyhow::Error::new(e.without_url()).context(format!("writing {key} to storage")), true))?;
         let status = resp.status();

@@ -397,10 +397,18 @@ impl Pool {
             ios_lease(&lease, engine.tool())?;
         }
         let user_name = user.name.clone();
-        self.with_lease_keep(&user, lease_id, |ctx, lease, cancel, rt| async move {
-            self.record_locked(&user_name, &ctx, &lease, &cancel, &rt, options, input, engine, budget).await
-        })
-        .await
+        let result = self
+            .with_lease_keep(&user, lease_id, |ctx, lease, cancel, rt| async move {
+                self.record_locked(&user_name, &ctx, &lease, &cancel, &rt, options, input, engine, budget).await
+            })
+            .await?;
+        // After the op lock: a release or the reaper never waits on the upload.
+        if self.storage.is_some()
+            && let Err(e) = self.publish_run(user.id, &result.manifest.run_id).await
+        {
+            tracing::warn!(run = %result.manifest.run_id, "the run's files wait on this node: {e:#}");
+        }
+        Ok(result)
     }
 
     /// Writes an `error` manifest for a run that did not finish normally, so its partial evidence
@@ -443,44 +451,44 @@ impl Pool {
             warnings: vec![warning.to_string()],
         };
         evidence::write_manifest(&dir, &manifest)?;
-        self.end_run(run, &dir, &manifest, dir_size(&dir) as i64).await
+        self.end_run(run, &manifest, dir_size(&dir) as i64).await
     }
 
-    /// Ends a run whose manifest `dir` has: with storage, uploads its files first, so that the
-    /// row names them as soon as the run reads as ended; then the row; then the directory, once
-    /// storage has its files. After a failed upload the files wait here for
-    /// [`Pool::upload_pending`].
-    async fn end_run(&self, run: &RunRow, dir: &Path, manifest: &Manifest, bytes: i64) -> Result<()> {
-        let key = match &self.storage {
-            Some(storage) => match self.upload_run_files(storage, run, dir, manifest).await {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    tracing::warn!(run = %run.id, "the run's files stay on this node until storage takes them: {e:#}");
-                    None
-                }
-            },
-            None => None,
-        };
+    /// Ends a run whose manifest `dir` has. Its files stay in `dir`, where its home node serves
+    /// them, until [`Pool::publish_run`] puts them in storage.
+    async fn end_run(&self, run: &RunRow, manifest: &Manifest, bytes: i64) -> Result<()> {
         let (status, verdict) = (&manifest.status, &manifest.verdict);
-        self.store.finish_run(&run.id, status, manifest.ended_at, bytes, verdict, key.as_deref()).await?;
-        if key.is_some()
-            && let Err(e) = std::fs::remove_dir_all(dir)
-        {
-            tracing::warn!(run = %run.id, "deleting the run's directory after its upload: {e}");
-        }
-        Ok(())
+        self.store.finish_run(&run.id, status, manifest.ended_at, bytes, verdict, None).await
     }
 
-    /// Uploads the files `manifest` lists from `dir`, then `manifest.json`, and returns their key
-    /// prefix. The manifest goes last: a prefix with a manifest has every file it lists.
-    pub(crate) async fn upload_run_files(
-        &self,
-        storage: &Storage,
-        run: &RunRow,
-        dir: &Path,
-        manifest: &Manifest,
-    ) -> Result<String> {
-        let prefix = storage.run_prefix(run.user_id, &run.id);
+    /// Uploads the files of an ended run of this node, names their prefix in its row, and
+    /// deletes its run dir, holding [`Pool::local_runs`] alone so that no reader loses a file.
+    /// `false` when the run dir has no manifest, or when the row is gone (or a retention pass
+    /// claimed it) by the time the upload is done: the objects are deleted again then. An upload
+    /// that fails halfway leaves objects under the prefix but no manifest; the next try writes
+    /// the same keys again, and a retention of the run that never reached storage deletes them.
+    pub(crate) async fn publish_run(&self, user_id: i64, run_id: &str) -> Result<bool> {
+        let storage = self.stored()?;
+        let dir = evidence::run_dir(&self.config, user_id, run_id);
+        let Ok(manifest) = evidence::read_manifest(&dir) else { return Ok(false) };
+        let prefix = storage.run_prefix(user_id, run_id);
+        self.upload_run_files(storage, &prefix, &dir, &manifest).await?;
+        if !self.store.set_run_object_key(run_id, &prefix).await? {
+            self.delete_run_objects(storage, &prefix, &manifest).await?;
+            return Ok(false);
+        }
+        let _alone = self.local_runs.write().await;
+        if let Err(e) = std::fs::remove_dir_all(&dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(run = run_id, "deleting the run's directory after its upload: {e}");
+        }
+        Ok(true)
+    }
+
+    /// Uploads the files `manifest` lists from `dir`, then `manifest.json`, under `prefix`. The
+    /// manifest goes last: a prefix with a manifest has every file it lists.
+    async fn upload_run_files(&self, storage: &Storage, prefix: &str, dir: &Path, manifest: &Manifest) -> Result<()> {
         stream::iter(&manifest.files)
             .map(Ok)
             .try_for_each_concurrent(STORAGE_PARALLEL, |f| {
@@ -488,16 +496,33 @@ impl Pool {
                 async move { storage.put_file(&key, &path).await }
             })
             .await?;
-        storage.put_file(&format!("{prefix}{}", evidence::MANIFEST), &dir.join(evidence::MANIFEST)).await?;
-        Ok(prefix)
+        storage.put_file(&format!("{prefix}{}", evidence::MANIFEST), &dir.join(evidence::MANIFEST)).await
+    }
+
+    /// Deletes the objects of the files `manifest` lists under `prefix`, then the manifest's.
+    async fn delete_run_objects(&self, storage: &Storage, prefix: &str, manifest: &Manifest) -> Result<()> {
+        stream::iter(&manifest.files)
+            .map(Ok)
+            .try_for_each_concurrent(STORAGE_PARALLEL, |f| {
+                let key = format!("{prefix}{}", f.path);
+                async move { storage.delete(&key).await }
+            })
+            .await?;
+        storage.delete(&format!("{prefix}{}", evidence::MANIFEST)).await
     }
 
     /// Deletes a run's objects (the files its stored manifest lists, then the manifest), or its
-    /// directory while storage does not have it. Fails only when storage does; objects that are
-    /// gone already are fine.
+    /// directory while storage does not have it, and then with storage the objects a failed
+    /// upload may have left. Fails only when storage does; objects that are gone already are
+    /// fine.
     pub(crate) async fn remove_run_files(&self, run: &RunRow) -> Result<()> {
         let Some(prefix) = &run.object_key else {
             let dir = evidence::run_dir(&self.config, run.user_id, &run.id);
+            if let Some(storage) = &self.storage
+                && let Ok(manifest) = evidence::read_manifest(&dir)
+            {
+                self.delete_run_objects(storage, &storage.run_prefix(run.user_id, &run.id), &manifest).await?;
+            }
             if let Err(e) = std::fs::remove_dir_all(&dir)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
@@ -509,18 +534,12 @@ impl Pool {
         let key = format!("{prefix}{}", evidence::MANIFEST);
         let Some(object) = storage.get(&key, None).await? else { return Ok(()) };
         match serde_json::from_slice::<Manifest>(&object.bytes().await?) {
-            Ok(manifest) => {
-                stream::iter(&manifest.files)
-                    .map(Ok)
-                    .try_for_each_concurrent(STORAGE_PARALLEL, |f| {
-                        let key = format!("{prefix}{}", f.path);
-                        async move { storage.delete(&key).await }
-                    })
-                    .await?
+            Ok(manifest) => self.delete_run_objects(storage, prefix, &manifest).await,
+            Err(e) => {
+                tracing::warn!(run = %run.id, "its stored manifest is not valid ({e}); only the manifest goes");
+                storage.delete(&key).await
             }
-            Err(e) => tracing::warn!(run = %run.id, "its stored manifest is not valid ({e}); only the manifest goes"),
         }
-        storage.delete(&key).await
     }
 
     /// This node's storage, for an item that storage has.
@@ -702,7 +721,7 @@ impl Pool {
         evidence::write_manifest(daemon_dir, &manifest)?;
         let (_, manifest_sha256) = evidence::sha256_file(&daemon_dir.join(evidence::MANIFEST))?;
         let bytes = dir_size(daemon_dir) as i64;
-        self.end_run(&run.row, daemon_dir, &manifest, bytes).await?;
+        self.end_run(&run.row, &manifest, bytes).await?;
         tracing::info!(run = %run.row.id, lease = %lease.id, status = %manifest.status, bytes, "run recorded");
         Ok(RunResult { manifest, manifest_sha256, screenshot })
     }
@@ -816,6 +835,9 @@ impl Pool {
     /// in storage once the run ended, or, while storage does not have them (no `storage`
     /// section, or an upload that failed), on its home node only; another node refuses then.
     pub async fn run_manifest(&self, user: &User, run_id: &str) -> Result<RunEvidence> {
+        // Taken before the row is read: a run dir that the row says is here stays until this
+        // reader is done ([`Pool::publish_run`]).
+        let reading = self.local_runs.clone().read_owned().await;
         let run = self.store.run(run_id, user.id).await?.with_context(|| format!("no run {run_id:?} for you"))?;
         if run.status == "running" {
             bail!("run {run_id} is still running");
@@ -843,11 +865,13 @@ impl Pool {
                 (std::fs::read(dir.join(evidence::MANIFEST)).context("the run has no manifest yet")?, Place::Local(dir))
             }
         };
+        let reading = matches!(files, Place::Local(_)).then_some(reading);
         Ok(RunEvidence {
             manifest: serde_json::from_slice(&bytes).context("reading the run's manifest")?,
             manifest_sha256: hex::encode(Sha256::digest(&bytes)),
             manifest_bytes: bytes.len() as u64,
             files,
+            _reading: reading,
         })
     }
 
@@ -855,10 +879,14 @@ impl Pool {
     pub async fn run_file(&self, user: &User, run_id: &str, rel: &str) -> Result<RunFile> {
         let ev = self.run_manifest(user, run_id).await?;
         if rel == evidence::MANIFEST {
-            return Ok(RunFile { bytes: ev.manifest_bytes, place: ev.files.join(evidence::MANIFEST) });
+            return Ok(RunFile {
+                bytes: ev.manifest_bytes,
+                place: ev.files.join(evidence::MANIFEST),
+                _reading: ev._reading,
+            });
         }
         let entry = evidence::listed(&ev.manifest, rel)?;
-        Ok(RunFile { bytes: entry.bytes, place: ev.files.join(&entry.path) })
+        Ok(RunFile { bytes: entry.bytes, place: ev.files.join(&entry.path), _reading: ev._reading })
     }
 
     /// A run file as a stream, with its length when known.
@@ -968,12 +996,15 @@ pub struct RunEvidence {
     pub manifest_sha256: String,
     manifest_bytes: u64,
     pub files: Place,
+    /// Keeps a run dir on this node in place while this is read.
+    _reading: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 /// One file of a finished run: its size, and where it is.
 pub struct RunFile {
     pub bytes: u64,
     place: Place,
+    _reading: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 fn test_verdict(steps: &serde_json::Value) -> String {

@@ -207,7 +207,7 @@ async fn evidence_quota_refuses_new_runs_and_retention_frees_it() {
     let dir = seiji::evidence::run_dir(&env.pool.config, user.id, first["run_id"].as_str().unwrap());
     assert!(dir.exists());
     env.db.exec("UPDATE runs SET ended_at = ?1", json!([seiji::store::now() - 3601])).await;
-    env.pool.reap().await.unwrap();
+    env.pool.retention().await.unwrap();
     assert!(!dir.exists());
     assert!(is_err(&call(&c, "get_run", json!({"run_id": first["run_id"]})).await));
     let third = call(&c, "run_actions", json!({"actions": [{"screenshot": {"name": "c"}}]})).await;

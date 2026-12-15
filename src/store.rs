@@ -2188,9 +2188,15 @@ impl Store {
         decode(rows.await?, app_row)
     }
 
-    pub async fn set_app_object_key(&self, id: &str, key: &str) -> Result<()> {
-        self.execute_idempotent("UPDATE apps SET object_key = ?2 WHERE id = ?1", vec![id.into(), key.into()]).await?;
-        Ok(())
+    /// Records that storage has build `id` as `key`, unless a retention pass claimed it or its row
+    /// is gone; `false` then. Sent again, it finds its own key and says `true`.
+    pub async fn set_app_object_key(&self, id: &str, key: &str) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE apps SET object_key = ?2
+             WHERE id = ?1 AND (object_key IS NULL OR object_key = ?2) AND deleting_by IS NULL RETURNING id",
+            vec![id.into(), key.into()],
+        );
+        Ok(!out.await?.returning.rows.is_empty())
     }
 
     // ---- runs ----
@@ -2307,9 +2313,15 @@ impl Store {
         decode(rows.await?, run_row)
     }
 
-    pub async fn set_run_object_key(&self, id: &str, key: &str) -> Result<()> {
-        self.execute_idempotent("UPDATE runs SET object_key = ?2 WHERE id = ?1", vec![id.into(), key.into()]).await?;
-        Ok(())
+    /// Records that storage has the files of run `id` under `key`, as
+    /// [`Store::set_app_object_key`] does for a build.
+    pub async fn set_run_object_key(&self, id: &str, key: &str) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE runs SET object_key = ?2
+             WHERE id = ?1 AND (object_key IS NULL OR object_key = ?2) AND deleting_by IS NULL RETURNING id",
+            vec![id.into(), key.into()],
+        );
+        Ok(!out.await?.returning.rows.is_empty())
     }
 
     /// After a restart no run of this node is still executing: marks them `error` and returns them.

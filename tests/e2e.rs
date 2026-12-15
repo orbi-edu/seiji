@@ -442,7 +442,7 @@ async fn expired_builds_are_deleted() {
     assert!(dir.exists());
     let old = now() - env.pool.config.app_retention_hours * 3600 - 1;
     env.db.exec("UPDATE apps SET created_at = ?1 WHERE id = ?2", json!([old, app_id])).await;
-    env.pool.reap().await.unwrap();
+    env.pool.retention().await.unwrap();
     assert!(!dir.exists());
     ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     let install = call(&c, "install_app", json!({"app_id": app_id})).await;

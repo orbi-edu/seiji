@@ -610,7 +610,7 @@ Tests: `tests/updater.rs` runs the updater against a release server in the test,
 ## Known limits
 
 - **`os_user` is not tested on a real host.** On macOS it runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. On Linux, CI runs the root helpers as root, but no emulator has run as a tenant account yet. Run `seiji doctor <user>` for each user. The fallback is `isolation.mode: "shared"`, where separation between users is enforced only by Seiji.
-- **`shared` mode.** Commands run as `seiji` with the daemon's environment plus `PATH` and the command's variables. A flow or an XCTest bundle can read every user's files, and a run can collect another user's crash reports (see [Crash reports](#crash-reports)).
+- **`shared` mode.** Commands run as `seiji` with the daemon's environment plus `PATH` and the command's variables, minus every `AWS_*` variable (the storage credentials in the environment stay with the daemon). A flow or an XCTest bundle can read every user's files, and a run can collect another user's crash reports (see [Crash reports](#crash-reports)). It can also read the daemon account's `~/.aws` files and a Roles Anywhere key, so with `storage` it can reach the bucket: one more reason to use `shared` only for users who trust each other.
 - **Daemon compromise.** It gives every tenant account. See [The daemon account](#the-daemon-account).
 - **Download host.** See [Uploads and downloads](#uploads-and-downloads).
 - **Unauthenticated local ports.** Driver ports, emulator ports and the adb server accept any local client.

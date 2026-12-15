@@ -628,7 +628,7 @@ Seiji controls the environment of every command it runs for a user:
 | Mode | Environment |
 |---|---|
 | `os_user` | `exec-drop` clears the environment. The command gets `HOME` (the tenant account's home), `USER` and `LOGNAME` (the account), `SHELL=/bin/zsh` (`/bin/sh` on Linux), `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and the variables below. It starts in its lease dir or the account's home. |
-| `shared` | The daemon's own environment, with `PATH` set to the same fixed value, plus the variables below. |
+| `shared` | The daemon's own environment without its `AWS_*` variables (the [`storage`](#storage) credentials), with `PATH` set to the same fixed value, plus the variables below. |
 
 | Command | Extra variables |
 |---|---|

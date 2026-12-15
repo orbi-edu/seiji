@@ -803,9 +803,9 @@ milestone graph, C6 is done when both are.
     `run_xctest`: the local path when this node received it and storage does not have it, else a
     download into `<dataDir>/run/build-<uuid>/` deleted on drop (`LocalBuild`). Each install
     downloads again; no cache.
-  - Runs: `end_run` uploads the listed files (4 at once) then `manifest.json`, then `finish_run`
-    with the prefix, then deletes the run dir; `close_run_with_error` and `record_body` both use
-    it. `run_manifest` returns `RunEvidence` (`manifest`, `manifest_sha256` of the bytes as kept,
+  - Runs: `end_run` ends the row (no key); `Pool::publish_run` then uploads the listed files (4 at
+    once) and `manifest.json`, sets the prefix and deletes the run dir (see the review fixes
+    below). `run_manifest` returns `RunEvidence` (`manifest`, `manifest_sha256` of the bytes as kept,
     `files: Place::Local | Stored`); `run_file` returns `RunFile`; `open_run_file` (stream) and
     `read_run_file` (whole or tail, a range request) read either place; `evidence_zip` fetches a
     stored run into scratch and zips it. `evidence.zip` and `report.md` are not stored (the
@@ -814,10 +814,25 @@ milestone graph, C6 is done when both are.
     bytes. A run in progress is refused everywhere as before; an ended run not in storage is
     served by its home node and refused elsewhere.
   - Failures: `Storage::put_file` tries 3 times (1 s, 2 s) unless the answer is a 4xx. A failed
-    upload keeps the item local (`object_key` NULL); `spawn_reaper` runs
-    `Pool::upload_pending` every 15 s on its own task (stops at the first failure). The harness
-    does not start it: tests call it. Every reqwest error drops its URL (signed URLs carry the
-    session token).
+    upload keeps the item local (`object_key` NULL). The files task of `spawn_reaper` (every
+    15 s, beside the reaper) runs retention when due and `Pool::upload_pending`; the harness
+    does not start it: tests call `retention()` and `upload_pending()`. Every reqwest error
+    drops its URL (signed URLs carry the session token).
+  - Review fixes (C10b): uploads use a client without `read_timeout` (it also capped the
+    streamed body) and a per-request timeout of 60 s plus 1 s per MiB (`put_timeout`); reads
+    keep the 60 s read timeout. `upload_pending` logs a failed item and goes on.
+    `set_app_object_key`/`set_run_object_key` are conditional (`object_key IS NULL OR = key`,
+    not claimed) and return whether they applied; if not, the objects just uploaded are deleted.
+    A half-failed run upload is overwritten by the next try (same keys); a run deleted before
+    that has its would-be objects deleted by its home node's retention (local manifest).
+    `local_build` always gives a hard link (else a copy) or a download in `run/build-<uuid>/`.
+    Run dir readers hold `Pool::local_runs` (an `RwLock`) shared from before the row read
+    (`RunEvidence`/`RunFile` keep the guard); `publish_run` holds it alone to delete the dir.
+    Retention left `reap()`. A run's upload (`publish_run`) runs at the end of `record`, after
+    the op lock, with the row already ended (no key): the home node serves the files until the
+    key is set. `AWS_CONTAINER_CREDENTIALS_FULL_URI` is https, or http only to loopback,
+    169.254.170.2, 169.254.170.23, fd00:ec2::23. Under `shared`, `Runner` removes every `AWS_*`
+    variable (and `storage::CREDENTIAL_VARIABLES`) from device commands.
   - Retention without the holder for stored items; items not uploaded keep the holder rule.
     A storage failure keeps the row and the claim (retried after 10 minutes); a missing object
     is fine. `DELETE /v1/apps/{id}` deletes the row, then the object (a failure is logged).

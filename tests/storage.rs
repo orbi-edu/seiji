@@ -1,9 +1,11 @@
-//! Builds and run files in S3 (`storage`): two nodes on one store and one bucket of an
-//! S3-compatible server ([`common::s3`]). Each test except the config check skips without one.
+//! Builds and run files in S3 (`storage`): nodes on one store and one bucket of an
+//! S3-compatible server ([`common::s3`]). The tests that need one skip without it; those on a
+//! bucket that never answers ([`s3::silent`]) and the config check always run.
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -279,4 +281,127 @@ async fn files_wait_on_their_node_while_storage_is_unreachable() {
     ok_json(&call(&cb, "get_run", json!({"run_id": run_id})).await);
     ok_json(&call(&c, "install_app", json!({"app_id": app_id, "lease_id": on_b})).await);
     assert_eq!(*b.fake.installed.lock().unwrap(), ["Demo.zip:BUILD"]);
+}
+
+/// A pending build of `user` on the single host: its file on disk under `<dataDir>/apps/`, a
+/// row with no object key, created at `created`. Returns its directory.
+async fn pending_build(env: &Env, user: &User, id: &str, filename: &str, created: i64) -> std::path::PathBuf {
+    let dir = env.pool.apps_dir(user.id, id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.zip");
+    std::fs::write(&path, "BUILD").unwrap();
+    env.db
+        .exec(
+            "INSERT INTO apps (id, user_id, filename, path, size, created_at, node_id) VALUES (?1, ?2, ?3, ?4, 5, ?5, 'local')",
+            json!([id, user.id, filename, path, created]),
+        )
+        .await;
+    dir
+}
+
+/// Before the fix, `upload_pending` stopped at the first item that failed, so one build storage
+/// refuses kept every later one on the node.
+#[tokio::test]
+async fn one_failed_upload_does_not_keep_the_others_waiting() {
+    let Some(s3) = S3::start().await else { return };
+    let section = s3.bucket().await;
+    let env = setup_with(2, json!({ "storage": section })).await;
+    add_user(&env, "alice", QUOTA).await;
+    let alice = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    // A key longer than S3's 1024 bytes: storage refuses it with a 4xx, every time.
+    pending_build(&env, &alice, "a_00000000long", &"x".repeat(1100), now() - 60).await;
+    let dir = pending_build(&env, &alice, "a_0000000short", "Demo.zip", now()).await;
+
+    assert_eq!(env.pool.upload_pending().await.unwrap(), 1);
+    let short = env.pool.store.app("a_0000000short", alice.id).await.unwrap().unwrap();
+    let key = format!("apps/{}/a_0000000short/Demo.zip", alice.id);
+    assert_eq!(short.object_key.as_deref(), Some(key.as_str()));
+    assert!(s3::has(&section, &key).await && !dir.exists());
+    let long = env.pool.store.app("a_00000000long", alice.id).await.unwrap().unwrap();
+    assert_eq!(long.object_key, None, "the refused build waits on the node");
+}
+
+/// Before the fix, an upload whose row went away (or that a retention pass claimed) in the
+/// meantime left its objects in the bucket for good. A trigger makes the store skip the update
+/// that names the object, as a row deleted meanwhile would.
+#[tokio::test]
+async fn an_upload_whose_row_went_away_leaves_no_object() {
+    let Some(s3) = S3::start().await else { return };
+    let section = s3.bucket().await;
+    let env = setup_with(2, json!({ "storage": section })).await;
+    let token = add_user(&env, "alice", QUOTA).await;
+    let alice = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    for table in ["apps", "runs"] {
+        let sql = format!(
+            "CREATE TRIGGER skip_{table} BEFORE UPDATE OF object_key ON {table} WHEN new.object_key IS NOT NULL
+             BEGIN SELECT RAISE(IGNORE); END"
+        );
+        env.db.exec(&sql, json!([])).await;
+    }
+    let dir = pending_build(&env, &alice, "a_0000000build", "Demo.zip", now()).await;
+    assert_eq!(env.pool.upload_pending().await.unwrap(), 0);
+    assert!(!s3::has(&section, &format!("apps/{}/a_0000000build/Demo.zip", alice.id)).await);
+    assert!(dir.exists(), "the build stays where it is");
+
+    let c = client(&env, &token).await;
+    ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let run = ok_json(&call(&c, "run_actions", json!({"actions": [{"screenshot": {"name": "home"}}]})).await);
+    let run_id = run["run_id"].as_str().unwrap();
+    let prefix = format!("runs/{}/{run_id}/", alice.id);
+    for path in ["manifest.json", "steps/000-screenshot-home.png"] {
+        assert!(!s3::has(&section, &format!("{prefix}{path}")).await, "{path} is in the bucket");
+    }
+    // The run is still read from its home node.
+    ok_json(&call(&c, "get_run", json!({"run_id": run_id})).await);
+}
+
+/// Before the fix, retention ran inside `reap()`, so a bucket that hangs held back the release
+/// of a lease that ran too long.
+#[tokio::test]
+async fn a_bucket_that_hangs_does_not_delay_the_reaper() {
+    let env = setup_with(2, json!({ "storage": s3::silent().await })).await;
+    let token = add_user(&env, "alice", QUOTA).await;
+    let alice = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    // An expired build in storage, which retention would delete from the bucket.
+    env.db
+        .exec(
+            "INSERT INTO apps (id, user_id, filename, path, size, created_at, node_id, object_key)
+             VALUES ('a_0000000stored', ?1, 'Demo.zip', '/nowhere', 5, ?2, 'local', 'apps/x/Demo.zip')",
+            json!([alice.id, now() - 1000 * 3600]),
+        )
+        .await;
+    let c = client(&env, &token).await;
+    let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let id = lease["lease_id"].as_str().unwrap();
+    env.db.exec("UPDATE leases SET started_at = ?1 WHERE id = ?2", json!([now() - 31 * 60, id])).await;
+
+    tokio::time::timeout(Duration::from_secs(10), env.pool.reap()).await.expect("the reaper hung").unwrap();
+    let ended = env.pool.store.lease(id).await.unwrap().unwrap();
+    assert_eq!(ended.end_reason.as_deref(), Some("max_lease_duration"));
+}
+
+/// Before the fix, a run uploaded its files under the lease's op lock, so a release waited for
+/// a bucket that hangs.
+#[tokio::test]
+async fn a_release_does_not_wait_for_a_runs_upload() {
+    let env = setup_with(2, json!({ "storage": s3::silent().await })).await;
+    let token = add_user(&env, "alice", QUOTA).await;
+    let c = client(&env, &token).await;
+    let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let id = lease["lease_id"].as_str().unwrap().to_string();
+    let runner = client(&env, &token).await;
+    let run = tokio::spawn(async move {
+        call(&runner, "run_actions", json!({"actions": [{"screenshot": {"name": "home"}}]})).await
+    });
+    // The run ends (its row) while its upload hangs.
+    let ended = "SELECT COUNT(*) FROM runs WHERE status != 'running'";
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while env.db.query_i64(ended, json!([])).await == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let release = call(&c, "release_device", json!({"lease_id": id}));
+    let released = tokio::time::timeout(Duration::from_secs(5), release).await.expect("the release waited");
+    assert!(!is_err(&released), "{}", text(&released));
+    assert_eq!(env.pool.store.lease(&id).await.unwrap().unwrap().end_reason.as_deref(), Some("released"));
+    run.abort();
 }

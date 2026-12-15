@@ -137,3 +137,17 @@ pub async fn has(section: &Value, key: &str) -> bool {
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
+
+/// The `storage` section of a server that takes connections and never answers: a bucket that
+/// hangs.
+pub async fn silent() -> Value {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    json!({ "bucket": "silent", "region": REGION, "endpoint": url, "pathStyle": true })
+}

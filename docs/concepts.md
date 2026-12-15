@@ -226,10 +226,9 @@ Admission does not reserve budget. A user with one minute left can start a lease
 
 ## The reaper
 
-The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
+The **reaper** is a loop that runs every 15 s in `seiji serve`. [Retention](#builds-and-retention) runs on a task of its own, so a slow bucket never delays a release: in every pass of that task (every 15 s) on a single host, and once an hour (plus up to 10 minutes at random) on each node of a cluster.
 
-1. Runs [retention](#builds-and-retention) when it is due: in every pass on a single host, and once an hour (plus up to 10 minutes at random) on each node of a cluster.
-2. For each active lease of this node, picks the first end reason that applies, in this order, and releases the lease:
+Each pass of the reaper, for each active lease of this node, picks the first end reason that applies, in this order, and releases the lease:
 
 | Order | End reason | Condition | Applies to |
 |---|---|---|---|

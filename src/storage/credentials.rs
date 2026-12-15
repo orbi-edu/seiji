@@ -180,10 +180,33 @@ fn metadata_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder().no_proxy().timeout(METADATA_TIMEOUT).build()?)
 }
 
+/// Whether the credentials of `AWS_CONTAINER_CREDENTIALS_FULL_URI` may come from `url`, as the
+/// AWS SDKs allow: https to any host; http only to a loopback address or the container
+/// endpoints of ECS (169.254.170.2) and EKS (169.254.170.23, fd00:ec2::23).
+fn container_url_allowed(url: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    let Some(host) = url.host_str() else { return false };
+    match url.scheme() {
+        "https" => true,
+        "http" if host == "localhost" => true,
+        "http" => host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| {
+            ip.is_loopback()
+                || ip == IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2))
+                || ip == IpAddr::V4(Ipv4Addr::new(169, 254, 170, 23))
+                || ip == IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23))
+        }),
+        _ => false,
+    }
+}
+
 async fn from_container(env: Env<'_>) -> Result<Option<Held>> {
     let url = match (env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), env("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
         (Some(rel), _) => format!("http://169.254.170.2{rel}"),
-        (None, Some(full)) => full,
+        (None, Some(full)) if container_url_allowed(&full) => full,
+        (None, Some(_)) => bail!(
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI must be https, or http to a loopback address, 169.254.170.2, 169.254.170.23 or fd00:ec2::23"
+        ),
         _ => return Ok(None),
     };
     let token = match env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") {
@@ -252,6 +275,27 @@ mod tests {
         assert_eq!(ci.get("empty").map(String::as_str), Some(""));
         assert!(!ci.contains_key("k") && !ci.contains_key("region"));
         assert!(section(text, "missing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_container_endpoint_is_https_or_a_known_local_address() {
+        for ok in [
+            "https://creds.example.com/v1",
+            "http://127.0.0.1:8080/creds",
+            "http://localhost/creds",
+            "http://169.254.170.2/v2/credentials/x",
+            "http://169.254.170.23/v1/credentials",
+            "http://[fd00:ec2::23]/v1/credentials",
+            "http://[::1]/creds",
+        ] {
+            assert!(container_url_allowed(ok), "{ok}");
+        }
+        for refused in ["http://creds.example.com/v1", "http://10.0.0.5/creds", "ftp://127.0.0.1/x", "nope"] {
+            assert!(!container_url_allowed(refused), "{refused}");
+        }
+        let env = env_of(&[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.169.254/latest".into())]);
+        let e = format!("{:#}", from_container(&env).await.err().unwrap());
+        assert!(e.contains("AWS_CONTAINER_CREDENTIALS_FULL_URI must be https"), "{e}");
     }
 
     #[tokio::test]

@@ -519,7 +519,7 @@ Whatever the packaging:
 | Object | Key | Written by | Read by |
 |---|---|---|---|
 | A build | `<prefix>apps/<user id>/<app id>/<file name>` | the receiving node of `POST /v1/apps`, or the home node for `install_app` with `url` | the home node at install time |
-| A run's files | `<prefix>runs/<user id>/<run id>/<path>`, plus `manifest.json` | the home node, after the evidence copy (`copy_out`), before the run is marked ended | any node, for the downloads |
+| A run's files | `<prefix>runs/<user id>/<run id>/<path>`, plus `manifest.json` | the home node, after the run is ended and its lease's op lock is free (as built in C10; a release never waits on the upload), before the tool answers | any node, for the downloads |
 
 - Every rule of [Evidence](../../AGENTS.md) stays: files come out of the tenant only through
   `copy_out`, only manifest files are served, only to their owner, and every byte counts against
