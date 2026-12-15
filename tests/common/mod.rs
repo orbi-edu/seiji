@@ -49,8 +49,11 @@ pub struct FakeDevices {
     pub fail_boot: AtomicBool,
     /// Boot blocks until the lease is released.
     pub hang_boot: AtomicBool,
-    /// Notified (with a stored permit) when `boot()` enters the `hang_boot` wait.
+    /// Notified (with a stored permit) when `boot()` enters the `hang_boot` or `hold_boot` wait.
     pub boot_entered: tokio::sync::Notify,
+    /// Boot waits for `boot_gate`, then goes on as usual (`fail_boot` included).
+    pub hold_boot: AtomicBool,
+    pub boot_gate: tokio::sync::Notify,
     /// Every input and operation, in order, with when it happened, e.g. `tap label=Sign In`,
     /// `type ana`, `op launch_app com.example.demo`.
     pub log: Mutex<Vec<(std::time::Instant, String)>>,
@@ -99,6 +102,10 @@ impl Devices for FakeDevices {
             self.boot_entered.notify_one();
             cancel.cancelled().await;
             bail!("cancelled");
+        }
+        if self.hold_boot.load(Ordering::SeqCst) {
+            self.boot_entered.notify_one();
+            self.boot_gate.notified().await;
         }
         if self.fail_boot.load(Ordering::SeqCst) {
             bail!("runtime missing");

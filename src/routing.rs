@@ -20,8 +20,16 @@ use crate::pool::{LeaseView, ModelsView, Pool, new_lease_id};
 use crate::store::{Lease, NodeRefused, User, node_refused, now};
 use crate::viewer::ViewerLink;
 
-/// How long a node waits for a peer to boot a lease.
-const BOOT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How much longer than the home node's boot timeout a node waits for a peer's boot: the device's
+/// create and the admission come on top of the boot itself.
+const BOOT_MARGIN: Duration = Duration::from_secs(5 * 60);
+
+/// How long to wait for `node` to boot a lease of `platform`: its published boot timeout plus
+/// [`BOOT_MARGIN`].
+fn boot_wait(node: &NodeRow, platform: Platform) -> Duration {
+    let timeout = node.capabilities.platforms.get(platform.as_str()).map_or(0, |c| c.boot_timeout_seconds);
+    Duration::from_secs(timeout) + BOOT_MARGIN
+}
 
 /// Where the requests on a lease run. Short-lived, on the stack of one request.
 #[allow(clippy::large_enum_variant)]
@@ -165,8 +173,9 @@ impl Pool {
 
     /// Asks `node` to admit lease `id` and boot its device (`POST /node/v1/leases/{id}/boot`).
     /// A node that takes no connection refuses like a full one. When the request went out but no
-    /// answer came back, the lease may exist: it ends unbilled, and the home node's boot, which
-    /// then finds it ended, deletes the device.
+    /// answer came back, the lease may exist or may still come: it ends unbilled, or an ended row
+    /// takes its id first so its admission fails ([`crate::store::Store::end_unanswered_boot`]).
+    /// A home node whose boot then finds the lease ended deletes the device.
     async fn admit_on(
         &self,
         node: &NodeRow,
@@ -177,11 +186,12 @@ impl Pool {
     ) -> Result<LeaseView> {
         let req = BootRequest { user_id: user.id, platform, model: model.to_string() };
         let path = format!("/node/v1/leases/{id}/boot");
-        match self.peers.post::<_, LeaseView>(&self.config, node, &path, &req, BOOT_TIMEOUT).await {
+        match self.peers.post::<_, LeaseView>(&self.config, node, &path, &req, boot_wait(node, platform)).await {
             Ok(answer) => answer.into_result(),
             Err(PeerError { sent: false, error }) => Err(anyhow!(NodeRefused(format!("{error:#}")))),
             Err(PeerError { sent: true, error }) => {
-                if let Err(e) = self.store.end_lease(&id, "boot_failed", now(), false).await {
+                let ended = self.store.end_unanswered_boot(&id, user.id, platform, model, &node.id, now());
+                if let Err(e) = ended.await {
                     tracing::warn!(lease = %id, "ending a lease whose boot got no answer: {e:#}");
                 }
                 Err(error.context(format!(
@@ -304,14 +314,14 @@ impl Pool {
     }
 
     /// Where `GET /v1/leases/{id}/forward` must go: `None` when the lease runs here, else the
-    /// same path on its home node's `publicUrl`.
-    pub async fn forward_elsewhere(&self, user: &User, lease_id: &str) -> Result<Option<String>> {
+    /// same path on its home node's `publicUrl`, and the home node's id.
+    pub async fn forward_elsewhere(&self, user: &User, lease_id: &str) -> Result<Option<(String, String)>> {
         let Home::Peer { lease, node } = self.home_of(user, Some(lease_id)).await? else { return Ok(None) };
         let base = node.public_url.trim_end_matches('/');
         if base.is_empty() || base == self.config.node_public_url().trim_end_matches('/') {
             bail!("lease {} runs on node {}, which has no publicUrl of its own (cluster.publicUrl)", lease.id, node.id);
         }
-        Ok(Some(format!("{base}/v1/leases/{}/forward", lease.id)))
+        Ok(Some((format!("{base}/v1/leases/{}/forward", lease.id), node.id)))
     }
 
     /// `list_device_models`: per platform, the catalog models that at least one live node runs,
@@ -367,5 +377,33 @@ impl Pool {
                 })
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_boot_is_waited_for_as_long_as_the_home_node_boots_plus_a_margin() {
+        let caps = |ios_seconds| {
+            let mut c = crate::cluster::Capabilities::default();
+            c.platforms.insert("ios".into(), PlatformCaps { boot_timeout_seconds: ios_seconds, ..Default::default() });
+            c
+        };
+        let node = |ios_seconds| NodeRow {
+            id: "mac-b".into(),
+            advertise: vec![],
+            public_url: String::new(),
+            capabilities: caps(ios_seconds),
+            commit: String::new(),
+            state: ACTIVE.into(),
+            heartbeat_at: 0,
+            started_at: 0,
+            heartbeat_age: 0,
+        };
+        assert_eq!(boot_wait(&node(1800), Platform::Ios), Duration::from_secs(1800) + BOOT_MARGIN);
+        assert_eq!(boot_wait(&node(180), Platform::Ios), Duration::from_secs(180) + BOOT_MARGIN);
+        assert_eq!(boot_wait(&node(180), Platform::Android), BOOT_MARGIN);
     }
 }

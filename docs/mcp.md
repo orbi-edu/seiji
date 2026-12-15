@@ -300,7 +300,7 @@ In a cluster, the receiving node first picks the nodes that can take the lease: 
 | `you already hold <n> device(s), your limit is <maxConcurrent>; release one first` | The concurrency limit |
 | `host is full: <in use>/<capacity> <platform> devices in use; try again later` | The host capacity for the platform. A platform with capacity 0 gives `0/0`. In a cluster, the refusal of the only node that could take the lease |
 | `no node has room for <platform> model "<model>" now: <node>: <refusal>; ...; try again later` | In a cluster, every node that could take the lease refused it |
-| `node <node> did not answer the boot of lease <lease id>; it is ended, not billed: <cause>` | In a cluster, the home node got the request but no answer came back. Seiji ends the lease as `boot_failed`; the home node deletes a device it booted for it |
+| `node <node> did not answer the boot of lease <lease id>; it is ended, not billed: <cause>` | In a cluster, the home node got the request but no answer came back. Seiji ends the lease as `boot_failed` (or keeps it from starting when its admission comes later); the home node deletes a device it booted for it |
 | `no free emulator console port in android.consolePortRange` | No even port of `android.consolePortRange` is free together with the port above it |
 | `device failed to start (not billed): <cause>` | The create or the boot failed. Seiji deletes the device and ends the lease as `boot_failed`, which is not billed |
 | `the lease was released while the device booted` | A `release_device` call, or the reaper, ended the lease during the boot. Seiji deletes the device. The lease keeps the end reason of the release and is billed |
@@ -1940,7 +1940,7 @@ Seiji checks these before the upgrade:
 | Status | Body | Cause |
 |---|---|---|
 | `101` | The WebSocket | The tunnel is open |
-| `307` | `Location: <home node publicUrl>/v1/leases/<lease id>/forward` | In a cluster, the lease runs on another node. The tunnel opens on that node's own hostname; `seiji forward` follows the redirect with the same token, at most 3 times, and never from `wss` to `ws` |
+| `307` | `Location: <home node publicUrl>/v1/leases/<lease id>/forward`, `Seiji-Home-Node: <node id>` | In a cluster, the lease runs on another node. The tunnel opens on that node's own hostname. `seiji forward` follows only a `307` or `308` with `Seiji-Home-Node`, at most 3 times, never from `wss` to `ws`, and to another host only over https; it answers any other redirect (an auth proxy's `302`, for example) with `the server refused the tunnel (<status>): ...` and never sends the token there |
 | `401` | `missing, invalid or disabled bearer token` | See [Authentication](#authentication) |
 | `403` | `{"error": "forwarding is off on this server"}` | `forward.enabled` is `false` ([configuration.md](configuration.md#forward)) |
 | `404` | `{"error": "<text>"}` | The [lease errors](#lease-errors): the lease is not yours, has ended or is still booting. Also `lease <lease id> is ending`, and in a cluster `lease <lease id> runs on node <node>, which has no publicUrl of its own (cluster.publicUrl)` |

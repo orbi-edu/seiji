@@ -1517,6 +1517,30 @@ impl Store {
         }
     }
 
+    /// Ends lease `id`, unbilled as `boot_failed`, for a node that asked `node_id` to boot it and
+    /// got no answer. The lease may not exist yet: the home node's admission may still be on its
+    /// way. Then the ended row goes in first, and that admission later fails on the lease id, so
+    /// the lease never boots. Running it twice changes nothing.
+    pub async fn end_unanswered_boot(
+        &self,
+        id: &str,
+        user_id: i64,
+        platform: Platform,
+        model: &str,
+        node_id: &str,
+        at: i64,
+    ) -> Result<()> {
+        self.execute_idempotent(
+            "INSERT INTO leases (id, user_id, platform, model, driver_port, status, started_at, last_activity_at, ended_at, end_reason, billable, node_id)
+             VALUES (?1, ?2, ?3, ?4, 0, 'ended', ?5, ?5, ?5, 'boot_failed', 0, ?6)
+             ON CONFLICT (id) DO UPDATE SET status = 'ended', ended_at = ?5, end_reason = 'boot_failed', billable = 0
+               WHERE leases.status != 'ended'",
+            vec![id.into(), user_id.into(), platform.as_str().into(), model.into(), at.into(), node_id.into()],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn lease(&self, id: &str) -> Result<Option<Lease>> {
         first(self.query(format!("SELECT {LEASE_COLS} FROM leases WHERE id = ?1"), vec![id.into()]).await?, lease_row)
     }

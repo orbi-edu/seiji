@@ -470,7 +470,7 @@ A client command. Run it on a developer's Mac while you hold a device. It opens 
 
 1. Reads the credential like `seiji token print`: the keychain, or `SEIJI_URL` and `SEIJI_TOKEN`.
 2. Without `--lease`, calls `budget_status` and takes your only lease with the status `ready`.
-3. Opens a WebSocket to `GET /v1/leases/{lease_id}/forward` ([mcp.md](mcp.md#get-v1leaseslease_idforward)): `wss://` for an `https://` server, `ws://` for `http://`. In a cluster, a server whose lease runs on another node answers `307` with that node's own URL; `seiji forward` follows it with the same token, at most 3 times, never from `wss://` to `ws://`.
+3. Opens a WebSocket to `GET /v1/leases/{lease_id}/forward` ([mcp.md](mcp.md#get-v1leaseslease_idforward)): `wss://` for an `https://` server, `ws://` for `http://`. In a cluster, a server whose lease runs on another node answers `307` with that node's own URL and the header `Seiji-Home-Node`; `seiji forward` follows only such a redirect, with the same token, at most 3 times, never from `wss://` to `ws://`, and to another host only over https. Any other redirect fails with `the server refused the tunnel (<status>): ...`.
 4. Prints the device address: the address at which the device reaches your port. It is `127.0.0.1:<port>` on an iOS simulator and `10.0.2.2:<port>` on an Android emulator. The port on the host is new for each tunnel.
 5. With an option that points the app, calls the tools and prints `opened <url>` or `set RCT_jsLocation to <device address> and relaunched the app`. If a call fails, it prints `seiji forward: could not point the app: <cause>` and keeps the tunnel open.
 6. Carries every connection that the device makes to the device address to `localhost:PORT`, until Ctrl-C.

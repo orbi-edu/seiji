@@ -441,8 +441,13 @@ impl Pool {
                             .context("device failed to start (not billed)"),
                     ),
                 };
-                if self.store.end_lease(&lease.id, &reason, now(), billable).await? {
-                    self.devices.destroy(&ctx).await;
+                let ended = self.store.end_lease(&lease.id, &reason, now(), billable).await?;
+                // This boot made the device and holds the op lock, so it deletes the device
+                // whoever ended the lease: a release that waited for it returns without a delete,
+                // and another node that ended the lease after a lost answer has no device to delete.
+                self.devices.destroy(&ctx).await;
+                if !ended {
+                    tracing::info!(lease = %lease.id, "the lease had ended elsewhere during the boot");
                 }
                 tracing::warn!(user = %user.name, lease = %lease.id, reason, "boot did not complete: {err:#}");
                 Err(err)
@@ -452,6 +457,16 @@ impl Pool {
 
     /// Ends a lease and deletes its device. Returns false if it was already ended.
     pub async fn release(&self, lease_id: &str, reason: &str) -> Result<bool> {
+        self.end_and_delete(lease_id, reason, true).await
+    }
+
+    /// A lease the asking node never got: ends it unbilled as `boot_failed` and deletes its
+    /// device. The home node calls it when it could not deliver the answer to a boot.
+    pub(crate) async fn end_unanswered(&self, lease_id: &str) -> Result<bool> {
+        self.end_and_delete(lease_id, "boot_failed", false).await
+    }
+
+    async fn end_and_delete(&self, lease_id: &str, reason: &str, billable: bool) -> Result<bool> {
         let rt = self.runtime.lock().expect("runtime mutex").remove(lease_id);
         let _op = match &rt {
             Some(rt) => {
@@ -465,7 +480,7 @@ impl Pool {
         // Resolve the owner first: once the lease has ended, nothing would retry the deletion.
         let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
         let ctx = self.ctx(&lease, self.account(&user)?);
-        if !self.store.end_lease(lease_id, reason, now(), true).await? {
+        if !self.store.end_lease(lease_id, reason, now(), billable).await? {
             // With a runtime entry, `acquire` was still booting: it ended the lease with this
             // reason and destroyed the device once the boot stopped.
             return Ok(rt.is_some());

@@ -408,7 +408,7 @@ The diagnosis (a developer tool) adds two messages to a session with control. `d
 | Seiji host | A port on `127.0.0.1` that the OS picks. Nothing is bound on another interface. On macOS, the loopback is shared by every account on the host, so any local process can connect to the port. |
 | Admission | The bearer token of the lease's owner. The lease must be the caller's and `ready`. At most `forward.maxPerLease` tunnels per lease (default 4). Each tunnel has its own port and its own WebSocket; a tunnel belongs to one lease, and a lease to one user. |
 | Lifetime | Until the client closes, the WebSocket breaks, the lease ends or the server stops. The tunnel's cancellation is a child of the lease's, so a release closes its port. |
-| Cluster | A lease of another node gets `307` to `<home node publicUrl>/v1/leases/<lease id>/forward`, after the owner check. `seiji forward` follows it with the same bearer token, at most 3 times, and refuses to go from `wss` to `ws`, so the token never leaves TLS. The home node's `publicUrl` comes from its row in the replicated store, which only nodes write. |
+| Cluster | A lease of another node gets `307` to `<home node publicUrl>/v1/leases/<lease id>/forward` with `Seiji-Home-Node: <node id>`, after the owner check. `seiji forward` follows only a `307` or `308` with that header, at most 3 times, with the same bearer token; it refuses `wss` to `ws`, and plain http to another host, so the token never leaves TLS once it leaves the host. Any other redirect, such as an auth proxy's `302` to an identity provider, ends the call: the token goes nowhere else. The home node's `publicUrl` comes from its row in the replicated store, which only nodes write. |
 
 ### The shared loopback
 

@@ -107,6 +107,9 @@ pub struct PlatformCaps {
     /// The node's `defaultModel` for the platform, when the node offers it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// The node's `bootTimeoutSeconds` for the platform: how long its boot may take. A node that
+    /// asks it for a boot waits that long, plus a margin.
+    pub boot_timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -193,13 +196,17 @@ impl Pool {
         offered.catalog.iter().filter(|m| m.spec.platform() == platform).map(|m| m.name.clone()).collect()
     }
 
-    /// What this node publishes for `platform`: its capacity, the models it offers and its
-    /// default model when it offers it.
+    /// What this node publishes for `platform`: its capacity, the models it offers, its default
+    /// model when it offers it, and its boot timeout.
     pub(crate) fn platform_caps(&self, platform: Platform) -> PlatformCaps {
         let models = self.offered(platform);
         let default_model =
             self.config.default_model(platform).filter(|d| models.iter().any(|m| m == d)).map(String::from);
-        PlatformCaps { capacity: self.config.capacity(platform), models, default_model }
+        let boot_timeout_seconds = match platform {
+            Platform::Ios => self.config.ios.as_ref().map_or(0, |c| c.boot_timeout_seconds),
+            Platform::Android => self.config.android.as_ref().map_or(0, |c| c.boot_timeout_seconds),
+        };
+        PlatformCaps { capacity: self.config.capacity(platform), models, default_model, boot_timeout_seconds }
     }
 
     /// `name`'s catalog spec, and whether this node offers it.

@@ -157,6 +157,48 @@ async fn tunnels_are_refused_for_other_leases_past_the_limit_and_when_off() {
     assert!(refused_off.contains("403"), "{refused_off}");
 }
 
+/// Serves `app` on a free loopback port; returns its base URL.
+async fn serve(app: axum::Router) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn the_tunnel_follows_no_redirect_but_a_seiji_one_so_the_token_stays_home() {
+    // An identity provider that records every Authorization header it gets.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let record = seen.clone();
+    let idp = serve(axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let record = record.clone();
+        async move {
+            let auth = headers.get("authorization").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            record.lock().unwrap().push(auth);
+            "login"
+        }
+    }))
+    .await;
+    // An auth proxy in front of the server: a 302 to the identity provider, and a 307 without
+    // the home node's header.
+    let to_idp = format!("{idp}/login");
+    let proxy = serve(axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let to_idp = to_idp.clone();
+        async move {
+            let status = if uri.path() == "/temporary" { 307 } else { 302 };
+            (axum::http::StatusCode::from_u16(status).unwrap(), [("location", to_idp)])
+        }
+    }))
+    .await;
+    for (path, status) in [("/v1/leases/l_1/forward", "302"), ("/temporary", "307")] {
+        let url = format!("{}{path}", proxy.replacen("http://", "ws://", 1));
+        let r = seiji::forward::connect(&url, "sj_secret", 9, CancellationToken::new(), |_| {}).await;
+        let refused = format!("{:#}", r.expect_err("refused"));
+        assert!(refused.contains(&format!("the server refused the tunnel ({status}")), "{refused}");
+    }
+    assert!(seen.lock().unwrap().is_empty(), "the token went to the identity provider: {:?}", seen.lock().unwrap());
+}
+
 /// Runs `seiji forward` until it has pointed the app, then stops it with Ctrl-C.
 async fn cli_forward(env: &Env, token: &str, args: &[&str], wait_for: impl Fn(&[String]) -> bool) -> String {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_seiji"))

@@ -157,7 +157,15 @@ In a cluster, a lease's device, op lock, runtime, viewer sessions and tunnels li
 | `acquire_device` | [Placement](concepts.md#placement-and-the-home-node), then `POST /node/v1/leases/{id}/boot` on the home node. |
 | `budget_status`, `list_device_models`, runs, uploads, admin endpoints | On the receiving node, from the store. Builds and run files are on the disk of the node that received or ran them until C10. |
 
-The receiving node holds the agent's request open while it waits; its SSE keepalives go on. A call has a timeout of the user's `maxLeaseMinutes` plus a minute, a boot 15 minutes. Without a `cluster` section, `home_of` answers "here" at once and nothing reads `nodes`.
+The receiving node holds the agent's request open while it waits; its SSE keepalives go on. A call has a timeout of the user's `maxLeaseMinutes` plus a minute, a boot the home node's published `boot_timeout_seconds` for the platform (its `ios.bootTimeoutSeconds` or `android.bootTimeoutSeconds`) plus 5 minutes for the create and the admission. Without a `cluster` section, `home_of` answers "here" at once and nothing reads `nodes`.
+
+An answer that does not arrive leaves no billed lease behind, from either end:
+
+- **The asking node got no answer** (`PeerError { sent: true }`): `Store::end_unanswered_boot` ends the lease unbilled as `boot_failed`, or, when the home node's admission has not reached the store yet, inserts that ended row first, so the later admission fails on the lease id and nothing boots.
+- **The home node could not answer** (the asking node closed the connection, for example in a crash): the `boot` handler holds the boot task in a guard (`UnansweredBoot`). When axum drops the handler before it has the result, the guard waits for the boot and ends a lease it made unbilled as `boot_failed`, deleting the device (`Pool::end_unanswered`).
+- **The boot finds its lease ended by another node**: `admit_here` deletes the device it made, after a successful boot (it reads the lease after `mark_ready`) and after a failed one alike. This is the one place a caller deletes a device whose `end_lease` it did not win: a release that waited for the boot returns without a delete, and the other node never knew the device.
+
+What stays open for C9: an answer the home node wrote into a connection whose loss it did not see.
 
 `Peers::post` tries the home node's `advertise` addresses: the one that answered last first, then in `dial_order`. When both nodes have a `site` label, a node of the same site is dialed on its site-local addresses first (private and link-local IPs, `.local` and `.lan` names), a node of another site on them last; the node's own order holds within each group. It goes to the next address only when an address takes no connection (TLS included: the node's certificate must name the host dialed), so a request that reached the node is never sent twice. A boot that reached no address is a node refusal, and placement tries the next node. A boot whose answer was lost ends the lease unbilled (`boot_failed`); the home node's `admit_here`, which reads the lease after `mark_ready`, deletes the device when it finds the lease ended.
 
@@ -478,7 +486,7 @@ A new row starts `active`. A heartbeat keeps the state, so `seiji cluster drain`
 
 A node acts only on its own leases: admission counts its capacity and picks ports among its own active leases, and the reaper, recovery and shutdown end only leases whose `node_id` is the node's. Several nodes can so share one database; the test harness runs several in one process ([testing.md](testing.md#start_nodes)). Requests on another node's lease go to that node ([Routing a request to its lease](#routing-a-request-to-its-lease)).
 
-The row also carries each platform's `defaultModel` when the node offers it (`"default_model"` next to `"models"`), so a node without one of its own, a control node, can place a lease without a `model`.
+The row also carries each platform's `defaultModel` when the node offers it (`"default_model"` next to `"models"`), so a node without one of its own, a control node, can place a lease without a `model`, and its `bootTimeoutSeconds` (`"boot_timeout_seconds"`), which another node that asks it for a boot waits out.
 
 With `cluster.nodeApi`, `seiji serve` also starts the node API after the first heartbeat ([security.md](security.md#the-cluster-ca-and-the-node-api)). It reads the deny list (`revoked_certs`) before it listens, then every 5 s; a failed read keeps the last list. Other nodes reach it on the node's `cluster.advertise` addresses. Without the section, no node API runs.
 

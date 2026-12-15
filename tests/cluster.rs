@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use common::*;
 use seiji::config::{Config, Platform, Quota};
-use seiji::store::{Store, User};
+use seiji::store::{Store, User, now};
 
 const ROOMY: Quota = Quota { max_concurrent: 3, ..QUOTA };
 
@@ -73,6 +73,8 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
             .map(|r| (r.capabilities.platforms["ios"].capacity, r.capabilities.platforms["ios"].models.clone()))
             .collect();
         assert_eq!(caps, [(2, vec!["iphone-16".to_string()]), (1, vec!["iphone-16".to_string()])]);
+        // Each node publishes its boot timeout, which a node that asks it for a boot waits out.
+        assert!(rows.iter().all(|r| r.capabilities.platforms["ios"].boot_timeout_seconds == 180));
         assert_eq!(rows[1].capabilities.labels["site"], "lab");
         assert_eq!(rows[1].advertise, [b.node_api.unwrap().to_string()]);
         assert_eq!(rows[1].public_url, b.url);
@@ -248,7 +250,9 @@ async fn a_node_without_a_models_runtime_does_not_offer_it() {
 
 #[tokio::test]
 async fn drain_shows_in_nodes_and_refuses_new_leases_on_that_node() {
-    let fast = json!({ "heartbeatSeconds": 1, "workerLostSeconds": 2 });
+    // Fast beats, so two come within the test; a lost-node limit well above them, so a slow beat
+    // under load does not drop a node from placement.
+    let fast = json!({ "heartbeatSeconds": 1, "workerLostSeconds": 10 });
     let nodes = start_nodes(vec![
         (node("mac-a", fast.clone()), FakeDevices::default()),
         (node("mac-b", fast), FakeDevices::default()),
@@ -394,6 +398,7 @@ async fn an_agent_on_one_node_drives_a_device_that_only_another_node_runs() {
     // The tunnel on A redirects to B, and `seiji forward` follows it.
     let res = forward_request(&a.url, &alice, &id).await;
     assert_eq!(res.status(), 307);
+    assert_eq!(res.headers()[seiji::forward::HOME_NODE_HEADER], "mac-b");
     assert_eq!(res.headers()["location"], format!("{}/v1/leases/{id}/forward", b.url).as_str());
     let ws = format!("{}/v1/leases/{id}/forward", a.url.replacen("http://", "ws://", 1));
     let (stop, (tx, rx)) = (tokio_util::sync::CancellationToken::new(), tokio::sync::oneshot::channel());
@@ -467,6 +472,65 @@ async fn a_release_from_another_node_during_the_boot_leaves_no_device_behind() {
     assert_eq!(*b.fake.destroyed.lock().unwrap(), [id.as_str()]);
     let lease = a.pool.store.lease(&id).await.unwrap().unwrap();
     assert_eq!((lease.node_id.as_str(), lease.end_reason.as_deref()), ("mac-b", Some("released")));
+}
+
+#[tokio::test]
+async fn a_boot_that_fails_after_the_asking_node_ended_its_lease_deletes_the_device() {
+    let nodes = office_and_lab().await;
+    let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
+    b.fake.hold_boot.store(true, Ordering::SeqCst);
+    b.fake.fail_boot.store(true, Ordering::SeqCst);
+    let alice = user(&a.pool.store).await;
+    let pool = a.pool.clone();
+    let acquire =
+        tokio::spawn(
+            async move { pool.acquire(&alice, Platform::Ios, Some("iphone-15".into()), &BTreeMap::new()).await },
+        );
+    b.fake.boot_entered.notified().await;
+    let lease = a.pool.store.active_leases().await.unwrap().remove(0);
+    // What A does when the boot's answer is lost: it ends the lease, without the device.
+    a.pool
+        .store
+        .end_unanswered_boot(&lease.id, lease.user_id, lease.platform, &lease.model, "mac-b", now())
+        .await
+        .unwrap();
+    b.fake.boot_gate.notify_one();
+    assert!(acquire.await.unwrap().is_err());
+    assert!(b.fake.live.lock().unwrap().is_empty(), "orphan: {:?}", b.fake.live.lock().unwrap());
+}
+
+#[tokio::test]
+async fn a_boot_whose_asking_node_left_ends_unbilled_and_deletes_the_device() {
+    let nodes = office_and_lab().await;
+    let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
+    b.fake.hold_boot.store(true, Ordering::SeqCst);
+    let alice = user(&a.pool.store).await;
+    let pool = a.pool.clone();
+    let acquire =
+        tokio::spawn(
+            async move { pool.acquire(&alice, Platform::Ios, Some("iphone-15".into()), &BTreeMap::new()).await },
+        );
+    b.fake.boot_entered.notified().await;
+    let id = a.pool.store.active_leases().await.unwrap()[0].id.clone();
+    // A goes away mid-boot (a crash, a restart): its request closes, and it ends nothing.
+    acquire.abort();
+    assert!(acquire.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    b.fake.boot_gate.notify_one();
+
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let lease = loop {
+        let lease = b.pool.store.lease(&id).await.unwrap().unwrap();
+        if lease.status == seiji::store::LeaseStatus::Ended {
+            break lease;
+        }
+        assert!(std::time::Instant::now() < until, "the unanswered lease is still {:?}", lease.status);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(lease.end_reason.as_deref(), Some("boot_failed"));
+    let billable = nodes.db.query_i64("SELECT billable FROM leases WHERE id = ?1", json!([id])).await;
+    assert_eq!(billable, 0);
+    assert!(b.fake.live.lock().unwrap().is_empty() && *b.fake.destroyed.lock().unwrap() == [id.as_str()]);
 }
 
 #[tokio::test]

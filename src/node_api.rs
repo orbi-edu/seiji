@@ -191,7 +191,8 @@ async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer
 }
 
 /// `POST /node/v1/leases/{id}/boot`. The boot runs on its own task: it finishes even when the
-/// asking node goes away.
+/// asking node goes away. When the connection closes before the answer (axum then drops this
+/// handler), nobody gets the lease: [`UnansweredBoot`] ends it unbilled once the boot is done.
 async fn boot(
     State(pool): State<Arc<Pool>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -202,8 +203,36 @@ async fn boot(
         return (StatusCode::BAD_REQUEST, format!("{id:?} is not a lease id")).into_response();
     }
     tracing::info!(lease = %id, peer = %peer.node, user_id = req.user_id, model = %req.model, "boot for a peer");
-    let task = tokio::spawn(async move { pool.boot_for_peer(id, req).await });
-    Json(Answer::of(task.await.unwrap_or_else(|e| Err(anyhow!("the boot stopped: {e}"))))).into_response()
+    let booting = pool.clone();
+    let mut guard =
+        UnansweredBoot { pool, task: Some(tokio::spawn(async move { booting.boot_for_peer(id, req).await })) };
+    let task = guard.task.as_mut().expect("the boot task");
+    let result = task.await.unwrap_or_else(|e| Err(anyhow!("the boot stopped: {e}")));
+    guard.task = None;
+    Json(Answer::of(result)).into_response()
+}
+
+/// The boot task of a [`boot`] handler, until the handler has its result. Dropped with the task
+/// still in it (the asking node closed the connection), it ends the lease the boot makes,
+/// unbilled as `boot_failed`, and deletes its device: the asking node never learns of it.
+struct UnansweredBoot {
+    pool: Arc<Pool>,
+    task: Option<tokio::task::JoinHandle<Result<crate::pool::LeaseView>>>,
+}
+
+impl Drop for UnansweredBoot {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let pool = self.pool.clone();
+        runtime.spawn(async move {
+            let Ok(Ok(lease)) = task.await else { return };
+            tracing::warn!(lease = %lease.lease_id, "the asking node left before the boot's answer; ending the lease");
+            if let Err(e) = pool.end_unanswered(&lease.lease_id).await {
+                tracing::warn!(lease = %lease.lease_id, "ending a lease whose boot nobody heard: {e:#}");
+            }
+        });
+    }
 }
 
 /// `POST /node/v1/leases/{id}/call`. Like a boot, the request runs on its own task.

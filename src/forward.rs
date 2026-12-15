@@ -273,9 +273,14 @@ where
 /// Redirects the client follows to reach the lease's home node.
 const MAX_REDIRECTS: usize = 3;
 
+/// The header of a forward route's redirect to the lease's home node: that node's id. The client
+/// follows no other redirect, so the bearer token never goes to a host that an auth proxy or a
+/// misconfigured server names.
+pub const HOME_NODE_HEADER: &str = "seiji-home-node";
+
 /// The client end: connects to `ws_url` with `token`, then dials `127.0.0.1:local_port`
-/// (falling back to `[::1]`) for every connection the server announces. A redirect to the
-/// lease's home node is followed, never from `wss` to `ws`. `on_hello` runs once the server says
+/// (falling back to `[::1]`) for every connection the server announces. A Seiji redirect to the
+/// lease's home node is followed ([`home_node_redirect`]). `on_hello` runs once the server says
 /// where the device reaches the tunnel. Returns when the tunnel closes or `stop` fires.
 pub async fn connect(
     ws_url: &str,
@@ -296,14 +301,15 @@ pub async fn connect(
         request.headers_mut().insert("user-agent", HeaderValue::from_static(crate::USER_AGENT));
         match tokio_tungstenite::connect_async(request).await {
             Ok((ws, _)) => break ws,
-            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
-                if resp.status().is_redirection() && redirects < MAX_REDIRECTS =>
-            {
-                let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
-                url = redirected(&url, location)?;
-                redirects += 1;
-            }
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok());
+                let next =
+                    home_node_redirect(&url, resp.status().as_u16(), header(HOME_NODE_HEADER), header("location"));
+                if let Some(next) = next.filter(|_| redirects < MAX_REDIRECTS) {
+                    url = next?;
+                    redirects += 1;
+                    continue;
+                }
                 let body = resp.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
                 let message = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
@@ -364,16 +370,31 @@ pub async fn connect(
     Ok(())
 }
 
-/// The WebSocket URL a redirect from `from` to `location` (an absolute http(s) URL) points to.
-/// A tunnel that started on `wss` stays on it.
-fn redirected(from: &str, location: &str) -> Result<String> {
-    let ws = match location.split_once("://") {
-        Some(("https", rest)) => format!("wss://{rest}"),
-        Some(("http", rest)) if !from.starts_with("wss://") => format!("ws://{rest}"),
-        Some(("http", _)) => bail!("the server redirected the tunnel from wss to an http URL ({location})"),
-        _ => bail!("the server redirected the tunnel to {location:?}, not an http(s) URL"),
-    };
-    Ok(ws)
+/// Where a refused tunnel goes next: only a `307` or `308` that names the home node
+/// ([`HOME_NODE_HEADER`]) is a redirect to follow, `None` for any other answer. Its `location`
+/// must be an absolute http(s) URL; a tunnel that started on `wss` stays on it, and one that moves
+/// to another host needs https.
+fn home_node_redirect(
+    from: &str,
+    status: u16,
+    home_node: Option<&str>,
+    location: Option<&str>,
+) -> Option<Result<String>> {
+    if !matches!(status, 307 | 308) {
+        return None;
+    }
+    let node = home_node?;
+    let location = location.unwrap_or_default();
+    let host = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned));
+    let same_host = host(from).is_some() && host(from) == host(location);
+    Some(match location.split_once("://") {
+        Some(("https", rest)) => Ok(format!("wss://{rest}")),
+        Some(("http", rest)) if !from.starts_with("wss://") && same_host => Ok(format!("ws://{rest}")),
+        Some(("http", _)) => Err(anyhow::anyhow!(
+            "the server sent the tunnel to node {node} at {location}, which is not https; refusing to send the token there"
+        )),
+        _ => Err(anyhow::anyhow!("the server sent the tunnel to node {node} at {location:?}, not an http(s) URL")),
+    })
 }
 
 async fn dial(port: u16) -> std::io::Result<TcpStream> {
@@ -385,17 +406,28 @@ async fn dial(port: u16) -> std::io::Result<TcpStream> {
 
 #[cfg(test)]
 mod tests {
-    use super::redirected;
+    use super::home_node_redirect;
 
     #[test]
-    fn a_redirect_keeps_the_tunnel_on_tls() {
+    fn only_a_home_node_redirect_is_followed_and_it_keeps_the_token_on_tls() {
+        let follow = |from, status, node, location| home_node_redirect(from, status, node, Some(location));
         let home = "https://seiji-mac-b.example.com/v1/leases/l_1/forward";
+        let from = "wss://seiji.example.com/v1/leases/l_1/forward";
         assert_eq!(
-            redirected("wss://seiji.example.com/x", home).unwrap(),
+            follow(from, 307, Some("mac-b"), home).unwrap().unwrap(),
             "wss://seiji-mac-b.example.com/v1/leases/l_1/forward"
         );
-        assert_eq!(redirected("ws://127.0.0.1:1/x", "http://127.0.0.1:2/y").unwrap(), "ws://127.0.0.1:2/y");
-        assert!(redirected("wss://seiji.example.com/x", "http://127.0.0.1:2/y").is_err());
-        assert!(redirected("wss://seiji.example.com/x", "/v1/leases/l_1/forward").is_err());
+        assert!(follow(from, 308, Some("mac-b"), home).unwrap().is_ok());
+        // Not a home-node redirect: an auth proxy's 302 or a 307 without the header.
+        assert!(follow(from, 302, Some("mac-b"), home).is_none());
+        assert!(follow(from, 307, None, home).is_none());
+        // Plain http only on the same host, never from wss.
+        assert_eq!(
+            follow("ws://127.0.0.1:1/x", 307, Some("b"), "http://127.0.0.1:2/y").unwrap().unwrap(),
+            "ws://127.0.0.1:2/y"
+        );
+        assert!(follow("ws://127.0.0.1:1/x", 307, Some("b"), "http://10.0.0.2:2/y").unwrap().is_err());
+        assert!(follow(from, 307, Some("mac-b"), "http://seiji.example.com/y").unwrap().is_err());
+        assert!(follow(from, 307, Some("mac-b"), "/v1/leases/l_1/forward").unwrap().is_err());
     }
 }

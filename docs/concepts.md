@@ -133,7 +133,7 @@ In a cluster, the node that receives `acquire_device` picks where the lease runs
 
 **Routing.** Every lease tool (`install_app`, the device tools, `inspect_screen`, `take_screenshot`, `run_actions`, `run_xctest`, `run_flow`, `release_device`, `share_screen`), the viewer link endpoints and `screenshot.jpg` resolve the lease on the receiving node with the owner check. A lease of another node goes to its home node with the user id (`POST /node/v1/leases/{id}/call`); the home node reads the user again and runs the same code and checks as on one host. The tunnel of `seiji forward` is redirected to the home node's `publicUrl`, and viewer links point there too. Uploads and run files stay on the node that received them until builds and evidence move to S3.
 
-A release that reaches the home node during the boot finds the lease's runtime: the home node registers it before the admission makes the lease visible, as on one host. When the receiving node gets no answer to a boot it sent, it ends the lease as `boot_failed`, unbilled; a home node whose boot then finds its lease ended deletes the device it made.
+A release that reaches the home node during the boot finds the lease's runtime: the home node registers it before the admission makes the lease visible, as on one host. A boot whose answer is lost is never billed. When the receiving node gets no answer, it ends the lease as `boot_failed`, unbilled, and if the home node's admission has not reached the store yet, that admission then fails. When the home node cannot deliver its answer (the receiving node went away), it ends the lease the same way once the boot is done. A home node whose boot finds its lease ended deletes the device it made, whether the boot worked or failed.
 
 ## Quotas and budget
 

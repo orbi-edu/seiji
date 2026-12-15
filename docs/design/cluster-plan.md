@@ -489,21 +489,32 @@ Behaviour does not change.
     a missing tenant account, and a peer that took no connection on any address. Placement goes
     on to the next candidate after one; anything else ends the call. Over the node API it is
     `Answer::Err { message, node_refused }`.
-  - Lost answers: when a boot request went out but no answer came back (`PeerError { sent: true }`),
-    the receiving node ends the lease `boot_failed` (unbilled); `admit_here` reads the lease after
-    `mark_ready` and, finding it ended, removes its runtime and deletes the device. If the home
-    node marked it ready and answered into a dead connection *before* the receiving node ended
-    it, the runtime and device stay on the home node until its restart (C9).
+  - Lost answers (review of #60): when a boot request went out but no answer came back
+    (`PeerError { sent: true }`), the receiving node calls `Store::end_unanswered_boot`: it ends
+    the lease unbilled, or, when the home node's admission has not reached the store yet,
+    inserts the ended row first (an `INSERT … ON CONFLICT DO UPDATE`), so that admission fails on
+    the primary key and nothing boots. The tombstone is a ledger row with `billable = 0`, so it
+    bills nothing; it closes the race without the home node having to see the reset. The home
+    node's side: the `boot` handler holds the boot task in `UnansweredBoot`; when axum drops the
+    handler (the asking node closed the connection: a crash, a restart), the guard waits for the
+    boot and ends a lease it made unbilled with `Pool::end_unanswered`, deleting the device.
+    `admit_here` deletes the device it made whenever it finds its lease ended by someone else,
+    after a good boot and after a failed one (AGENTS 4.4 names this exception). Still open for
+    **C9**: an answer the home node wrote into a connection whose loss it did not notice stays
+    `ready` and billed until idle.
   - Routing: every lease tool is a `mcp::LeaseTool` (`#[serde(tag = "tool", content = "args")]`
     over the tool's own argument struct); `SeijiMcp::on_lease` resolves with `Pool::resolve` and
     either runs `run_here` or sends `LeaseOp::Tool` with the resolved `lease_id`. The viewer
     links, the admin viewer link and `screenshot.jpg` are `LeaseOp::Viewer`, `AdminViewer`,
     `Screenshot`. The home node (`Pool::call_for_peer`) refuses a removed or disabled user and a
     lease whose `node_id` is not its own, then runs today's code. Boot and call handlers run on a
-    spawned task, so a dropped connection does not cut a run. Timeouts: boot 15 min, call
+    spawned task, so a dropped connection does not cut a run. Timeouts: a boot waits the home
+    node's published `boot_timeout_seconds` (new in `capabilities.platforms[p]`) plus 5 min, a call
     `maxLeaseMinutes` + 60 s; no client-wide timeout any more (`ping` sets 30 s).
   - `GET /v1/leases/{id}/forward` answers `307` to `<home publicUrl>/v1/leases/{id}/forward`
-    after the owner check; `forward::connect` follows up to 3 redirects, never `wss`→`ws`. Viewer
+    with `Seiji-Home-Node: <node id>` (`forward::HOME_NODE_HEADER`) after the owner check;
+    `forward::connect` follows only a `307`/`308` with that header, at most 3, never `wss`→`ws`,
+    and to another host only over https; any other redirect is the usual refusal. Viewer
     links and the `Secure` cookie use `Config::node_public_url()` (`cluster.publicUrl`, else
     `listen.publicUrl`). A home node without its own `publicUrl` gets a clear 404 on forward.
   - Addresses (`node_api::Peers`): the last address that answered first, then `dial_order`: with a

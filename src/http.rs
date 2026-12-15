@@ -761,7 +761,13 @@ async fn forward(
     use axum::extract::ws::Message;
     match pool.forward_elsewhere(&user, &lease_id).await {
         Ok(None) => {}
-        Ok(Some(url)) => return axum::response::Redirect::temporary(&url).into_response(),
+        Ok(Some((url, node))) => {
+            let mut resp = axum::response::Redirect::temporary(&url).into_response();
+            if let Ok(node) = HeaderValue::from_str(&node) {
+                resp.headers_mut().insert(crate::forward::HOME_NODE_HEADER, node);
+            }
+            return resp;
+        }
         Err(e) => return bad(StatusCode::NOT_FOUND, format!("{e:#}")),
     }
     let tunnel = match pool.open_forward(&user, &lease_id).await {
