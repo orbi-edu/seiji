@@ -343,6 +343,47 @@ async fn a_restart_bills_up_to_the_last_activity_written() {
     assert_eq!(env.pool.store.used_seconds(user.id, from, to, now()).await.unwrap(), 100);
 }
 
+/// A lease that a restart (or a loss) cuts during a long operation bills up to within 30 s of the
+/// cut. Before the fix only the start and the end of an operation counted, so the time of the
+/// operation so far was not billed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_during_a_long_operation_bills_the_operation_so_far() {
+    let env = setup(2).await;
+    let token = add_user(&env, "alice", QUOTA).await;
+    let c = client(&env, &token).await;
+    let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let id = lease["lease_id"].as_str().unwrap().to_string();
+    // The last activity written is 100 s old, and the write at the operation's start does not
+    // reach the store: from the store's view the operation started 100 s ago.
+    let t = now();
+    env.db
+        .exec("UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3", json!([t - 200, t - 100, id]))
+        .await;
+    env.db.exec("CREATE TABLE activity_blocked (x INTEGER)", json!([])).await;
+    env.db
+        .exec(
+            "CREATE TRIGGER block_activity BEFORE UPDATE OF last_activity_at ON leases
+             WHEN EXISTS (SELECT 1 FROM activity_blocked) BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+            json!([]),
+        )
+        .await;
+    env.db.exec("INSERT INTO activity_blocked (x) VALUES (1)", json!([])).await;
+    let run = tokio::spawn(async move {
+        call(&c, "run_actions", json!({"record_video": false, "actions": [{"sleep": {"seconds": 3}}]})).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    env.db.exec("DELETE FROM activity_blocked", json!([])).await;
+
+    // A reaper pass during the operation, then the crash.
+    env.pool.reap().await.unwrap();
+    env.pool.recover().await.unwrap();
+    let ended = env.pool.store.lease(&id).await.unwrap().unwrap();
+    assert_eq!(ended.end_reason.as_deref(), Some("server_restart"));
+    let at = ended.ended_at.unwrap();
+    assert!(at >= t - 30, "billed up to {} s before the cut", t - at);
+    run.await.unwrap();
+}
+
 /// A `booting` lease that no boot runs for: what an admission leaves when its undo cannot reach
 /// the store. Before the fix it stayed `booting`, and billed, until `maxLeaseMinutes`.
 #[tokio::test]
@@ -368,7 +409,8 @@ async fn a_booting_lease_that_no_boot_runs_for_ends_unbilled() {
     };
     // The boot timeout is 180 s; the reaper gives a boot 5 minutes more to end its own lease.
     env.pool.store.admit(&stuck("l_stuck", 181 + 300, 1), 2).await.unwrap();
-    env.pool.store.admit(&stuck("l_young", 179 + 300, 2), 2).await.unwrap();
+    // A minute younger: the test may take a few seconds before the reaper runs.
+    env.pool.store.admit(&stuck("l_young", 120 + 300, 2), 2).await.unwrap();
     env.pool.reap().await.unwrap();
 
     let ended = env.pool.store.lease("l_stuck").await.unwrap().unwrap();

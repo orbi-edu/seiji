@@ -357,9 +357,10 @@ Moves a single host to rqlite. It loads the SQLite file `<seiji.db>` (the host's
 2. It copies the file with SQLite's `VACUUM INTO`, so the copy is consistent and holds what the WAL still holds. Stop `seiji serve` first anyway: writes after the copy stay in the file only.
 3. It refuses an rqlite that holds any table or index: `rqlite at <url> is not empty: it holds <n> tables and indexes; import only into an empty rqlite`. So a second import changes nothing. It also refuses an `rqlited` without `-fk`.
 4. It sends the copy to rqlite's `/db/load`, which replaces rqlite's empty database on every node.
+5. With a `cluster` section, the single host becomes that node: its leases and builds move from node `local` to `cluster.nodeId`, and the `local` row of `nodes` goes. So the node's recovery ends the leases that were active, and its retention deletes the builds and runs on its disk. Without a `cluster` section they stay `local`.
 
 ```text
-imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users
+imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users; its leases and builds are node mac-a's
 ```
 
 Builds and run evidence stay in `<dataDir>`; the import moves only the database. Then set the same `store` section in the config of `seiji serve` and start it.

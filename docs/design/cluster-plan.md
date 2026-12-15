@@ -610,12 +610,22 @@ Behaviour does not change.
     is cancelled and its device deleted. This closes the C7 note (an answer the home node wrote
     into a dead connection: the asking node's `end_unanswered_boot` ends the ready lease, the
     home node's sweep deletes the device) and leases ended as `worker_lost`.
-  - Fence: the heartbeat task keeps the time of its last good beat; after `workerLostSeconds`
-    without one (cluster only) it spawns `Pool::fence`: sets `fenced`, stops every runtime
-    (`worker_lost`), deletes the devices they hold, no store call. Admission checks `fenced`
-    after it publishes the runtime (`NodeRefused("this node cannot write to the store")`), so a
-    fence that starts then still finds the runtime. Every node fences when the store's majority
-    is lost (cluster.md Failures says so now).
+  - Fence: the heartbeat task keeps the `Instant` at which it sent the last beat the store took,
+    and fences `workerLostSeconds - heartbeatSeconds` after it, in its own `select!` arm
+    (`sleep_until`); the beat, the catalog read and the rejoin run as one future in flight, so
+    a store that hangs does not delay the fence. `Pool::fence` (sync, cluster only) sets
+    `fenced`, then on its own task stops every runtime (`worker_lost`) and deletes the devices
+    they hold, no store call. Admission checks `fenced` after it publishes the runtime
+    (`NodeRefused("this node cannot write to the store")`), so a fence that starts then still
+    finds the runtime. While fenced, the reaper's lease loop does nothing: ending them at now
+    would bill the outage; the rejoin ends them as `worker_lost` instead. Every node fences when
+    the store's majority is lost (cluster.md Failures says so now).
+  - Long operations: the reaper records activity for a lease whose op lock is held
+    (`record_activity`, throttled), so `server_restart` and `worker_lost` during a long run bill
+    up to within 30 s of the cut.
+  - Import: `seiji cluster import` with a `cluster` section gives the single host's leases and
+    builds to `cluster.nodeId` and drops the `local` nodes row (`Store::adopt_single_host`, one
+    request), so that node's retention and recovery reach them.
   - Rejoin (decision): after every good heartbeat, a node reads its own state
     (`Store::node_state`). When it is `lost`, or the node is fenced, it ends its own active leases
     as `worker_lost` at their written activity (`end_own_leases_lost`; also the case of a whole

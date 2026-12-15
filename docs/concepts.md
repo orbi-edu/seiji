@@ -134,7 +134,7 @@ Every node of a cluster runs the **lost-node job** every 15 s. No node leads it;
 
 Placement skips a `lost` node, and its admission refuses new leases. The agents get `lease … was released` or `no active lease` on their next call and acquire again.
 
-A node that cannot write to the store (its heartbeats fail) for its own `cluster.workerLostSeconds` **fences** itself: by then the cluster ends its leases, so it stops them itself. It cancels what runs on them, deletes their devices and refuses new leases, without the store. A majority of the store that is lost looks the same to every node, so then every node stops its leases.
+A node that cannot write to the store (its heartbeats fail or hang) **fences** itself one heartbeat before the others can count it lost: `cluster.workerLostSeconds − cluster.heartbeatSeconds` after it sent the last heartbeat the store took. It cancels what runs on its leases, deletes their devices and refuses new leases, without the store; its reaper ends none of its leases until it has rejoined, so the time it was cut off is not billed. A majority of the store that is lost looks the same to every node, so then every node stops its leases.
 
 When a `lost` or fenced node can write again, it gives up its leases that are still active (`worker_lost`, at their last written activity), deletes every device whose lease another node ended, and becomes `active` again. A node that an operator moved to another state keeps that state. A drain does not survive the loss: drain the node again.
 
@@ -242,7 +242,7 @@ The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
 - A `booting` lease that the reaper releases ends with the reaper's reason and is billed (see [Leases](#leases)).
 - A `booting` lease for which no boot runs on its home node (an admission whose undo could not reach the store) ends `boot_failed`, not billed, once it is older than the platform's boot timeout plus 5 minutes.
 - A release cancels the operation that runs on the lease. A running Maestro flow or `xcodebuild` is killed. A run then stops its steps, but still collects its evidence before the release deletes the device (see [Runs and evidence](#runs-and-evidence)).
-- A running operation is never idle. The reaper skips the idle check while the lease's [op lock](#one-maestro-process-per-device) is held.
+- A running operation is never idle. The reaper skips the idle check while the lease's [op lock](#one-maestro-process-per-device) is held, and records activity for the operation, so a restart or a loss during a long operation bills up to within 30 s of it.
 - Activity means a lease operation (see the `ready` state in [Leases](#leases)). Each one records activity before it starts and after it ends. `budget_status`, `list_device_models`, `list_runs`, `get_run`, `get_run_artifact`, `export_evidence` and `cheat_sheet` do not count.
 - The lease's home node keeps its activity in memory, and the idle check reads it there. The node writes it to `last_activity_at` at most every 30 s and when the lease ends, so a burst of operations costs one store write. The idle check takes the later of the two.
 - The idle clock starts when the device is ready: the boot sets `last_activity_at` when it ends.

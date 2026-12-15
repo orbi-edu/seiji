@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use futures_util::future::{BoxFuture, OptionFuture};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -312,48 +313,59 @@ pub async fn fill_catalog(config: &Config, store: &Store) -> Result<()> {
 /// Fills the catalog from the config ([`fill_catalog`]), finds the catalog models this host runs,
 /// writes the node's first heartbeat, then beats every `cluster.heartbeatSeconds` until
 /// `shutdown`. Each beat reads the catalog again, so a catalog change reaches the node within one
-/// beat.
+/// beat. In a cluster, a good beat rejoins a lost or fenced node ([`Pool::rejoin_if_lost`]), and
+/// the node fences itself ([`Pool::fence`]) one heartbeat before the others can count it lost:
+/// `workerLostSeconds - heartbeatSeconds` after it sent the last beat that the store took, also
+/// while a beat still hangs.
 pub async fn start(pool: &Arc<Pool>, shutdown: CancellationToken) -> Result<()> {
     fill_catalog(&pool.config, &pool.store).await?;
     pool.refresh_catalog().await.context("reading the model catalog")?;
     let host = pool.devices.host_facts().await;
     let started_at = now();
+    let sent = Instant::now();
     pool.beat(&host, started_at).await.context("writing the node's first heartbeat")?;
     let in_cluster = pool.config.cluster.is_some();
     if in_cluster && let Err(e) = pool.rejoin_if_lost().await {
         tracing::warn!("rejoining the cluster: {e:#}");
     }
-    let lost_after = Duration::from_secs(pool.config.node().worker_lost_seconds);
+    let node = pool.config.node();
+    let fence_after = Duration::from_secs(node.worker_lost_seconds.saturating_sub(node.heartbeat_seconds));
     let pool = pool.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(pool.config.node().heartbeat_seconds));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
-        let mut written = Instant::now();
+        // When the last beat that the store took was sent: its `heartbeat_at` is not older.
+        let mut written = sent;
+        // The beat in flight, which yields when it was sent and whether the store took it.
+        let mut beat: Option<BoxFuture<'static, (Instant, bool)>> = None;
         loop {
             tokio::select! {
-                _ = tick.tick() => {
-                    if let Err(e) = pool.refresh_catalog().await {
-                        tracing::warn!("reading the model catalog: {e:#}");
-                    }
-                    match pool.beat(&host, started_at).await {
-                        Ok(()) => {
-                            written = Instant::now();
-                            if in_cluster && let Err(e) = pool.rejoin_if_lost().await {
-                                tracing::warn!("rejoining the cluster: {e:#}");
-                            }
+                _ = tick.tick(), if beat.is_none() => {
+                    let (pool, host) = (pool.clone(), host.clone());
+                    beat = Some(Box::pin(async move {
+                        if let Err(e) = pool.refresh_catalog().await {
+                            tracing::warn!("reading the model catalog: {e:#}");
                         }
-                        Err(e) => {
+                        let sent = Instant::now();
+                        if let Err(e) = pool.beat(&host, started_at).await {
                             tracing::warn!("heartbeat: {e:#}");
-                            // The cluster ends this node's leases after `workerLostSeconds`
-                            // without a heartbeat; this node stops them by then. On its own task,
-                            // so the heartbeat goes on while running operations stop.
-                            if in_cluster && written.elapsed() >= lost_after && !pool.fenced() {
-                                let pool = pool.clone();
-                                tokio::spawn(async move { pool.fence().await });
-                            }
+                            return (sent, false);
                         }
+                        if in_cluster && let Err(e) = pool.rejoin_if_lost().await {
+                            tracing::warn!("rejoining the cluster: {e:#}");
+                        }
+                        (sent, true)
+                    }));
+                }
+                Some((sent, took)) = OptionFuture::from(beat.as_mut()), if beat.is_some() => {
+                    beat = None;
+                    if took {
+                        written = written.max(sent);
                     }
+                }
+                _ = tokio::time::sleep_until((written + fence_after).into()), if in_cluster && !pool.fenced() => {
+                    pool.fence();
                 }
                 _ = shutdown.cancelled() => return,
             }

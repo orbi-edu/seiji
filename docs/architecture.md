@@ -494,10 +494,11 @@ In a cluster, every node runs the jobs that have no leader ([concepts.md](concep
 |---|---|---|
 | Lost nodes | `Pool::end_lost_nodes`, every 15 s (`cluster::spawn_jobs`) | `mark_lost_nodes`: `UPDATE nodes SET state = 'lost' WHERE state IN ('active', 'draining') AND heartbeat_at < unixepoch() - :lost RETURNING id`; then `end_lease(…, 'worker_lost')` for each active lease of a `lost` node, at `max(last_activity_at, started_at)`, billed |
 | Leases ended elsewhere | `Pool::sweep_ended`, every 15 s | for each runtime of this node whose lease row is `ended`: cancel it and delete the device it holds |
-| Fence | the heartbeat task | after `cluster.workerLostSeconds` without a successful heartbeat, `Pool::fence` stops every runtime (`worker_lost`), deletes the devices they hold, and admission refuses (`this node cannot write to the store`); nothing goes to the store |
+| Fence | the heartbeat task, in its own `select!` arm (`sleep_until`), so a beat that hangs does not delay it | `workerLostSeconds − heartbeatSeconds` after the last beat that the store took was sent, `Pool::fence` marks the node fenced (admission refuses with `this node cannot write to the store`, the reaper ends nothing), then on its own task stops every runtime (`worker_lost`) and deletes the devices they hold; nothing goes to the store |
 | Rejoin | the heartbeat task, after each good heartbeat | a node that is `lost` or fenced ends its active leases as `worker_lost` (`end_own_leases_lost`), sweeps, then `rejoin`: `UPDATE nodes SET state = 'active' WHERE id = :me AND state = 'lost'` |
 | Retention | the reaper, hourly plus up to 10 minutes at random (each pass on a single host) | `claim_expired_apps`/`claim_expired_runs`: `UPDATE … SET deleting_by = :me, deleting_at = unixepoch() WHERE <due> AND <on this node's disk> AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600) RETURNING …`, then the files, then `delete_claimed_*` |
 | Stuck boots | the reaper, every 15 s | a `booting` lease of this node without a runtime, older than the platform's boot timeout plus 5 minutes, ends `boot_failed`, unbilled |
+| Activity of long operations | the reaper, every 15 s | a lease whose op lock is held records activity (`record_activity`, so at most one write per 30 s), so `server_restart` and `worker_lost` bill a long operation up to within 30 s of the cut |
 
 A runtime holds its ready device (`LeaseRuntime::device`) until one caller takes it: a release, the sweep, the fence, or the node giving up its leases. So each device is deleted once, and the fence needs no store read to find it. A boot in progress deletes its own device.
 
@@ -536,7 +537,7 @@ The writes that are not sent again take an unknown outcome so (a strong read see
 | `seed_models`, `fail_running_runs` | an error, so `seiji serve` stops; the next start fills an empty catalog and fails the runs still `running`. Runs that the lost update already failed keep the manifest they had |
 | `/db/load` (`seiji cluster import`) | an error; a second import says whether rqlite is still empty |
 
-`Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)).
+`Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)); with a `cluster` section it then gives the single host's leases and builds to `cluster.nodeId` (`adopt_single_host`, one request).
 
 ### `users`
 

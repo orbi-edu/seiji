@@ -689,11 +689,12 @@ async fn a_lost_nodes_leases_end_once_and_it_deletes_their_devices_when_back() {
 
 #[tokio::test]
 async fn a_node_that_cannot_write_stops_only_its_own_leases() {
-    // B counts itself cut off after 2 s without a heartbeat; A and C keep the default 60 s.
+    // B counts itself lost after 4 s without a heartbeat, and beats every 2 s; A and C keep the
+    // defaults (5 s, 60 s).
     let nodes =
         three_nodes(
             |id| {
-                if id == "mac-b" { json!({ "heartbeatSeconds": 1, "workerLostSeconds": 2 }) } else { json!({}) }
+                if id == "mac-b" { json!({ "heartbeatSeconds": 2, "workerLostSeconds": 4 }) } else { json!({}) }
             },
         )
         .await;
@@ -706,11 +707,26 @@ async fn a_node_that_cannot_write_stops_only_its_own_leases() {
     );
 
     cut_heartbeat(&nodes.db, "mac-b").await;
-    eventually("fence", || async { b.pool.fenced() && b.fake.live.lock().unwrap().is_empty() }).await;
+    eventually("fence", || async { b.pool.fenced() }).await;
+    // B fences a heartbeat before another node can count it lost. Before the fix it fenced only
+    // once its last heartbeat was `workerLostSeconds` old.
+    let age = nodes.db.query_i64("SELECT unixepoch() - heartbeat_at FROM nodes WHERE id = 'mac-b'", json!([])).await;
+    assert!(age < 4, "B fenced with a heartbeat {age}s old");
+    eventually("devices stopped", || async { b.fake.live.lock().unwrap().is_empty() }).await;
     assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()]);
     assert!(a.fake.destroyed.lock().unwrap().is_empty() && c.fake.destroyed.lock().unwrap().is_empty());
     // B wrote nothing: the cluster ends its lease, and B takes no new one.
     assert_eq!(a.pool.store.lease(&lb).await.unwrap().unwrap().end_reason, None);
+    // Nor does B's reaper end it while B is fenced, though it looks idle and too long: that would
+    // bill the outage and delete the device again.
+    let t = now();
+    nodes
+        .db
+        .exec("UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3", json!([t - 3600, t - 1800, lb]))
+        .await;
+    b.pool.reap().await.unwrap();
+    assert_eq!(a.pool.store.lease(&lb).await.unwrap().unwrap().end_reason, None);
+    assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()]);
     let refused = a.pool.acquire(&alice, Platform::Ios, None, &labels(&[("node", "mac-b")])).await.unwrap_err();
     assert!(refused.to_string().contains("cannot write to the store"), "{refused:#}");
     age_heartbeat(&nodes.db, "mac-b", 120).await;

@@ -815,8 +815,10 @@ fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
 /// `seiji cluster import`: loads the SQLite database `file` into the empty rqlite that `cfg`
 /// names, then brings its schema up to date. Refuses when rqlite holds any table or index. When
 /// rqlite cannot say whether the load applied, this is an error; running it again tells, as it
-/// refuses an rqlite that is no longer empty.
-pub async fn import_sqlite(file: &Path, cfg: &config::Store) -> Result<Store> {
+/// refuses an rqlite that is no longer empty. The single host's leases and builds then belong to
+/// node `node_id` (`cluster.nodeId`), whose disk holds their files, so its retention finds them
+/// and its recovery ends what was active.
+pub async fn import_sqlite(file: &Path, cfg: &config::Store, node_id: &str) -> Result<Store> {
     let image = sqlite_image(file)?;
     let db = Rqlite::connect(cfg)?;
     require_foreign_keys(&db).await?;
@@ -831,6 +833,12 @@ pub async fn import_sqlite(file: &Path, cfg: &config::Store) -> Result<Store> {
     db.load(image).await.with_context(|| format!("loading {} into rqlite at {}", file.display(), db.url))?;
     let store = Store { db: Backend::Rqlite(db) };
     store.migrate().await?;
+    if node_id != config::LOCAL_NODE {
+        store
+            .adopt_single_host(node_id)
+            .await
+            .with_context(|| format!("giving the imported rows to node {node_id}"))?;
+    }
     Ok(store)
 }
 
@@ -1639,6 +1647,20 @@ impl Store {
         let out = self
             .execute_idempotent("UPDATE nodes SET state = 'active' WHERE id = ?1 AND state = 'lost'", vec![id.into()]);
         Ok(out.await?.rows_affected > 0)
+    }
+
+    /// Gives the single host's leases and builds (`node_id` `local`) to node `node_id`, and drops
+    /// the single host's `nodes` row, in one request. For an imported single host that becomes a
+    /// cluster node. Running it twice changes nothing more.
+    async fn adopt_single_host(&self, node_id: &str) -> Result<()> {
+        let local = config::LOCAL_NODE;
+        let stmts = vec![
+            Stmt::new("UPDATE leases SET node_id = ?1 WHERE node_id = ?2", vec![node_id.into(), local.into()]),
+            Stmt::new("UPDATE apps SET node_id = ?1 WHERE node_id = ?2", vec![node_id.into(), local.into()]),
+            Stmt::new("DELETE FROM nodes WHERE id = ?1", vec![local.into()]),
+        ];
+        self.db.execute_idempotent(stmts, true).await?;
+        Ok(())
     }
 
     pub async fn schema_version(&self) -> Result<i64> {

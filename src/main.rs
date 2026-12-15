@@ -559,9 +559,14 @@ async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
     if config.store.kind != StoreKind::Rqlite {
         bail!("store.kind is \"sqlite\"; set store.kind \"rqlite\" and store.url to import into rqlite");
     }
-    let store = seiji::store::import_sqlite(db, &config.store).await?;
+    let node = &config.node().node_id;
+    let store = seiji::store::import_sqlite(db, &config.store, node).await?;
     let url = config.store.url.as_deref().unwrap_or_default();
-    println!("imported {} into rqlite at {url}: {} users", db.display(), store.users().await?.len());
+    println!(
+        "imported {} into rqlite at {url}: {} users; its leases and builds are node {node}'s",
+        db.display(),
+        store.users().await?.len()
+    );
     Ok(())
 }
 

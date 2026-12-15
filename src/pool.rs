@@ -855,6 +855,11 @@ impl Pool {
         if self.retention_due(t) {
             self.retention().await?;
         }
+        // A fenced node stopped its leases without the store, and its rejoin ends them as
+        // `worker_lost` at their written activity. Ending them here, now, would bill the outage.
+        if self.fenced() {
+            return Ok(());
+        }
         let (from, to) = month_window(t);
         for lease in self.store.active_leases_on(&self.config.node().node_id).await? {
             let rt = self.runtime_of(&lease.id);
@@ -873,7 +878,15 @@ impl Pool {
             }
             let Some(user) = self.store.user_by_id(lease.user_id).await? else { continue };
             let (busy, active_at) = match rt {
-                Some(rt) => (rt.op.try_lock().is_err(), rt.activity.lock().expect("activity mutex").last),
+                Some(rt) => {
+                    let busy = rt.op.try_lock().is_err();
+                    if busy {
+                        // A long operation is activity all along: a restart or a loss during it
+                        // then bills up to within `ACTIVITY_WRITE_EVERY` of its end.
+                        self.record_activity(&lease.id, &rt).await;
+                    }
+                    (busy, rt.activity.lock().expect("activity mutex").last)
+                }
                 None => (false, 0),
             };
             // This node's activity in memory is newer than the store's, which lags it by up to
@@ -978,23 +991,32 @@ impl Pool {
     }
 
     /// Stops every lease of this node and deletes its devices, without the store: the node could
-    /// not write for `cluster.workerLostSeconds`, so the cluster ends its leases as
-    /// `worker_lost`. No runtime is left to write, and admission refuses until
-    /// [`Pool::unfence`]. Runs once until then.
-    pub async fn fence(&self) {
+    /// not write long enough that the cluster ends its leases as `worker_lost`. Marks the node
+    /// fenced at once, so admission refuses and the reaper leaves the leases alone until
+    /// [`Pool::unfence`]; the leases stop on their own task. Does nothing when already fenced.
+    pub fn fence(self: &Arc<Self>) {
         if self.fenced.swap(true, Ordering::SeqCst) {
             return;
         }
-        let ids: Vec<String> = self.runtime.lock().expect("runtime mutex").keys().cloned().collect();
-        tracing::warn!(leases = ids.len(), "no store write for cluster.workerLostSeconds: stopping this node's leases");
-        futures_util::future::join_all(ids.iter().map(|id| async move {
-            if let Some((rt, _op)) = self.stop_runtime(id, "worker_lost").await
-                && let Some(device) = rt.take_device()
-            {
-                self.devices.destroy(&device).await;
+        let pool = self.clone();
+        tokio::spawn(async move {
+            if !pool.fenced() {
+                return; // a rejoin came first and stopped the leases itself
             }
-        }))
-        .await;
+            let ids: Vec<String> = pool.runtime.lock().expect("runtime mutex").keys().cloned().collect();
+            tracing::warn!(leases = ids.len(), "cannot write to the store: stopping this node's leases");
+            futures_util::future::join_all(ids.iter().map(|id| {
+                let pool = &pool;
+                async move {
+                    if let Some((rt, _op)) = pool.stop_runtime(id, "worker_lost").await
+                        && let Some(device) = rt.take_device()
+                    {
+                        pool.devices.destroy(&device).await;
+                    }
+                }
+            }))
+            .await;
+        });
     }
 
     pub(crate) fn unfence(&self) {

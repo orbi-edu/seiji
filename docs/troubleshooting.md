@@ -75,7 +75,7 @@ Useful log lines:
 | `ended a booting lease that no boot runs for` (`lease`) | The reaper ended a lease stuck `booting` without a boot, unbilled `boot_failed`. |
 | `node lost: no heartbeat for <n>s` (`node`) | This node marked another node `lost` ([concepts.md](concepts.md#lost-nodes)). |
 | `lease ended: its node is lost` (`lease`, `node`) | This node ended a lease of a lost node as `worker_lost`. |
-| `no store write for cluster.workerLostSeconds: stopping this node's leases` (`leases`) | This node fenced itself: its heartbeats failed for `workerLostSeconds`. Check the store (`seiji cluster status`) and the network to it. |
+| `cannot write to the store: stopping this node's leases` (`leases`) | This node fenced itself: no heartbeat reached the store for `workerLostSeconds − heartbeatSeconds`. Check the store (`seiji cluster status`) and the network to it. |
 | `back in touch with the store: this node's earlier leases are lost` (`ended`, `deleted`, `active`) | A lost or fenced node writes again: it ended its leases, deleted their devices and, with `active=true`, rejoined. |
 | `deleted the device of a lease that ended elsewhere` (`lease`, `reason`) | Another node ended a lease of this node; this node deleted its device. |
 

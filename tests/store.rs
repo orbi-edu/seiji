@@ -12,7 +12,7 @@ use serde_json::json;
 
 use common::db::{Fault, Rqlited, TestDb, Tls, rqlite_available};
 use seiji::config::{Platform, Quota, StoreKind};
-use seiji::store::{Lease, LeaseStatus, RunRow, SCHEMA_VERSION, Store, parse_month};
+use seiji::store::{App, Lease, LeaseStatus, RunRow, SCHEMA_VERSION, Store, parse_month};
 
 const QUOTA: Quota = Quota {
     monthly_minutes: 60,
@@ -557,6 +557,52 @@ async fn a_sqlite_database_imports_into_an_empty_rqlite_once() {
     let err = String::from_utf8_lossy(&again.stderr);
     assert!(err.contains("is not empty") && err.contains("import only into an empty rqlite"), "{err}");
     assert_eq!(store.users().await.unwrap().len(), 1);
+}
+
+/// A single host imported as a cluster node keeps reaching its own rows. Before the fix they
+/// stayed on node `local`: no retention claimed the builds and no recovery ended the leases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_imported_single_host_becomes_the_cluster_node_it_runs_as() {
+    if !rqlite_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("seiji.db");
+    let t = mid_month();
+    let sqlite = Store::open_sqlite(&file).await.unwrap();
+    let (alice, _) = sqlite.add_user("alice", None, QUOTA, 10).await.unwrap();
+    sqlite.admit(&lease("l_held", alice.id, Platform::Ios, 1, t), 10).await.unwrap();
+    let app = App { id: "a_old".into(), user_id: alice.id, filename: "a.zip".into(), path: "/x/a.zip".into(), size: 1 };
+    sqlite.insert_app(&app, "local").await.unwrap();
+    TestDb::Sqlite(file.clone()).exec("UPDATE apps SET created_at = ?1", json!([t])).await;
+
+    let node = Rqlited::start("n1", None).await;
+    let config = dir.path().join("seiji.json");
+    let body = json!({
+        "seats": 1,
+        "capacity": { "ios": 1, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "store": { "kind": "rqlite", "url": node.url() },
+        "cluster": { "nodeId": "mac-a" },
+    });
+    std::fs::write(&config, body.to_string()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"))
+        .args(["cluster", "import"])
+        .arg(&file)
+        .arg("-c")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("node mac-a's"), "{}", String::from_utf8_lossy(&out.stdout));
+
+    let store = Store::open_rqlite(&node.store_config()).await.unwrap();
+    let held: Vec<String> = store.active_leases_on("mac-a").await.unwrap().into_iter().map(|l| l.id).collect();
+    assert_eq!(held, ["l_held"]);
+    assert!(store.active_leases_on("local").await.unwrap().is_empty());
+    let due: Vec<String> = store.claim_expired_apps("mac-a", t + 1).await.unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(due, ["a_old"], "mac-a's retention finds the imported build");
 }
 
 /// A follower whose forwarding to its leader fails answers `200` with a top-level error; a read
