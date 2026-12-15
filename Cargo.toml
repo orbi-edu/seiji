@@ -1,6 +1,6 @@
 [package]
 name = "seiji"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Self-hosted, budgeted iOS simulator and Android emulator pool for AI agents, served over MCP and driven by Maestro"

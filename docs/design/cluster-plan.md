@@ -49,7 +49,7 @@
 | Step | Status | Pull request | Notes |
 |---|---|---|---|
 | Design | done | #44 | [cluster.md](cluster.md) |
-| C1 | done | | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
+| C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
 | C2 | not started | | |
 | C3 | not started | | |
 | C4 | not started | | |
@@ -65,7 +65,7 @@
 | K1 | not started | | |
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
-| R1 | in progress | | |
+| R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | not started | | needs the signing key and a GitHub Environment |
 | R3 | not started | | |
 | R4 | not started | | |
@@ -412,6 +412,19 @@ Behaviour does not change.
 - **Tests:** the workflow runs on a test tag in a fork or with `workflow_dispatch` (dry run without
   upload).
 - **Done:** a dry run builds every artifact.
+- **Notes:** `.github/workflows/release.yml`. Jobs: `check` (tag without `v` = `Cargo.toml` =
+  `plugin.toml`), `seiji` (matrix of the three targets on `macos-15`, `ubuntu-24.04`,
+  `ubuntu-24.04-arm`; `cargo build --release --locked` from a full checkout of the tag; fails
+  unless `seiji --version` prints `seiji <version> (<first 10 of the tag's commit>)`),
+  `seiji-sim`, `tern-plugin`, and `upload`, the only job with `contents: write`. Each build job
+  keeps its files as a workflow artifact; `upload` attaches them all with `gh release upload
+  --clobber`, and only when every build passed. `workflow_dispatch` takes `tag` and `dry_run`
+  (default `true`): run `gh workflow run release.yml -f tag=v0.6.0` on an existing tag; with
+  `-f dry_run=false` it uploads to that tag's release. The Linux builds need L1; until then the
+  workflow fails and a release gets no files. The version is `0.6.0` everywhere; a release bumps
+  `Cargo.toml` (and `Cargo.lock`) and `plugin.toml` together. `seiji-sim --version` still prints
+  its own version (`sim/main.swift`) and no commit. R2 can read the file names and SHA-256 files
+  from the `upload` job's `dist/`.
 
 ### R2. Signed manifest
 

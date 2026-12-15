@@ -1136,7 +1136,7 @@ The texts of `warnings`:
   "app": {"filename": "MyApp.zip", "bundle_id": "com.example.myapp", "executable": "MyApp", "version": "1.4.0"},
   "started_at": 1794823500,
   "ended_at": 1794823511,
-  "seiji_version": "0.1.0",
+  "seiji_version": "0.6.0",
   "input": {"actions": [{"launch_app": {"arguments": []}}, {"type": {"text": "<redacted>", "submit": true, "secret": true}}], "screenshot_each_step": true, "continue_on_error": false},
   "steps": [
     {"index": 0, "action": {"launch_app": {"arguments": []}}, "status": "passed", "started_ms": 0, "duration_ms": 1840, "files": ["steps/000-launch_app.png"]},
@@ -1676,7 +1676,7 @@ Returns the Markdown of [`export_evidence`](#export_evidence) with `Content-Type
 Returns the user that the token belongs to, its quota, how long builds are kept, whether the user is an admin, and the server's build. `seiji login` and the Tern plugin use it to check a token ([cli.md](cli.md#seiji-login)).
 
 ```json
-{"user": "alice", "quota": {"monthlyMinutes": 1200, "monthlyUnlimited": false, "maxConcurrent": 2, "maxLeaseMinutes": 60, "idleMinutes": 15, "maxBuilds": 10}, "app_retention_hours": 72, "is_admin": true, "server": {"version": "0.1.0", "commit": "f05d477e95a5d0200598d40e2d87f0576c63f308"}}
+{"user": "alice", "quota": {"monthlyMinutes": 1200, "monthlyUnlimited": false, "maxConcurrent": 2, "maxLeaseMinutes": 60, "idleMinutes": 15, "maxBuilds": 10}, "app_retention_hours": 72, "is_admin": true, "server": {"version": "0.6.0", "commit": "f05d477e95a5d0200598d40e2d87f0576c63f308"}}
 ```
 
 `quota.maxBuilds` is the user's build limit in effect: its own `maxBuilds`, or `maxBuildsPerUser` when it has none. `app_retention_hours` is `appRetentionHours`. With both, a client that reuses builds can tell how many it may keep and for how long.
@@ -2185,7 +2185,7 @@ Use this to check a server by hand. Every POST needs the four headers.
    The result has `serverInfo.name` `seiji` and the `instructions` text (shortened):
 
    ```json
-   {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"seiji","version":"0.1.0"},"instructions":"Seiji lends you a fresh iOS simulator …"}}
+   {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"seiji","version":"0.6.0"},"instructions":"Seiji lends you a fresh iOS simulator …"}}
    ```
 
 3. List the tools:

@@ -1,38 +1,158 @@
 name: Release
 
-# Attaches the Tern plugin to every published release, as
-# seiji-tern-plugin-<tag>.tar.gz with a SHA-256 file.
+# Builds the release artifacts and attaches them to a published release, each as a .tar.gz with a
+# .sha256 file:
+#   seiji-<tag>-<target>.tar.gz              the seiji binary, for macOS arm64 and Linux x86_64/arm64
+#   seiji-sim-<tag>-aarch64-apple-darwin.tar.gz   the viewer's screen helper
+#   seiji-tern-plugin-<tag>.tar.gz           the Tern plugin
+# The tag, Cargo.toml and tern-plugin/plugin.toml must carry the same version.
+# Run it by hand (workflow_dispatch) on an existing tag to test it: with dry_run (the default) it
+# builds everything and keeps the files as workflow artifacts instead of uploading them.
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, for example v0.6.0
+        required: true
+        type: string
+      dry_run:
+        description: Build only; keep the files as workflow artifacts and upload nothing
+        required: false
+        default: true
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  CARGO_TERM_COLOR: always
 
 jobs:
-  tern-plugin:
-    runs-on: ubuntu-latest
-    env:
-      TAG: ${{ github.event.release.tag_name }}
-      GH_TOKEN: ${{ github.token }}
+  check:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
-      - name: Check that the tag matches the plugin's version
+          ref: refs/tags/${{ env.TAG }}
+      - name: Check that the tag, Cargo.toml and plugin.toml agree
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' tern-plugin/plugin.toml)
-          if [ "${TAG#v}" != "$version" ]; then
-            echo "::error::release $TAG does not match version $version in tern-plugin/plugin.toml"
+          cargo_version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          plugin_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' tern-plugin/plugin.toml)
+          echo "tag $TAG, Cargo.toml $cargo_version, tern-plugin/plugin.toml $plugin_version"
+          if [ "${TAG#v}" != "$cargo_version" ] || [ "${TAG#v}" != "$plugin_version" ]; then
+            echo "::error::tag $TAG, Cargo.toml $cargo_version and tern-plugin/plugin.toml $plugin_version do not agree"
             exit 1
           fi
+
+  seiji:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # Full history and tags: build.rs records the commit with `git rev-parse HEAD`.
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked
+      - name: Check that the binary reports the tag's version and commit
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          if [ "$host" != "${{ matrix.target }}" ]; then
+            echo "::error::built for $host, expected ${{ matrix.target }}"
+            exit 1
+          fi
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          expected="seiji ${TAG#v} (${commit:0:10})"
+          actual=$(target/release/seiji --version)
+          echo "$actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::seiji --version prints '$actual', expected '$expected'"
+            exit 1
+          fi
+      - name: Package
+        run: |
+          name="seiji-$TAG-${{ matrix.target }}"
+          mkdir dist
+          tar -czf "dist/$name.tar.gz" -C target/release seiji
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seiji-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  seiji-sim:
+    needs: check
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: Build
+        run: |
+          mkdir -p target
+          swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate
+          target/seiji-sim --version
+      - name: Package
+        run: |
+          name="seiji-sim-$TAG-aarch64-apple-darwin"
+          mkdir dist
+          tar -czf "dist/$name.tar.gz" -C target seiji-sim
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seiji-sim
+          path: dist/
+          if-no-files-found: error
+
+  tern-plugin:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - name: Package the plugin
         run: |
           name="seiji-tern-plugin-$TAG"
           mkdir -p dist/stage
           cp -R tern-plugin dist/stage/seiji
           tar -czf "dist/$name.tar.gz" -C dist/stage seiji
+          rm -r dist/stage
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seiji-tern-plugin
+          path: dist/
+          if-no-files-found: error
+
+  upload:
+    needs: [seiji, seiji-sim, tern-plugin]
+    if: github.event_name == 'release' || !inputs.dry_run
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Attach to the release
-        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
