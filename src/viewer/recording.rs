@@ -1200,9 +1200,11 @@ mod tests {
         let old = r.start(info()).unwrap();
         r.end(&old, "turned_off");
         let live = r.start(info()).unwrap();
-        r.prune(now_ms() / 1000 + 3599);
+        // From the recording's own end, so a clock second that ticks during the test changes nothing.
+        let ended = r.meta(&old.id).unwrap()["ended_ms"].as_i64().unwrap() / 1000;
+        r.prune(ended + 3599);
         assert_eq!(r.list().len(), 2, "kept within retentionHours");
-        r.prune(now_ms() / 1000 + 3600);
+        r.prune(ended + 3600);
         let ids: Vec<Value> = r.list().into_iter().map(|m| m["id"].clone()).collect();
         assert_eq!(ids, [json!(live.id)], "a live recording stays");
         assert!(r.usage().0 > 0);

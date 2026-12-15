@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{Pool, account_for, free_console_port};
 use seiji::store::Store;
-use seiji::{http, tenant};
+use seiji::{http, node_api, tenant};
 
 #[derive(Parser)]
 #[command(
@@ -309,6 +309,21 @@ enum ClusterCmd {
         #[command(subcommand)]
         cmd: Option<ModelsCmd>,
     },
+    /// The cluster CA.
+    Ca {
+        #[command(subcommand)]
+        cmd: CaCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaCmd {
+    /// Make a new cluster CA: an offline root and the enrollment CA under it. Never overwrites.
+    Init {
+        /// The directory for the four PEM files; created with mode 700 when missing.
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -593,11 +608,24 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Undrain { node } => cluster_set_state(&target().await?, &node, false).await,
         ClusterCmd::Models { cmd } => cluster_models(&target().await?, cmd).await,
         _ if remote.remote => {
-            bail!("--remote takes `cluster nodes`, `drain`, `undrain` and `models`; the others run where the store is")
+            bail!("--remote takes `cluster nodes`, `drain`, `undrain` and `models`; the others run only on the host")
         }
         ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
         ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
+        ClusterCmd::Ca { cmd: CaCmd::Init { dir } } => ca_init(&dir),
     }
+}
+
+fn ca_init(dir: &Path) -> Result<()> {
+    let files = seiji::ca::init(dir)?;
+    println!("root CA        {}", files.root_cert.display());
+    println!("root CA key    {}", files.root_key.display());
+    println!("enrollment CA  {}", files.enrollment_cert.display());
+    println!("enrollment key {}", files.enrollment_key.display());
+    println!();
+    println!("Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.");
+    println!("Every node trusts {}; the enrollment CA signs node certificates.", files.root_cert.display());
+    Ok(())
 }
 
 async fn cluster_nodes(at: &Target) -> Result<()> {
@@ -737,6 +765,9 @@ async fn serve(config: Config) -> Result<()> {
     pool.recover().await?;
     let shutdown = CancellationToken::new();
     cluster::start(&pool, shutdown.clone()).await?;
+    if let Some(addr) = node_api::start(&pool, node_api::DENY_LIST_REFRESH, shutdown.clone()).await? {
+        tracing::info!("node API listening on https://{addr}/node/v1/");
+    }
     pool.spawn_reaper(shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;

@@ -278,8 +278,10 @@ async fn the_remote_cli_manages_users_nodes_and_models() {
     remote(&env, &alice, &["cluster", "models", "remove", "pixel-8"]).await.unwrap();
     assert_eq!(store.models().await.unwrap().len(), 1);
 
-    let err = remote(&env, &alice, &["cluster", "status"]).await.unwrap_err();
-    assert!(err.contains("--remote takes `cluster nodes`"), "{err}");
+    for local_only in [&["cluster", "status"][..], &["cluster", "ca", "init", "--dir", "/nonexistent/ca"]] {
+        let err = remote(&env, &alice, local_only).await.unwrap_err();
+        assert!(err.contains("--remote takes `cluster nodes`"), "{local_only:?}: {err}");
+    }
     let err = remote(&env, &bob, &["user", "list"]).await.unwrap_err();
     assert!(err.contains("admin access required"), "{err}");
     let err = remote(&env, "sj_wrong", &["cluster", "nodes"]).await.unwrap_err();

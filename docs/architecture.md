@@ -62,17 +62,19 @@ flowchart LR
 | `Pool` | Admission, acquire and release, lease operations under the op lock, budget and models views, downloads, the reaper, recovery and shutdown. Holds the admission lock, the in-memory runtime of each lease (op lock, cancellation token, installed app), and the model catalog as this node last read it with the models its host runs. | `src/pool.rs` |
 | Node | This host as a cluster node: the catalog types, `refresh_catalog` (reads the `models` table and, when it changed, asks `Devices::runnable_models`), the capabilities, and the heartbeat task that fills an empty catalog from the config and writes the node's `nodes` row. | `src/cluster.rs` |
 | Admin operations | What `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain` and `models` do, for both the CLI on the store's host and the admin API that `--remote` calls: the checks, the store calls, the messages, and the listings both print from. A refusal is an `AdminError` that names its HTTP status. | `src/admin.rs` |
+| Node API | With `cluster.nodeApi`: `/node/v1/…` between nodes, on its own listener. `tokio-rustls` TLS 1.3 with a required client certificate, chained to the cluster root (`WebPkiClientVerifier`) and checked against the deny list at every handshake; each handshake runs on its own task, and the verified connections feed `axum::serve` through a listener whose address is the peer (`ConnectInfo<Peer>`: node id and serial from the certificate). A middleware refuses a request without `Seiji-Node-Api: 1` with `400` and puts the header on every response. Routes: `GET /node/v1/ping` → `{node, version, peer}`. `node_api::Client` is the other end: `reqwest` with the node's certificate, only the root trusted, the header on every request. | `src/node_api.rs` |
+| Cluster CA | `seiji cluster ca init` (root and enrollment CA, `rcgen`), and the functions enrollment builds on: `node_request` (key pair and certificate request), `sign_node` (a node certificate from the enrollment CA) and `peer_identity` (node id and serial of a verified certificate). | `src/ca.rs` |
 | Runs | The `Pool` methods for runs: `record` and `record_locked` (quota, run dirs, captures, engine, crash collection, failure screenshot, copy, manifest), the engines `actions`, `flow` and `xctest`, the device tools (`device_op`, `logs`), and `list_runs`, `run_manifest`, `run_file`, `run_url`. | `src/runs.rs` |
 | Actions | The `run_actions` step model: the `Action` enum and its arguments, `Selector`, validation limits, `execute` (the step loop), `render_tree` (the one-line-per-node tree of `inspect_screen` and failure trees) and `redacted`. | `src/actions.rs` |
 | iOS commands | Pure builders of `simctl` and AXe command lines, `parse_axe` (the AXe JSON envelope), and the shell scripts `INSTALL_SCRIPT`, `XCTEST_SCRIPT` and `CRASHES_SCRIPT`. `valid_test_id` checks XCTest filters. | `src/ios.rs` |
 | Simulator preferences table | `share` creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666`, or reports who can write it. `seiji serve` calls it at startup when iOS is configured, before any simulator; `seiji doctor` checks it for the user's account. | `src/simprefs.rs` |
 | Evidence | The run dir layout, `copy_out` (tenant files into the daemon dir), the `Manifest` (schema `seiji.run.v1`), SHA-256s, `markdown`, the `maestro_steps` and `xctest_steps` parsers, `preview_jpeg` and `zip`. | `src/evidence.rs` |
-| `Store` | Users, leases (the usage ledger), builds, runs, nodes and the model catalog, on one of two backends that run the same statements ([Store backends](#store-backends)). Async methods that send every statement through two internal calls, `query` and `execute` (optionally one transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. | `src/store.rs` |
+| `Store` | Users, leases (the usage ledger), builds, runs, nodes, the model catalog and the deny list, on one of two backends that run the same statements ([Store backends](#store-backends)). Async methods that send every statement through two internal calls, `query` and `execute` (optionally one transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. | `src/store.rs` |
 | `Runner` | Runs every host command as the right account: directly (`shared`) or through `sudo -n seiji exec-as` (`os_user`). Each command leads its own process group. Enforces timeouts and cancellation, and caps captured output at 32 MiB for each stream. `run_to_file` streams a command's stdout into a daemon file up to a byte cap. `interrupt` stops a group with SIGINT (for `recordVideo`). `run_host` runs a fixed host probe (`simctl list`, `xcodebuild -version`) as the daemon account in either mode; never a user's device command. | `src/exec.rs` |
 | `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, screenshots (JPEG through `src/jpeg.rs`), app install (returns `InstalledApp`), orphan cleanup. `create` takes the model's spec from the catalog. `runnable_models` says which catalog models the host runs (`simctl list -j devicetypes` and `runtimes`; the AVD's `.ini` under `android.avdHome` and `/dev/kvm` on Linux), `host_facts` reads the OS, the architecture and the Xcode and AXe versions. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
 | `Maestro` | Builds `maestro --device <id> --driver-host-port <port> test` and `hierarchy` calls. Optional: only with `maestro` in the config. | `src/maestro.rs` |
 | Root helpers | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as`: hidden subcommands that run as root through sudo and never read the config. `seiji tenant provision` creates tenant accounts; an admin runs it with sudo. | `src/tenant.rs`, `src/main.rs` |
-| CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`), `release`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
+| CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`, `ca init`), `release`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
 | Client | `seiji login`, `seiji logout`, `seiji token print`, `seiji update` and `seiji forward` on a developer's Mac: checks a token with `GET /v1/me`, keeps it in the macOS login keychain, and hands it to the Tern plugin. `seiji update` brings the CLI and the plugin to the commit `GET /v1/me` reports. `seiji forward` picks the lease with `budget_status`, opens the tunnel, and points the app at it with `open_url`, or `configure_device` and `launch_app`. | `src/client.rs` |
 | Release manifest | `release-manifest.json` of a release and its minisign signature: `verify` checks the signature against a pinned public key, then the version, commit and SHA-256 fields. `seiji release verify` runs it ([security.md](security.md#release-signing)). | `src/release.rs` |
 | Tern plugin | A Tern panel with your budget, devices and runs. It opens a device's viewer in Tern's browser beside the panel, boots and releases devices, reads the credential with `seiji token print --json`, and runs `seiji update` when it opens and hourly. See [tern.md](tern.md). | `tern-plugin/` |
@@ -457,6 +459,8 @@ A new row starts `active`. A heartbeat keeps the state, so `seiji cluster drain`
 
 A node acts only on its own leases: admission counts its capacity and picks ports among its own active leases, and the reaper, recovery and shutdown end only leases whose `node_id` is the node's. Several nodes can so share one database; the test harness runs several in one process ([testing.md](testing.md#start_nodes)). Placement across nodes and routing a request to another node's lease come in later steps ([design/cluster.md](design/cluster.md)).
 
+With `cluster.nodeApi`, `seiji serve` also starts the node API after the first heartbeat ([security.md](security.md#the-cluster-ca-and-the-node-api)). It reads the deny list (`revoked_certs`) before it listens, then every 5 s; a failed read keeps the last list. Other nodes reach it on the node's `cluster.advertise` addresses. Without the section, no node API runs.
+
 ## Data model
 
 `Store` keeps its tables in the SQLite file `<dataDir>/seiji.db`, or in rqlite with `store.kind` `"rqlite"` ([Store backends](#store-backends)); foreign keys are on in both. All times are Unix seconds. Every logical change is one store request: a condition is part of the SQL (`WHERE`, `RETURNING`, or a named `CHECK` assertion on a temporary table that aborts the request), never a read in Rust followed by a write.
@@ -470,10 +474,23 @@ Both backends take the same two calls, `query` (one statement) and `execute` (st
 | Where | `<dataDir>/seiji.db`, WAL mode | the HTTP API of one `rqlited` at `store.url`, usually on the same host; it hands each request to the Raft leader |
 | Connection | one connection behind a mutex, used only on a blocking thread (`spawn_blocking`); a 5 s busy timeout lets the CLI write while `seiji serve` runs | `reqwest`, optional mutual TLS (`store.caFile`, `certFile`, `keyFile`) |
 | A transactional request | one `IMMEDIATE` SQLite transaction | `POST /db/execute?transaction`: one Raft entry, all statements apply or none |
-| Reads | the same connection | `POST /db/query?level=weak`: the leader answers once it has checked that it still leads. A read can miss a write only while the leadership moves, which is enough because every decision runs inside a write |
+| Reads | the same connection | `POST /db/query?level=weak`: the leader answers once it has checked that it still leads. A read can miss a write only while the leadership moves, which is enough because every decision runs inside a write. After a write whose outcome is unknown, `level=strong` (through the Raft log) tells whether it applied. The foreign-key check at open uses `level=none`, so each host checks its own `rqlited` |
 | Values | SQLite's own types | JSON with `blob_array`: a BLOB is an array of bytes; a number is an INTEGER unless the column's declared type has REAL affinity, or it has a fraction |
-| Retries | none needed | a read again after a connection error or a `503`, for up to 5 s. A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. Any other failed write is an error |
+| Retries | none needed | for up to 5 s. A read again after a connection error, a lost answer, a `503`, or a `200` with a top-level `error` (a follower whose forwarding to the leader failed). A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. A `4xx` is a plain error: rqlite did not run the write. Any other failure (a lost answer, a `200` with a top-level `error`, another `5xx`) may come after the write applied: its outcome is unknown. A write that has the same effect when it applies twice (the `UPDATE`s that set fixed values, the heartbeat, the catalog upsert, the migrations) goes again like a read |
 | Without a transaction | stops at the first failed statement | runs the statements after a failed one too, so the store sends one statement per request without a transaction |
+
+The writes that are not sent again take an unknown outcome so (a strong read sees every write that applied):
+
+| Write | When the outcome is unknown |
+|---|---|
+| `admit` (and a failed read of the owner after it) | ends the lease unbilled as `boot_failed` and tells the agent to try again; nothing is billed and the slot is free. Going on instead would boot during a leader change, when the boot's own writes would likely fail too |
+| `end_lease` | ended with this call's reason, time and billing counts as this call's end, so the caller deletes the device; still active means the update did not apply, and it goes again (three times in all) |
+| `add_user`, `rotate_token` | the new token's hash tells whether the write applied; if it did, the token is shown |
+| `insert_app`, `insert_run` | the new id tells whether the insert applied |
+| `remove_model` | a model that is gone counts as removed |
+| `remove_user`, `take_app`, `take_apps_before`, `take_runs_before` | an error. If the delete applied, a second `seiji user remove` says `no user`, and the files of the deleted rows stay on disk |
+| `seed_models`, `fail_running_runs` | an error, so `seiji serve` stops; the next start fills an empty catalog and fails the runs still `running`. Runs that the lost update already failed keep the manifest they had |
+| `/db/load` (`seiji cluster import`) | an error; a second import says whether rqlite is still empty |
 
 `Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)).
 
@@ -571,6 +588,16 @@ The node writes its own row at every heartbeat; `seiji cluster drain` and `undra
 | `spec` | TEXT NOT NULL | JSON: `{"deviceType", "runtime"}` for iOS, `{"avd"}` for Android. |
 
 The model catalog. `seiji serve` writes the config's models into it ([Nodes and the heartbeat](#nodes-and-the-heartbeat)); `seiji cluster models` edits it.
+
+### `revoked_certs`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `serial` | TEXT PRIMARY KEY | The serial of a node certificate, in lowercase hex without leading zero bytes (`ca::peer_identity`). |
+| `node_id` | TEXT NOT NULL | The node the certificate named. |
+| `revoked_at` | INTEGER NOT NULL | When it was revoked. |
+
+The deny list. `Store::revoke_cert` adds a serial once; every node's node API refuses a certificate on the list at its next handshake.
 
 ### `meta`
 

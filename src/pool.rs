@@ -388,12 +388,8 @@ impl Pool {
             let user = match self.store.admit(&lease, self.config.capacity(platform)).await {
                 Ok(user) => user,
                 Err(e) => {
+                    // A refusal stored nothing; any other failure `admit` ended as unbilled.
                     self.runtime.lock().expect("runtime mutex").remove(&lease.id);
-                    // A refusal stored nothing. An error after the commit (reading the user back)
-                    // left a lease that no device will ever back: end it, unbilled.
-                    if let Err(end) = self.store.end_lease(&lease.id, "boot_failed", now(), false).await {
-                        tracing::warn!(lease = %lease.id, "ending a lease whose admission failed: {end:#}");
-                    }
                     return Err(e);
                 }
             };
@@ -453,13 +449,14 @@ impl Pool {
             None => None,
         };
         let Some(lease) = self.store.lease(lease_id).await? else { return Ok(false) };
+        // Resolve the owner first: once the lease has ended, nothing would retry the deletion.
+        let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
+        let ctx = self.ctx(&lease, self.account(&user)?);
         if !self.store.end_lease(lease_id, reason, now(), true).await? {
             // With a runtime entry, `acquire` was still booting: it ended the lease with this
             // reason and destroyed the device once the boot stopped.
             return Ok(rt.is_some());
         }
-        let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
-        let ctx = self.ctx(&lease, self.account(&user)?);
         self.devices.destroy(&ctx).await;
         tracing::info!(user = %user.name, lease = %lease_id, reason, "lease released");
         Ok(true)
