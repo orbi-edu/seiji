@@ -15,7 +15,7 @@ This document tells you how to run the checks, what the tests in `tests/` and th
 
 ## Run the checks
 
-You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android path only: the simulators' preferences table (`src/simprefs.rs`) is left out, the root helpers refuse to run and `isolation.mode: "os_user"` fails validation. The tests need no simulator, no Xcode, no AXe, no Maestro and no network. They use `ditto` on macOS, which every Mac has, or `zip` on Linux to build `evidence.zip`. `tests/tern.rs` also needs `tern` on `PATH`; without it, the test prints `skipped: tern is not on PATH` and passes.
+You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android path only: the simulators' preferences table (`src/simprefs.rs`) is left out. The tests need no simulator, no Xcode, no AXe, no Maestro and no network. They use `ditto` on macOS, which every Mac has, or `zip` on Linux to build `evidence.zip`. `tests/tern.rs` also needs `tern` on `PATH`; without it, the test prints `skipped: tern is not on PATH` and passes.
 
 1. Run all tests:
 
@@ -53,7 +53,7 @@ You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android
    cargo fmt --check
    ```
 
-CI (`.github/workflows/ci.yml`) runs on `macos-15` with `RUSTFLAGS=-D warnings`. It runs `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`.
+CI (`.github/workflows/ci.yml`) runs on `macos-15` and `ubuntu-latest` with `RUSTFLAGS=-D warnings`. Both run `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`. The Linux job then runs `sudo scripts/ci-linux-root.sh target/debug/seiji`, the root test of the Linux root helpers: it installs the binary and the sudoers rule, creates the daemon account and a tenant with `seiji tenant provision`, runs `/usr/bin/id`, `env` and `pwd` through `sudo -u seiji sudo -n seiji exec-as`, and checks the uid, the groups, the pidfile, the environment and the working directory. It checks that `kill-as` stops the tenant's process and cannot reach another tenant's, and that unknown, outside, system and admin accounts (`sudo`, `adm`, `wheel`, root group) are refused. It changes the machine, so run it only on a throwaway one, such as a container.
 
 ## Test layout
 
@@ -112,6 +112,7 @@ Each test starts its own server on `127.0.0.1` and a free port. Tests that need 
 | `migration_preserves_tokens_history_and_survives_reopen` | A database created with the old schema (no `monthly_unlimited` or `max_builds` column), a real token hash and a billed lease gains both columns through `Store::open`, with `max_builds` NULL. Token authentication finds the user, the lease and its usage survive, setting unlimited and a build limit persists, and a second `Store::open` retains the updated state. New users can set `monthly_unlimited: true` |
 | `large_finite_budget_admits_without_overflow` | A user with `monthly_minutes: i64::MAX` acquires a device without i64 overflow in the budget comparison |
 | `config_refuses_a_zero_build_limit` | `Config::parse` accepts `defaultQuota.maxBuilds: 3` and refuses `0` with `defaultQuota: monthlyMinutes must be >= 0 and the other limits >= 1` |
+| `config_accepts_os_user_isolation_on_every_platform` | `Config::parse` accepts `isolation.mode: "os_user"` on macOS and Linux |
 
 ### `tests/store.rs`
 
@@ -225,6 +226,9 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/viewer/recording.rs` | `repeats_held_through_a_device_pause_are_no_stall` | The last change shows on time and its 3 repeats come out 1 s later, with the next change: no stall |
 | `src/viewer/recording.rs` | `a_recording_stops_at_the_byte_budget`, `an_expired_recording_is_deleted` | Past `maxBytes` a recording ends with `budget` and no new one starts; the reaper deletes a recording `retentionHours` after it ended and keeps a live one |
 | `src/viewer/recording.rs` | `only_a_recordings_own_files_are_served`, `the_app_log_keeps_each_line_once` | Only the fixed file names of a checked id are served; overlapping looks at the log add each line once |
+| `src/tenant.rs` | `a_tenant_passes`, `system_accounts_and_root_are_refused`, `accounts_outside_the_tenant_group_are_refused`, `admins_are_refused` | `check_tenant`, the rules of the root helpers: uid at least the platform's minimum (so not root), in `seiji-tenants`, in no admin group |
+| `src/tenant.rs` | `the_platform_minimum_uid`, `the_platform_admin_groups_include_the_known_ones` | The minimum uid is 501 on macOS and 1000 on Linux; the admin groups are gid 80 on macOS, and on Linux the root group plus `sudo`, `wheel` and `adm` where they exist |
+| `src/tenant.rs` | `account_names_cannot_be_options_or_paths`, `helpers_refuse_without_root`, `validate_tenant_refuses_root_and_unknown_accounts` | `provision` refuses empty names, a leading `-`, `/`, spaces and non-ASCII; `exec-as`, `exec-drop` and `kill-as` refuse without root; `validate_tenant` refuses `root` and an account that does not exist |
 
 The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with a direct SQLite `UPDATE`, then call `Pool::reap()` once.
 
@@ -308,7 +312,7 @@ The stub writes no `commands-*.json` debug files, so a flow run in the tests has
 
 ### Why no simulators run in CI
 
-The tests must be fast and deterministic, and they must run on any Mac. A real device needs Xcode with a simulator runtime, AXe, Java and Maestro, or the Android SDK. One boot takes 30 to 90 seconds. `os_user` isolation also needs root, macOS tenant accounts, the root-owned binary and the sudoers rule. So CI replaces the device layer with `FakeDevices` and the stub `maestro`, and the code that only a real host runs is checked with `seiji doctor` and the smoke test below.
+The tests must be fast and deterministic, and they must run on any Mac. A real device needs Xcode with a simulator runtime, AXe, Java and Maestro, or the Android SDK. One boot takes 30 to 90 seconds. `os_user` isolation also needs root, tenant accounts, the root-owned binary and the sudoers rule. So CI replaces the device layer with `FakeDevices` and the stub `maestro`, and the code that only a real host runs is checked with `seiji doctor` and the smoke test below. On Linux, CI also runs the root helpers as root (`scripts/ci-linux-root.sh`).
 
 ## What the tests do not cover
 
@@ -322,7 +326,7 @@ The tests must be fast and deterministic, and they must run on any Mac. A real d
 | `recordVideo` stopped with SIGINT (`Runner::interrupt`) giving a playable `video.mp4`, and `log stream` | `seiji doctor` (3 s capture), the smoke test |
 | `XCTEST_SCRIPT`: `xcodebuild test-without-building`, `xcresulttool`, and the exact JSON shape of `xcresulttool get test-results tests` (the parser is tolerant, and the unit test uses a hand-written shape) | The smoke test |
 | `CRASHES_SCRIPT` and real `.ips` files | The smoke test, with an app that crashes |
-| The root helpers (`exec-as`, `exec-drop`, `kill-as`), `tenant provision`, `os_user` isolation, `copy_out` across accounts | `seiji doctor` with a tenant account |
+| The root helpers (`exec-as`, `exec-drop`, `kill-as`), `tenant provision`, `os_user` isolation, `copy_out` across accounts | On Linux, `scripts/ci-linux-root.sh` in CI (helpers and provisioning, not `copy_out`). On macOS and for device work, `seiji doctor` with a tenant account |
 | The real Maestro CLI, its driver ports and `maestro_steps` on real `commands-*.json` files | The smoke test |
 | `release_all` (`server_shutdown`) and the lease part of `Pool::recover` (`server_restart`). The run part is tested | The smoke test (restart step) |
 | A release or the reaper during a run (`cancelled`), `evidence.maxRunSeconds`, `evidence.maxRunBytes` and `dropped`, the `app.log` cut, a failure while recording the evidence (`run <run id> failed while recording its evidence: …`), a tenant file that would replace one already in the evidence, `xctest.enabled: false` | Not tested yet |

@@ -156,13 +156,13 @@ How Seiji runs host commands (`simctl`, `emulator`, `adb`, `maestro`) for a user
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `isolation.mode` | `"os_user"` or `"shared"` | required | `os_user`: each user has a tenant account, and every command runs as that account through `sudo -n <helper> exec-as`. `shared`: every command runs as the daemon account; only Seiji separates users. On Linux only `shared` works for now; `os_user` fails validation with `isolation.mode "os_user" is not supported on Linux yet; use "shared"`. |
-| `isolation.userPrefix` | string | `"seiji-"` | Tenant account name = prefix + user name (`seiji-alice`). Used by `seiji tenant provision` and `seiji user add`. The full name may use only `[A-Za-z0-9_-]`. |
+| `isolation.mode` | `"os_user"` or `"shared"` | required | `os_user`: each user has a tenant account, and every command runs as that account through `sudo -n <helper> exec-as`. `shared`: every command runs as the daemon account; only Seiji separates users. Both work on macOS and Linux. |
+| `isolation.userPrefix` | string | `"seiji-"` | Tenant account name = prefix + user name (`seiji-alice`). Used by `seiji tenant provision` and `seiji user add`. The full name may use only `[A-Za-z0-9_-]` and may not start with `-`. |
 | `isolation.helper` | path | `"/usr/local/bin/seiji"` | Absolute path of the `seiji` binary that the daemon runs with `sudo -n` for `exec-as` and `kill-as`. It must match the path in `/etc/sudoers.d/seiji` ([`deploy/sudoers.seiji`](../deploy/sudoers.seiji)). |
 
-`userPrefix` and `helper` matter only with `os_user`. The tenant group is always `seiji-tenants`; it is fixed in the code and not configurable, because the root helpers must not trust a file the daemon could change.
+`userPrefix` and `helper` matter only with `os_user`. The tenant group is always `seiji-tenants`; it is fixed in the code and not configurable, because the root helpers must not trust a file the daemon could change. A tenant account needs uid 501 or more on macOS and 1000 or more on Linux, and must not be an admin ([security.md](security.md#root-helper-invariants)).
 
-> **Not tested:** running `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`, has not been tested on a real host. Run `seiji doctor <user>` before you give out tokens. If it fails at `create` or `boot`, set `isolation.mode` to `"shared"`. [security.md](security.md) explains what you give up.
+> **Not tested:** running `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`, has not been tested on a real host, nor an Android emulator as a tenant account on a real Linux host. Run `seiji doctor <user>` before you give out tokens. If it fails at `create` or `boot`, set `isolation.mode` to `"shared"`. [security.md](security.md) explains what you give up.
 
 Changing the mode does not change existing users. A user added under `shared` has no tenant account and fails under `os_user` with `user "<name>" has no macOS account`. Remove and add such users again after you switch.
 
@@ -472,7 +472,7 @@ Seiji controls the environment of every command it runs for a user:
 
 | Mode | Environment |
 |---|---|
-| `os_user` | `exec-drop` clears the environment. The command gets `HOME` (the tenant account's home), `USER` and `LOGNAME` (the account), `SHELL=/bin/zsh`, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and the variables below. It starts in its lease dir or the account's home. |
+| `os_user` | `exec-drop` clears the environment. The command gets `HOME` (the tenant account's home), `USER` and `LOGNAME` (the account), `SHELL=/bin/zsh` (`/bin/sh` on Linux), `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and the variables below. It starts in its lease dir or the account's home. |
 | `shared` | The daemon's own environment, with `PATH` set to the same fixed value, plus the variables below. |
 
 | Command | Extra variables |

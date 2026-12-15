@@ -52,7 +52,7 @@ enum Cmd {
         #[arg(long)]
         month: Option<String>,
     },
-    /// macOS tenant accounts (os_user isolation). Run with sudo.
+    /// Tenant accounts (os_user isolation). Run with sudo.
     Tenant {
         #[command(subcommand)]
         cmd: TenantCmd,
@@ -232,7 +232,7 @@ enum UserCmd {
 
 #[derive(Subcommand)]
 enum TenantCmd {
-    /// Create the hidden macOS account `<prefix><name>` in the seiji-tenants group.
+    /// Create the tenant account `<prefix><name>` (hidden on macOS) in the seiji-tenants group.
     Provision {
         #[command(flatten)]
         config: ConfigArg,
@@ -269,7 +269,13 @@ fn main() -> Result<()> {
             valid_name(&name)?;
             let config = Config::load(&config.config)?;
             let account = tenant::provision(&os_user_for(&config, &name))?;
-            println!("macOS account {} ready (uid {}, home {})", account.name, account.uid, account.home.display());
+            println!(
+                "{} account {} ready (uid {}, home {})",
+                tenant::OS_NAME,
+                account.name,
+                account.uid,
+                account.home.display()
+            );
             println!("next: seiji user add {name}");
             Ok(())
         }

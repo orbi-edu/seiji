@@ -30,8 +30,8 @@ jobs:
         run: cargo test --locked
 
   linux:
-    # Linux builds the Android path: the simulators' preferences table is left out, and the root
-    # helpers refuse to run until they have a Linux implementation.
+    # Linux builds the Android path (the simulators' preferences table is left out) and tests the
+    # root helpers as root: the runner has passwordless sudo.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,3 +45,5 @@ jobs:
         run: cargo clippy --all-targets --locked
       - name: Test
         run: cargo test --locked
+      - name: Root helpers
+        run: cargo build --locked --bin seiji && sudo scripts/ci-linux-root.sh target/debug/seiji

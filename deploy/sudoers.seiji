@@ -1,6 +1,7 @@
 # /etc/sudoers.d/seiji  (install with: sudo visudo -cf deploy/sudoers.seiji && sudo install -m 440 deploy/sudoers.seiji /etc/sudoers.d/seiji)
 #
-# The daemon account may run only the two tenant helpers as root. Both refuse any target account
-# that is not in the seiji-tenants group, is an admin, or has uid < 501.
-Defaults:seiji !requiretty, env_reset
+# The same file on macOS and Linux. The daemon account may run only the two tenant helpers as root.
+# Both refuse any target account that is not in the seiji-tenants group, is an admin, or has a uid
+# below 501 (macOS) or 1000 (Linux). No Defaults line: env_reset is the default everywhere, and
+# sudo-rs (the default sudo on recent Ubuntu) rejects settings such as requiretty.
 seiji ALL=(root) NOPASSWD: /usr/local/bin/seiji exec-as *, /usr/local/bin/seiji kill-as *
