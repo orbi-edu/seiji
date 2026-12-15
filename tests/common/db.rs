@@ -34,7 +34,7 @@ fn rqlite_asked() -> bool {
 
 pub enum TestDb {
     Sqlite(PathBuf),
-    Rqlite(Rqlited),
+    Rqlite(Box<Rqlited>),
 }
 
 impl TestDb {
@@ -46,7 +46,7 @@ impl TestDb {
 
     /// A new, empty rqlite on one `rqlited`.
     pub async fn rqlite() -> TestDb {
-        TestDb::Rqlite(Rqlited::start("n1", None).await)
+        TestDb::Rqlite(Box::new(Rqlited::start("n1", None).await))
     }
 
     /// The config's `store` section; `None` for the default SQLite file.
