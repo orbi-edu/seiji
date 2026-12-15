@@ -74,13 +74,14 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | No name in `cluster.labels` is empty | `cluster.labels: a label name must not be empty` |
 | `cluster.heartbeatSeconds` is above 0 and `cluster.workerLostSeconds` is at least twice it | `cluster.heartbeatSeconds must be > 0 and cluster.workerLostSeconds at least twice it` |
 | A node with `cluster.role` `"control"` has no `ios` and no `android` section | `cluster.role "control" runs no devices: remove the ios and android sections` |
+| `cluster.nodeApi.listen` is `host:port` (port 0 takes a free port) | `cluster.nodeApi.listen: "<value>" is not host:port` |
 | `store` with `kind` `"sqlite"` (the default) has no `url`, `caFile`, `certFile` or `keyFile` | `store.url, caFile, certFile and keyFile are only for store.kind "rqlite"` |
 | `store` with `kind` `"rqlite"` has a `url` | `store.url is required when store.kind is "rqlite"` |
 | `store.url` starts with `https://` or `http://` | `store.url must start with https:// or http://` |
 | `store.caFile`, `certFile` and `keyFile` come with an `https://` `store.url` | `store.caFile, certFile and keyFile need an https:// store.url` |
 | `store.certFile` and `store.keyFile` are set together or not at all | `store.certFile and store.keyFile must be set together` |
 
-Then a relative `dataDir`, `store.caFile`, `store.certFile` or `store.keyFile` becomes absolute (see [`dataDir`](#datadir)).
+Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile` or `cluster.nodeApi.keyFile` becomes absolute (see [`dataDir`](#datadir)).
 
 Seiji does **not** check these at load time:
 
@@ -394,11 +395,16 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 |---|---|---|---|
 | `cluster.nodeId` | string | required in the section | The node's id in every table (`nodes.id`, `leases.node_id`). Unique in the cluster and stable: a lease belongs to the node that runs its device. 1–63 chars of `[a-z0-9-]`. |
 | `cluster.role` | `"device"` or `"control"` | `"device"` | `device` runs simulators and emulators. `control` runs no devices: it must have no `ios` and no `android` section. |
-| `cluster.advertise` | list of `host:port` | `[]` | Addresses other nodes reach this node on, in order of preference. Published in the node's row; the node API (later steps) uses them. |
+| `cluster.advertise` | list of `host:port` | `[]` | Addresses other nodes reach this node's node API on, in order of preference: the port is `cluster.nodeApi.listen`'s. Published in the node's row. The node's certificate names their hosts. |
 | `cluster.publicUrl` | string | `listen.publicUrl` | The node's own base URL, for viewer and forward links. Published in the node's row (empty when neither is set). |
 | `cluster.labels` | object of strings | `{}` | Free key-value pairs, for example `{"site": "lab"}`. Published in the node's capabilities. |
 | `cluster.heartbeatSeconds` | integer | `5` | How often the node writes its row: capabilities, commit, `heartbeat_at` from the database clock. It reads the model catalog at each beat, and probes the host again when the catalog changed. Above 0. |
 | `cluster.workerLostSeconds` | integer | `60` | A node without a heartbeat for this long counts as lost. `seiji cluster status` counts the nodes with a fresher heartbeat. At least twice `heartbeatSeconds`. |
+| `cluster.nodeApi` | object | absent | The node API between nodes ([security.md](security.md#the-cluster-ca-and-the-node-api)). Without it the node serves no node API, and a single host runs as before. |
+| `cluster.nodeApi.listen` | `host:port` | `"0.0.0.0:4781"` | Where the node API listens: HTTPS with client certificates required. Allow the port only from the other nodes' addresses. |
+| `cluster.nodeApi.caFile` | path | required in `nodeApi` | The cluster's root CA certificate (`root-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). The only issuer the node API trusts, for peers that call it and for peers it calls. |
+| `cluster.nodeApi.certFile` | path | required in `nodeApi` | This node's certificate, then the enrollment CA's certificate (PEM). |
+| `cluster.nodeApi.keyFile` | path | required in `nodeApi` | This node's private key (PEM). Readable only by the daemon account. |
 
 ```json
 "cluster": {
@@ -406,9 +412,17 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
   "role": "device",
   "advertise": ["mac-a.example.internal:4781"],
   "publicUrl": "https://seiji-mac-a.example.com",
-  "labels": { "site": "lab" }
+  "labels": { "site": "lab" },
+  "nodeApi": {
+    "listen": "0.0.0.0:4781",
+    "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+    "certFile": "/usr/local/etc/seiji/cluster/node.pem",
+    "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+  }
 }
 ```
+
+Until `seiji node join` (a later step) writes them, a node's certificate and key come from the library functions in `src/ca.rs` ([cli.md](cli.md#seiji-cluster-ca-init)).
 
 ## Full example
 

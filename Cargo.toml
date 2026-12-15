@@ -25,9 +25,13 @@ libc = "0.2.191"
 # Release manifests: verifies minisign (ed25519) signatures; no dependencies of its own.
 minisign-verify = "0.3.2"
 rand = "0.10.4"
+# The cluster CA and node certificates.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# The node API: its own TLS listener with client certificates.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 # Release versions: the manifest's version against the current one.
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -37,11 +41,14 @@ sha2 = "0.11.1"
 str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
 time = "0.3.55"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.2", features = ["v4"] }
+# Reads the node id and serial of a verified peer certificate.
+x509-parser = "0.18.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The client's token in the login keychain.

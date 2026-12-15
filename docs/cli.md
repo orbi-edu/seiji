@@ -143,7 +143,7 @@ total                3264.0                          40.80
 
 ## `seiji cluster`
 
-The nodes and the model catalog, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import).
+The nodes and the model catalog, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import). `seiji cluster ca init` reads no config.
 
 ### `seiji cluster nodes`
 
@@ -169,7 +169,7 @@ The store, its schema version, the nodes by state with how many have a heartbeat
 
 ```text
 store           sqlite /usr/local/var/seiji/seiji.db
-schema version  4
+schema version  5
 nodes           2: 1 active, 1 draining; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
@@ -179,7 +179,7 @@ store           rqlite https://127.0.0.1:4001
 raft leader     control-1
 raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
 raft replicas   -
-schema version  4
+schema version  5
 nodes           3: 3 active, 0 draining; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
@@ -203,6 +203,35 @@ seiji cluster models remove [-c PATH] <name>
 ```
 
 Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): name, platform, and the device type and runtime or the AVD. `set` adds a model or replaces the one of that name; an iOS model takes `--device-type` and `--runtime` (identifiers or names as `xcrun simctl list` prints them), an Android model takes `--avd`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `remove` deletes a model; leases of that model run to their end. Each node reads the catalog at its next heartbeat and offers the models its host runs. On a single host (no `cluster` section) the config's `ios.models` and `android.models` win at the next start of `seiji serve`: a model they list is written back as the config says, so edit the config for those, and use `set` and `remove` for the others.
+
+### `seiji cluster ca init`
+
+```sh
+seiji cluster ca init --dir <dir>
+```
+
+Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`, which it creates with mode `700` when it is missing. It writes four PEM files, the keys with mode `600` and the certificates with mode `644`:
+
+| File | What it is |
+|---|---|
+| `root-ca.pem` | The root CA: ECDSA P-256, valid 10 years, path length 1. Every node trusts it (`cluster.nodeApi.caFile`). |
+| `root-ca-key.pem` | The root CA's key. It only signs a new enrollment CA: move it off the host and keep it offline. |
+| `enrollment-ca.pem` | The enrollment CA, signed by the root: valid 2 years, path length 0. It goes into every node's certificate chain. |
+| `enrollment-ca-key.pem` | The enrollment CA's key: it signs node certificates, on the control node. |
+
+It refuses to start when any of the four files exists, with `<path> exists; seiji cluster ca init never overwrites a CA`, and writes nothing then. Every file is created only if it does not exist, so two runs at once cannot overwrite each other either.
+
+```text
+root CA        /usr/local/etc/seiji/cluster-ca/root-ca.pem
+root CA key    /usr/local/etc/seiji/cluster-ca/root-ca-key.pem
+enrollment CA  /usr/local/etc/seiji/cluster-ca/enrollment-ca.pem
+enrollment key /usr/local/etc/seiji/cluster-ca/enrollment-ca-key.pem
+
+Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.
+Every node trusts /usr/local/etc/seiji/cluster-ca/root-ca.pem; the enrollment CA signs node certificates.
+```
+
+Node certificates come from the enrollment CA. `seiji cluster init` and `seiji node join` (a later step) make them: the node makes its key pair and a certificate request, and the control node signs it for 30 days.
 
 ## `seiji tenant provision`
 
