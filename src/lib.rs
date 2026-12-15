@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod client;
+pub mod cluster;
 pub mod config;
 pub mod devices;
 pub mod evidence;

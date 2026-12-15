@@ -8,8 +8,40 @@ use std::sync::atomic::Ordering;
 use serde_json::{Value, json};
 
 use common::*;
-use seiji::config::Platform;
+use seiji::config::{Platform, Quota};
 use seiji::store::{Lease, LeaseStatus, now};
+
+/// A release that arrives while `acquire_device` admits the lease waits for the boot: no device
+/// outlives its lease, and no acquire succeeds for a lease that already ended. Before the fix the
+/// release could end the lease between admission and the device's creation; the race is
+/// probabilistic, so the test runs many rounds with a release loop that hammers the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_during_admission_never_orphans_a_device() {
+    let env = setup(2).await;
+    add_user(&env, "alice", Quota { max_concurrent: 1, monthly_minutes: 100_000, ..QUOTA }).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    for round in 0..100 {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let releaser = {
+            let (pool, user, done) = (env.pool.clone(), user.clone(), done.clone());
+            tokio::spawn(async move {
+                while !done.load(Ordering::SeqCst) {
+                    let _ = pool.release_for(&user, None).await;
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let acquired = env.pool.acquire(&user, Platform::Ios, None).await;
+        done.store(true, Ordering::SeqCst);
+        releaser.await.unwrap();
+        if let Ok(view) = &acquired {
+            assert_eq!(view.status, "ready", "round {round}: acquire returned a lease that is {}", view.status);
+        }
+        let _ = env.pool.release_for(&user, None).await;
+        assert!(env.pool.store.active_leases().await.unwrap().is_empty(), "round {round}");
+        assert!(env.fake.live.lock().unwrap().is_empty(), "round {round}: a device outlived its lease");
+    }
+}
 
 #[tokio::test]
 async fn rejects_missing_and_wrong_tokens() {
@@ -134,6 +166,7 @@ async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
         last_activity_at: t,
         ended_at: None,
         end_reason: None,
+        node_id: "local".into(),
     };
     env.pool.store.admit(&past, 2).await.unwrap();
     env.pool.store.end_lease("l_past", "released", t - 5, true).await.unwrap();

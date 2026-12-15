@@ -50,6 +50,8 @@ pub struct Pool {
     pub(crate) viewers: crate::viewer::Viewers,
     /// Open `seiji forward` tunnels per lease.
     pub(crate) forwards: crate::forward::Forwards,
+    /// The model catalog as this node last read it, and the models its host runs.
+    pub(crate) offered: StdMutex<crate::cluster::Offered>,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,9 +159,10 @@ pub fn free_console_port(config: &Config, used: &HashSet<u16>) -> Result<u16> {
 pub fn account_for(config: &Config, user: &User) -> Result<Account> {
     match config.isolation.mode {
         IsolationMode::OsUser => {
-            let os_user = user.os_user.clone().with_context(|| format!("user {:?} has no macOS account", user.name))?;
+            let os_user =
+                user.os_user.clone().with_context(|| format!("user {:?} has no tenant account", user.name))?;
             let account = crate::tenant::lookup(&os_user)?
-                .with_context(|| format!("macOS account {os_user:?} is missing; run `sudo seiji tenant provision`"))?;
+                .with_context(|| format!("tenant account {os_user:?} is missing; run `sudo seiji tenant provision`"))?;
             Ok(Account { name: user.name.clone(), os_user: Some(os_user), workspace: account.home.join("seiji") })
         }
         IsolationMode::Shared => Ok(Account {
@@ -186,6 +189,7 @@ impl Pool {
             evidence_reserved: StdMutex::new(HashMap::new()),
             viewers,
             forwards: Default::default(),
+            offered: Default::default(),
         }
     }
 
@@ -259,17 +263,25 @@ impl Pool {
         })
     }
 
+    /// This node's platforms: the catalog models it offers, its capacity, and its leases.
     pub async fn models(&self) -> Result<Vec<ModelsView>> {
-        let active = self.store.active_leases().await?;
+        let active = self.store.active_leases_on(&self.config.node().node_id).await?;
         Ok([Platform::Ios, Platform::Android]
             .into_iter()
             .filter(|p| self.config.capacity(*p) > 0)
-            .map(|p| ModelsView {
-                platform: p,
-                models: self.config.models(p),
-                default_model: self.config.default_model(p).map(String::from),
-                capacity: self.config.capacity(p),
-                in_use: active.iter().filter(|l| l.platform == p).count() as i64,
+            .map(|p| {
+                let models = self.offered(p);
+                ModelsView {
+                    platform: p,
+                    default_model: self
+                        .config
+                        .default_model(p)
+                        .filter(|d| models.iter().any(|m| m == d))
+                        .map(String::from),
+                    models,
+                    capacity: self.config.capacity(p),
+                    in_use: active.iter().filter(|l| l.platform == p).count() as i64,
+                }
             })
             .collect())
     }
@@ -313,16 +325,23 @@ impl Pool {
                 .with_context(|| format!("{} is not available on this host", platform.as_str()))?
                 .to_string(),
         };
-        if !self.config.models(platform).contains(&model) {
-            bail!("unknown {} model {model:?}; available: {:?}", platform.as_str(), self.config.models(platform));
-        }
+        let spec = match self.catalog_model(&model) {
+            Some((spec, true)) if spec.platform() == platform => spec,
+            Some((spec, false)) if spec.platform() == platform => bail!(
+                "{} model {model:?} is not available on this host; available: {:?}",
+                platform.as_str(),
+                self.offered(platform)
+            ),
+            _ => bail!("unknown {} model {model:?}; available: {:?}", platform.as_str(), self.offered(platform)),
+        };
+        let node_id = self.config.node().node_id.clone();
 
         // Resolve the account before the lease exists, so a missing account leaves no lease.
         // A user's account never changes, so the caller's copy of the user is enough.
         let account = self.account(user)?;
         let (lease, user, rt, op) = {
             let _guard = self.admission.lock().await;
-            let active = self.store.active_leases().await?;
+            let active = self.store.active_leases_on(&node_id).await?;
             let used_ports: HashSet<u16> = active
                 .iter()
                 .flat_map(|l| [Some(l.driver_port), l.console_port, l.console_port.map(|p| p + 1)])
@@ -353,25 +372,38 @@ impl Pool {
                 last_activity_at: t,
                 ended_at: None,
                 end_reason: None,
+                node_id,
             };
-            let user = self.store.admit(&lease, self.config.capacity(platform)).await?;
             let rt = Arc::new(LeaseRuntime {
                 op: Arc::new(Mutex::new(())),
                 cancel: CancellationToken::new(),
                 end_reason: StdMutex::new(None),
                 app: StdMutex::new(None),
             });
-            // Hold the op lock before the lease is visible to `release`: a release that arrives
-            // during boot then waits for the boot to finish or fail, and never misses a device.
+            // Hold the op lock and publish the runtime before `admit` makes the lease visible:
+            // a release or the reaper that finds the lease then waits for the boot to finish or
+            // fail, and never ends the lease before its device exists.
             let op = rt.op.clone().try_lock_owned().expect("fresh op lock");
             self.runtime.lock().expect("runtime mutex").insert(lease.id.clone(), rt.clone());
+            let user = match self.store.admit(&lease, self.config.capacity(platform)).await {
+                Ok(user) => user,
+                Err(e) => {
+                    self.runtime.lock().expect("runtime mutex").remove(&lease.id);
+                    // A refusal stored nothing. An error after the commit (reading the user back)
+                    // left a lease that no device will ever back: end it, unbilled.
+                    if let Err(end) = self.store.end_lease(&lease.id, "boot_failed", now(), false).await {
+                        tracing::warn!(lease = %lease.id, "ending a lease whose admission failed: {end:#}");
+                    }
+                    return Err(e);
+                }
+            };
             (lease, user, rt, op)
         };
 
         let mut ctx = self.ctx(&lease, account);
         let _op = op;
         let booted: Result<String> = async {
-            let id = self.devices.create(&ctx).await?;
+            let id = self.devices.create(&ctx, &spec).await?;
             self.store.set_device_id(&lease.id, &id).await?;
             ctx.device_id = Some(id.clone());
             self.devices.boot(&ctx, &rt.cancel).await?;
@@ -702,7 +734,7 @@ impl Pool {
             }
         }
         let (from, to) = month_window(t);
-        for lease in self.store.active_leases().await? {
+        for lease in self.store.active_leases_on(&self.config.node().node_id).await? {
             let Some(user) = self.store.user_by_id(lease.user_id).await? else { continue };
             let busy =
                 self.runtime.lock().expect("runtime mutex").get(&lease.id).is_some_and(|rt| rt.op.try_lock().is_err());
@@ -730,10 +762,11 @@ impl Pool {
         Ok(())
     }
 
-    /// After a restart no device process survives as ours: end recorded leases, then sweep
-    /// simulators nobody owns.
+    /// After a restart no device process of this node survives as ours: end its recorded leases,
+    /// then sweep simulators nobody owns.
     pub async fn recover(&self) -> Result<()> {
-        for run in self.store.fail_running_runs(now()).await? {
+        let node_id = &self.config.node().node_id;
+        for run in self.store.fail_running_runs(now(), node_id).await? {
             tracing::warn!(run = %run.id, "run interrupted by the restart is marked as an error");
             let verdict = "server restarted during the run";
             let warning = "the server restarted during the run; only files written before that are kept";
@@ -741,7 +774,7 @@ impl Pool {
                 tracing::warn!(run = %run.id, "writing its manifest: {e:#}");
             }
         }
-        for lease in self.store.active_leases().await? {
+        for lease in self.store.active_leases_on(node_id).await? {
             // The crash time is unknown; bill up to the last recorded activity, not the downtime.
             self.store
                 .end_lease(&lease.id, "server_restart", lease.last_activity_at.max(lease.started_at), true)
@@ -779,10 +812,15 @@ impl Pool {
         });
     }
 
-    /// Releases every lease at once (graceful shutdown): cancels running flows and deletes devices.
+    /// Releases every lease of this node at once (graceful shutdown): cancels running flows and
+    /// deletes devices.
     pub async fn release_all(&self, reason: &str) {
-        let ids: Vec<String> =
-            self.store.active_leases().await.map(|ls| ls.into_iter().map(|l| l.id).collect()).unwrap_or_default();
+        let ids: Vec<String> = self
+            .store
+            .active_leases_on(&self.config.node().node_id)
+            .await
+            .map(|ls| ls.into_iter().map(|l| l.id).collect())
+            .unwrap_or_default();
         futures_util::future::join_all(ids.iter().map(|id| async move {
             if let Err(e) = self.release(id, reason).await {
                 tracing::warn!(lease = %id, "release on shutdown failed: {e:#}");

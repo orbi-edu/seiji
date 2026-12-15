@@ -243,14 +243,14 @@ These come from `seiji user add`, `seiji tenant provision`, or a root helper (in
 | Message | Cause | Fix |
 |---|---|---|
 | ``run `sudo seiji tenant provision <name>` first`` (caused by `no macOS account "<account>"`, `no Linux account "<account>"` on Linux) | `seiji user add` under `os_user` before the tenant account exists. | `sudo seiji tenant provision <name>`, then add the user again. |
-| ``macOS account "<account>" is missing; run `sudo seiji tenant provision` `` | The user exists in Seiji, but its tenant account was deleted. | `sudo seiji tenant provision <name>`. |
+| ``tenant account "<account>" is missing; run `sudo seiji tenant provision` `` | The user exists in Seiji, but its tenant account was deleted. | `sudo seiji tenant provision <name>`. |
 | `"<account>" is not in "seiji-tenants"` | The account's group membership was removed, or the account was made by hand. | Only for an account you mean as a tenant: `sudo dseditgroup -o edit -a <account> -t user seiji-tenants` (Linux: `sudo usermod --append --groups seiji-tenants <account>`). `seiji tenant provision` does not add an existing account to the group. |
 | `"<account>" already exists and is not a Seiji tenant account; refusing to change it` | `seiji tenant provision` found an account with that name that is not a tenant account. It never changes such an account. | Choose another user name or `isolation.userPrefix`, or add the account to the group as above if it really is meant as a tenant. |
 | `"<account>" is an admin; refusing` | The account is in the `admin` group (Linux: `sudo`, `wheel`, `adm` or the root group). The helpers never act as an admin. | `sudo dseditgroup -o edit -d <account> -t user admin` (Linux: `sudo gpasswd -d <account> <group>`) |
 | `"<account>" is a system account` | The account's uid is below 501 (1000 on Linux). | Use another user name or `isolation.userPrefix`. |
 | `no group "seiji-tenants"` | The group does not exist. | `sudo seiji tenant provision <name>` creates it. |
 | `must run as root (through sudo)` | `seiji tenant provision` (or a root helper) ran without root. | Run it with `sudo`. |
-| `user "<name>" has no macOS account` | The user was added under `shared`, and the mode is now `os_user`. | Remove the user and add it again under `os_user`. |
+| `user "<name>" has no tenant account` | The user was added under `shared`, and the mode is now `os_user`. | Remove the user and add it again under `os_user`. |
 | `account names may only use [A-Za-z0-9_-] and may not start with -` | `isolation.userPrefix` has other characters, or the account name starts with `-`. | Fix the prefix. |
 | `user names must be 1-32 chars of [a-z0-9-]` | The user name is not valid. | Use lower-case letters, digits and `-`. |
 

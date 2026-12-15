@@ -15,6 +15,7 @@ This document describes the components of Seiji, how a request flows through the
 - [Evidence data flow](#evidence-data-flow)
 - [Privilege chain](#privilege-chain)
 - [Process groups and killing](#process-groups-and-killing)
+- [Nodes and the heartbeat](#nodes-and-the-heartbeat)
 - [Data model](#data-model)
 - [Startup recovery](#startup-recovery)
 - [Graceful shutdown](#graceful-shutdown)
@@ -58,18 +59,19 @@ flowchart LR
 | Viewer | Viewer links, tickets and viewer sessions (in memory), the `/view/…` routes and the page's WebSocket, one shared `seiji-sim` helper per watched lease whose H.264 frames fan out to every viewer through a broadcast channel with per-viewer flow control, and input: touches, keys and buttons to the helper's persistent HID connection, text through AXe, under the lease's op lock. With `viewer.webrtc`, a page can also take the stream over SRTP and send input on a data channel (`str0m`, one UDP port per session, ICE-lite). The page (`index.html`, `viewer.js`, `viewer.css`) is embedded in the binary. | `src/viewer.rs`, `src/viewer/` |
 | Screen helper | `seiji-sim`, a Swift tool built on the host: reads the simulator's framebuffer IOSurface, encodes H.264 with VideoToolbox, and sends touches, keys and buttons through one `SimDeviceLegacyHIDClient`. It speaks framed messages on stdout and JSON lines on stdin, and runs as the user's account through `Runner`. | `sim/` |
 | Tunnel | `seiji forward`: admits a tunnel for the caller's `ready` lease (`forward.enabled`, `forward.maxPerLease`), listens on a new port on `127.0.0.1`, and carries each connection to it over the WebSocket in OPEN, DATA and CLOSE frames. Touches the lease every 60 s and closes with it. The client end dials only its one local port. | `src/forward.rs` |
-| `Pool` | Admission, acquire and release, lease operations under the op lock, budget and models views, downloads, the reaper, recovery and shutdown. Holds the admission lock and the in-memory runtime of each lease (op lock, cancellation token, installed app). | `src/pool.rs` |
+| `Pool` | Admission, acquire and release, lease operations under the op lock, budget and models views, downloads, the reaper, recovery and shutdown. Holds the admission lock, the in-memory runtime of each lease (op lock, cancellation token, installed app), and the model catalog as this node last read it with the models its host runs. | `src/pool.rs` |
+| Node | This host as a cluster node: the catalog types, `refresh_catalog` (reads the `models` table and, when it changed, asks `Devices::runnable_models`), the capabilities, and the heartbeat task that fills an empty catalog from the config and writes the node's `nodes` row. | `src/cluster.rs` |
 | Runs | The `Pool` methods for runs: `record` and `record_locked` (quota, run dirs, captures, engine, crash collection, failure screenshot, copy, manifest), the engines `actions`, `flow` and `xctest`, the device tools (`device_op`, `logs`), and `list_runs`, `run_manifest`, `run_file`, `run_url`. | `src/runs.rs` |
 | Actions | The `run_actions` step model: the `Action` enum and its arguments, `Selector`, validation limits, `execute` (the step loop), `render_tree` (the one-line-per-node tree of `inspect_screen` and failure trees) and `redacted`. | `src/actions.rs` |
 | iOS commands | Pure builders of `simctl` and AXe command lines, `parse_axe` (the AXe JSON envelope), and the shell scripts `INSTALL_SCRIPT`, `XCTEST_SCRIPT` and `CRASHES_SCRIPT`. `valid_test_id` checks XCTest filters. | `src/ios.rs` |
 | Simulator preferences table | `share` creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666`, or reports who can write it. `seiji serve` calls it at startup when iOS is configured, before any simulator; `seiji doctor` checks it for the user's account. | `src/simprefs.rs` |
 | Evidence | The run dir layout, `copy_out` (tenant files into the daemon dir), the `Manifest` (schema `seiji.run.v1`), SHA-256s, `markdown`, the `maestro_steps` and `xctest_steps` parsers, `preview_jpeg` and `zip`. | `src/evidence.rs` |
-| `Store` | Users, leases (the usage ledger), builds and runs, on one of two backends that run the same statements ([Store backends](#store-backends)). Async methods that send every statement through two internal calls, `query` and `execute` (optionally one transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. | `src/store.rs` |
-| `Runner` | Runs every host command as the right account: directly (`shared`) or through `sudo -n seiji exec-as` (`os_user`). Each command leads its own process group. Enforces timeouts and cancellation, and caps captured output at 32 MiB for each stream. `run_to_file` streams a command's stdout into a daemon file up to a byte cap. `interrupt` stops a group with SIGINT (for `recordVideo`). | `src/exec.rs` |
-| `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, screenshots (JPEG through `src/jpeg.rs`), app install (returns `InstalledApp`), orphan cleanup. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
+| `Store` | Users, leases (the usage ledger), builds, runs, nodes and the model catalog, on one of two backends that run the same statements ([Store backends](#store-backends)). Async methods that send every statement through two internal calls, `query` and `execute` (optionally one transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. | `src/store.rs` |
+| `Runner` | Runs every host command as the right account: directly (`shared`) or through `sudo -n seiji exec-as` (`os_user`). Each command leads its own process group. Enforces timeouts and cancellation, and caps captured output at 32 MiB for each stream. `run_to_file` streams a command's stdout into a daemon file up to a byte cap. `interrupt` stops a group with SIGINT (for `recordVideo`). `run_host` runs a fixed host probe (`simctl list`, `xcodebuild -version`) as the daemon account in either mode; never a user's device command. | `src/exec.rs` |
+| `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, screenshots (JPEG through `src/jpeg.rs`), app install (returns `InstalledApp`), orphan cleanup. `create` takes the model's spec from the catalog. `runnable_models` says which catalog models the host runs (`simctl list -j devicetypes` and `runtimes`; the AVD's `.ini` under `android.avdHome` and `/dev/kvm` on Linux), `host_facts` reads the OS, the architecture and the Xcode and AXe versions. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
 | `Maestro` | Builds `maestro --device <id> --driver-host-port <port> test` and `hierarchy` calls. Optional: only with `maestro` in the config. | `src/maestro.rs` |
 | Root helpers | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as`: hidden subcommands that run as root through sudo and never read the config. `seiji tenant provision` creates tenant accounts; an admin runs it with sudo. | `src/tenant.rs`, `src/main.rs` |
-| CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, `cluster import`, `release`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
+| CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`), `release`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
 | Client | `seiji login`, `seiji logout`, `seiji token print`, `seiji update` and `seiji forward` on a developer's Mac: checks a token with `GET /v1/me`, keeps it in the macOS login keychain, and hands it to the Tern plugin. `seiji update` brings the CLI and the plugin to the commit `GET /v1/me` reports. `seiji forward` picks the lease with `budget_status`, opens the tunnel, and points the app at it with `open_url`, or `configure_device` and `launch_app`. | `src/client.rs` |
 | Release manifest | `release-manifest.json` of a release and its minisign signature: `verify` checks the signature against a pinned public key, then the version, commit and SHA-256 fields. `seiji release verify` runs it ([security.md](security.md#release-signing)). | `src/release.rs` |
 | Tern plugin | A Tern panel with your budget, devices and runs. It opens a device's viewer in Tern's browser beside the panel, boots and releases devices, reads the credential with `seiji token print --json`, and runs `seiji update` when it opens and hourly. See [tern.md](tern.md). | `tern-plugin/` |
@@ -152,12 +154,12 @@ sequenceDiagram
 
   A->>M: tools/call acquire_device(platform, model)
   M->>P: acquire(user, platform, model)
-  P->>P: resolve model, resolve the user's account
+  P->>P: resolve the model in this node's offered catalog, resolve the user's account
   P->>P: lock admission
-  P->>S: active_leases
+  P->>S: active_leases_on(this node)
   P->>P: pick ports
-  P->>S: admit(lease): assert user, budget, concurrency, capacity, console port, then insert (status booting)
   P->>P: take op lock, register lease runtime
+  P->>S: admit(lease): assert user, budget, concurrency, node not draining, capacity on this node, console port, then insert (status booting)
   P->>P: unlock admission
   P->>D: create(ctx)
   D->>R: mkdir -p lease dir
@@ -181,8 +183,8 @@ sequenceDiagram
   end
 ```
 
-- `Store::admit` is one store request in one transaction. Named `CHECK` assertions on a temporary table check the user, the budget, the concurrency and the capacity, then the request inserts the lease; a failed assertion rolls back the request, and the store turns its name into the error message. The admission lock covers only port selection, the request and the runtime insert, so two admissions in one process never pick the same port; partial unique indexes on the active leases' ports guard the rest. Create and boot run under the lease's op lock, so a slow boot blocks no other user.
-- The op lock is taken before the lease is visible to `release`. A release during the boot records its reason in the lease runtime, cancels the boot, and waits for the op lock. `acquire` then ends the lease with that reason and deletes the device.
+- `Store::admit` is one store request in one transaction. Named `CHECK` assertions on a temporary table check the user, the budget, the concurrency, that the lease's node is not draining, and the node's capacity, then the request inserts the lease; a failed assertion rolls back the request, and the store turns its name into the error message. A refused admission removes the runtime again. The admission lock covers only port selection, the runtime insert and the request, so two admissions in one process never pick the same port; partial unique indexes on the active leases' ports of each node guard the rest. Create and boot run under the lease's op lock, so a slow boot blocks no other user.
+- The op lock is taken, and the runtime registered, before `admit` makes the lease visible. A release or the reaper that finds the lease during the boot records its reason in the lease runtime, cancels the boot, and waits for the op lock. `acquire` then ends the lease with that reason and deletes the device. No release can end the lease before its device exists.
 - `set_device_id` runs before the boot, so a crash during the boot still leaves the device id for [recovery](#startup-recovery).
 - `mark_ready` changes only a `booting` lease. It sets `last_activity_at`, so the idle clock starts at ready.
 
@@ -428,6 +430,32 @@ The kill sequence:
 
 The sudo process cannot be the handle in `os_user` mode: `exec-drop` calls `setsid`, so the tenant processes are in a group that the daemon did not create. The pidfile carries that group id back. The Runner deletes the pidfile when the command's `Job` is dropped. `run/pids` has mode `1733`: a tenant account can create a file there, but cannot list the directory or remove another account's file.
 
+## Nodes and the heartbeat
+
+Every `seiji serve` is a node. Its id is `cluster.nodeId`, or `local` without a `cluster` section ([configuration.md](configuration.md#cluster)). At start, after recovery, `cluster::start`:
+
+1. Puts the config's `ios.models` and `android.models` into the `models` table, the model catalog (`cluster::fill_catalog`). On a single host (no `cluster` section) the config's models are written at every start, in one request, and replace the catalog's models of the same names; other catalog models stay. With a `cluster` section they only fill an empty catalog: one request with an assertion that the table is empty, then the inserts.
+2. `Pool::refresh_catalog`: reads the catalog, keeps the models of the platforms this node has capacity for, and asks `Devices::runnable_models` which the host runs. The node offers those: `list_device_models` lists them, and `acquire_device` refuses another model with `<platform> model "<name>" is not available on this host; available: [...]` (a name outside the catalog keeps `unknown <platform> model ...`).
+3. Reads the host facts once (`Devices::host_facts`).
+4. Writes the node's row (`Store::heartbeat`), then again every `cluster.heartbeatSeconds`. Each beat first reads the catalog again; the host is probed again only when the catalog changed.
+
+The row's `capabilities` JSON:
+
+```json
+{
+  "role": "device",
+  "platforms": { "ios": { "capacity": 8, "models": ["iphone-17-pro", "ipad-pro-13"] } },
+  "host": { "os": "macos 26.2", "xcode": "26.2", "axe": "1.1.0", "arch": "aarch64" },
+  "labels": { "site": "lab" },
+  "isolation": "os_user",
+  "viewer": { "webrtc": true }
+}
+```
+
+A new row starts `active`. A heartbeat keeps the state, so `seiji cluster drain` outlives the node's beats; admission on a `draining` node refuses new leases. `heartbeat_at` is the database clock (`unixepoch()`), and `seiji cluster nodes` shows its age by the same clock.
+
+A node acts only on its own leases: admission counts its capacity and picks ports among its own active leases, and the reaper, recovery and shutdown end only leases whose `node_id` is the node's. Several nodes can so share one database; the test harness runs several in one process ([testing.md](testing.md#start_nodes)). Placement across nodes and routing a request to another node's lease come in later steps ([design/cluster.md](design/cluster.md)).
+
 ## Data model
 
 `Store` keeps its tables in the SQLite file `<dataDir>/seiji.db`, or in rqlite with `store.kind` `"rqlite"` ([Store backends](#store-backends)); foreign keys are on in both. All times are Unix seconds. Every logical change is one store request: a condition is part of the SQL (`WHERE`, `RETURNING`, or a named `CHECK` assertion on a temporary table that aborts the request), never a read in Rust followed by a write.
@@ -471,7 +499,7 @@ Both backends take the same two calls, `query` (one statement) and `execute` (st
 | `id` | TEXT PRIMARY KEY | Lease id, `l_<12 hex>`. |
 | `user_id` | INTEGER NOT NULL | Owner (`users.id`). |
 | `platform` | TEXT NOT NULL | `ios` or `android`. |
-| `model` | TEXT NOT NULL | Model name from the config. |
+| `model` | TEXT NOT NULL | Model name from the model catalog. |
 | `device_id` | TEXT | Simulator UDID or `emulator-<console port>`. NULL before create. |
 | `driver_port` | INTEGER NOT NULL | Maestro `--driver-host-port`. |
 | `console_port` | INTEGER | Android console port. NULL for iOS. |
@@ -481,8 +509,9 @@ Both backends take the same two calls, `query` (one statement) and `execute` (st
 | `ended_at` | INTEGER | End time. NULL while active. |
 | `end_reason` | TEXT | One of the end reasons in [concepts.md](concepts.md#leases). |
 | `billable` | INTEGER NOT NULL DEFAULT 1 | 0 for `boot_failed`. |
+| `node_id` | TEXT NOT NULL DEFAULT 'local' | The node that runs the lease's device (`cluster.nodeId`). Leases from before nodes are `local`. |
 
-Indexes: `leases_user (user_id, started_at)`, the partial index `leases_active (status) WHERE status != 'ended'`, and the partial unique indexes `leases_driver_port (driver_port)` and `leases_console_port (console_port)`, both `WHERE status != 'ended'`: two active leases never share a port.
+Indexes: `leases_user (user_id, started_at)`, the partial indexes `leases_active (status)` and `leases_active_node (node_id)`, and the partial unique indexes `leases_driver_port (node_id, driver_port)` and `leases_console_port (node_id, console_port)`, all `WHERE status != 'ended'`: two active leases of one node never share a port.
 
 ### `apps`
 
@@ -517,6 +546,31 @@ The `leases` table is the only source of usage. `seiji usage`, `budget_status`, 
 
 Index: `runs_user (user_id, started_at)`. The files of a run are in `<dataDir>/runs/<user id>/<run id>/`. The row is the index of the files: `get_run` and the downloads find a run by id and owner together, and the reaper deletes the row (`take_runs_before`) and then the directory. `seiji user remove` deletes the user's rows and both `<dataDir>/apps/<user id>` and `<dataDir>/runs/<user id>`.
 
+### `nodes`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | TEXT PRIMARY KEY | `cluster.nodeId`, or `local`. |
+| `advertise` | TEXT NOT NULL | `cluster.advertise` as a JSON list. |
+| `public_url` | TEXT NOT NULL | `cluster.publicUrl`, else `listen.publicUrl`, else empty. |
+| `capabilities` | TEXT NOT NULL | JSON: role, platforms with capacity and offered models, host facts, labels, isolation, viewer WebRTC ([Nodes and the heartbeat](#nodes-and-the-heartbeat)). |
+| `commit_sha` | TEXT NOT NULL | The binary's commit, or `unknown`. |
+| `state` | TEXT NOT NULL | `active` or `draining`; `lost` comes with the lost-node job of a later step. |
+| `heartbeat_at` | INTEGER NOT NULL | The last heartbeat, by the database clock. |
+| `started_at` | INTEGER NOT NULL | When the node's `seiji serve` started. |
+
+The node writes its own row at every heartbeat; `seiji cluster drain` and `undrain` change only `state`.
+
+### `models`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `name` | TEXT PRIMARY KEY | The model name agents pass as `model`. |
+| `platform` | TEXT NOT NULL | `ios` or `android`. |
+| `spec` | TEXT NOT NULL | JSON: `{"deviceType", "runtime"}` for iOS, `{"avd"}` for Android. |
+
+The model catalog. `seiji serve` writes the config's models into it ([Nodes and the heartbeat](#nodes-and-the-heartbeat)); `seiji cluster models` edits it.
+
 ### `meta`
 
 | Column | Type | Meaning |
@@ -544,13 +598,13 @@ Every `seiji` command except the root helpers sets the umask to `077`, so the fi
 
 ## Startup recovery
 
-The in-memory state (op locks, cancellation tokens, installed apps, emulator and capture processes, viewer tickets, viewer sessions and streams) does not survive a restart. So `seiji serve` ends every lease and every run that was active before it starts to listen. `Pool::recover`:
+The in-memory state (op locks, cancellation tokens, installed apps, emulator and capture processes, viewer tickets, viewer sessions and streams) does not survive a restart. So `seiji serve` ends every lease and every run of this node that was active before it starts to listen. Leases and runs of other nodes are not touched. `Pool::recover`:
 
-1. `fail_running_runs`: every run that is still `running` becomes `error`, with `ended_at` now. `close_run_with_error` then writes its manifest: the verdict "server restarted during the run", the warning "the server restarted during the run; only files written before that are kept", the files that exist in the daemon run dir, and their bytes, which count against the quota. The tenant run dir was never copied; it goes with the lease dir in step 2. `get_run` and the downloads work as for any finished run, and the reaper deletes the run at retention.
-2. For each lease that is not `ended`: end it with `server_restart`, billed up to its last recorded activity (`ended_at` = the later of `last_activity_at` and `started_at`), then destroy its device when the owner and the owner's account still resolve. The destroy deletes the lease dir, with the tenant run dirs in it. The time while `seiji serve` was down is not billed.
+1. `fail_running_runs`: every run of this node's leases that is still `running` becomes `error`, with `ended_at` now. `close_run_with_error` then writes its manifest: the verdict "server restarted during the run", the warning "the server restarted during the run; only files written before that are kept", the files that exist in the daemon run dir, and their bytes, which count against the quota. The tenant run dir was never copied; it goes with the lease dir in step 2. `get_run` and the downloads work as for any finished run, and the reaper deletes the run at retention.
+2. For each lease of this node that is not `ended`: end it with `server_restart`, billed up to its last recorded activity (`ended_at` = the later of `last_activity_at` and `started_at`), then destroy its device when the owner and the owner's account still resolve. The destroy deletes the lease dir, with the tenant run dirs in it. The time while `seiji serve` was down is not billed.
 3. For each distinct account (each tenant account, or the one daemon account under `shared`): list the simulators and delete every one whose name starts with `seiji-`. This removes devices that a crash left behind, including those of `seiji doctor`.
 
-Then `seiji serve` starts the reaper, builds the router and binds `listen.host:listen.port`.
+Then `seiji serve` starts the node's heartbeat ([Nodes and the heartbeat](#nodes-and-the-heartbeat)), starts the reaper, builds the router and binds `listen.host:listen.port`.
 
 The orphan scan covers iOS only. An Android emulator of a recovered lease stops through `adb -s emulator-<port> emu kill` in step 2.
 
@@ -561,7 +615,7 @@ Finished runs survive a restart: their rows and files stay, and the reaper delet
 On SIGTERM or Ctrl-C, the graceful-shutdown future of axum runs these steps:
 
 1. `seiji serve` cancels its shutdown token. The reaper stops, and the MCP service gets the cancellation.
-2. `Pool::release_all("server_shutdown")` releases every active lease at the same time and deletes its device. A release cancels the running operation, so open flows and `xcodebuild` runs end at once. A run still stops its captures and copies its evidence before the release deletes the device; it ends `cancelled`. A lease that is still booting ends with `server_shutdown` too.
+2. `Pool::release_all("server_shutdown")` releases every active lease of this node at the same time and deletes its device. A release cancels the running operation, so open flows and `xcodebuild` runs end at once. A run still stops its captures and copies its evidence before the release deletes the device; it ends `cancelled`. A lease that is still booting ends with `server_shutdown` too.
 3. axum stops accepting connections and drains the open requests. They end quickly, because their leases are gone.
 
 The launchd plist sets `ExitTimeOut` to 120 s. If the releases take longer (a run with a large video can take longer to copy), launchd kills the process. The next start then ends the remaining leases with `server_restart` and the remaining runs with `error`.

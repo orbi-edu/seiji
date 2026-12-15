@@ -203,13 +203,13 @@ impl Pool {
     }
 
     fn device_info(&self, lease: &Lease) -> DeviceInfo {
-        let model = self.config.ios.as_ref().and_then(|i| i.models.get(&lease.model));
+        let model = self.ios_model(&lease.model);
         DeviceInfo {
             platform: lease.platform,
             model: lease.model.clone(),
             udid: lease.device_id.clone(),
-            device_type: model.map(|m| m.device_type.clone()),
-            runtime: model.map(|m| m.runtime.clone()),
+            device_type: model.as_ref().map(|m| m.device_type.clone()),
+            runtime: model.map(|m| m.runtime),
         }
     }
 

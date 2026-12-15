@@ -6,14 +6,14 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 |---|---|
 | **Admin** | A user whose name is in `adminUsers` in the config. Admins can list users and change budgets and concurrency through the admin HTTP endpoints, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
 | **adb** | The Android Debug Bridge (`<android.sdkRoot>/platform-tools/adb`); all emulators on the host share one adb server on port 5037, because Maestro hardcodes that port. |
-| **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency and capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
+| **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency, the node's state and the node's capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
 | **Admission lock** | The in-process lock of `seiji serve` around port selection and the admission request, so two calls in one process never pick the same port. |
 | **AVD** | An Android Virtual Device in `android.avdHome`; each Android model names one, and emulators start it with `-read-only` so all leases share it unchanged. |
 | **AXe** | The third-party CLI ([cameroncooke/AXe](https://github.com/cameroncooke/AXe), `axe.bin`) that taps, types, swipes and reads the accessibility tree of an iOS simulator through Apple's private accessibility and HID frameworks; `run_actions`, `inspect_screen` on iOS and the viewer's text input use it. |
 | **Budget** | The monthly device-minutes of a user (`monthlyMinutes`), counted per UTC calendar month. |
 | **Budget (unlimited)** | When `monthlyUnlimited` is true, admission and the reaper skip the monthly budget check. The numeric `monthlyMinutes` is preserved for switching back, and usage is still metered. |
 | **Build** | An app file that a user uploaded (`POST /v1/apps`) or that Seiji downloaded (`install_app` with `url`), with the id `a_<12 hex>`, kept `appRetentionHours` or until its owner deletes it (`DELETE /v1/apps/{app_id}`), at most the user's `maxBuilds` (or `maxBuildsPerUser`) per user. |
-| **Capacity** | The host-wide limit of simultaneous devices for each platform (`capacity.ios`, `capacity.android`). |
+| **Capacity** | The limit of simultaneous devices for each platform on one node (`capacity.ios`, `capacity.android`). |
 | **Capture** | A recording that runs for the whole of an iOS run: the screen video (`simctl io recordVideo`, stopped with SIGINT) or the unified-log stream into `app.log`. |
 | **Console port** | The even port from `android.consolePortRange` that Seiji passes to the emulator as `-port`; the emulator also uses the next port, and its serial is `emulator-<console port>`. |
 | **CoreSimulatorService** | The macOS service that owns the simulators of one account, in that account's launchd domain; each tenant account has its own, and so its own device set. |
@@ -21,6 +21,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Device** | An iOS simulator (named `seiji-<lease id>`) or an Android emulator (`emulator-<console port>`), created for one lease and deleted at its release. |
 | **Device address** | `host:port` at which a lease's device reaches a tunnel: `127.0.0.1:<port>` on an iOS simulator, `10.0.2.2:<port>` on an Android emulator; `seiji forward` prints it ([apps.md](apps.md)). |
 | **Device-minute** | One minute that one lease exists, from admission (boot included) to its end. |
+| **Drain** | `seiji cluster drain <node>`: the node's state becomes `draining`, its admission refuses new leases, and its leases run to their end; `undrain` makes it `active` again. |
 | **Driver port** | The host TCP port that Seiji gives each lease and passes to Maestro as `--driver-host-port`. |
 | **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart` or `server_shutdown`. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
@@ -31,7 +32,11 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Lease dir** | `<workspace>/leases/<lease id>`: the builds, the tenant run dirs of runs in progress and the screenshots of one lease, deleted at release. |
 | **Maestro** | The mobile UI test tool whose CLI (`maestro test`, `maestro hierarchy`) Seiji runs for `run_flow` and for `inspect_screen` on Android; optional, only with `maestro` in the config. |
 | **Manifest** | `manifest.json` of a run (schema `seiji.run.v1`): status, verdict, device, app, input, step records, and every file with its size and SHA-256. |
+| **Model** | A name that agents pass as `model`, with its spec in the model catalog: a simulator device type and runtime (iOS) or an AVD (Android). |
+| **Model catalog** | The `models` table: every model name and what it means, the same on every node. A single host writes its config's `ios.models` and `android.models` into it at every start; a cluster node only fills an empty catalog from them. Edited with `seiji cluster models`. |
 | **MCP** | The Model Context Protocol: the JSON-RPC protocol through which AI agents list and call Seiji's tools. |
+| **Node** | One `seiji serve` with its host, named by `cluster.nodeId` (`local` without a `cluster` section). It writes its row in the `nodes` table at every heartbeat, offers the catalog models its host runs, and owns the leases whose `node_id` is its id. |
+| **Offered model** | A catalog model that a node's host can run (device type and runtime listed by `simctl`, or the AVD present); only offered models can be acquired on the node. |
 | **Op lock** | The lock of one lease that serializes its device operations (boot, install, device tools, screen reads, screenshots, runs, viewer input), so one device has at most one driver at a time. |
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |

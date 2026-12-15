@@ -3,7 +3,7 @@
 //! Every lease gets a fresh device that is deleted (iOS) or discarded (Android, `-read-only`) on
 //! release, so nothing a tenant installs or types survives into another lease.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::{HwButton, ScrollArgs, SwipeArgs, TapArgs};
+use crate::cluster::{CatalogModel, HostFacts, ModelSpec};
 use crate::config::{Config, Platform};
 use crate::exec::{Account, CmdSpec, Job, Runner, tail};
 use crate::ios;
@@ -396,8 +397,9 @@ pub struct XctestOutcome {
 
 #[async_trait]
 pub trait Devices: Send + Sync {
-    /// Creates the device and returns its id (simulator UDID / adb serial). Cheap; does not wait for boot.
-    async fn create(&self, ctx: &DeviceCtx) -> Result<String>;
+    /// Creates the device of catalog model `model` and returns its id (simulator UDID / adb
+    /// serial). Cheap; does not wait for boot.
+    async fn create(&self, ctx: &DeviceCtx, model: &ModelSpec) -> Result<String>;
     /// Waits until the device is usable.
     async fn boot(&self, ctx: &DeviceCtx, cancel: &CancellationToken) -> Result<()>;
     /// Shuts the device down and deletes it. Best effort; must not fail on an already-gone device.
@@ -408,6 +410,12 @@ pub trait Devices: Send + Sync {
     async fn screenshot(&self, ctx: &DeviceCtx) -> Result<Vec<u8>>;
     /// Deletes Seiji devices of `account` that no active lease owns (after a crash or restart).
     async fn cleanup_orphans(&self, account: &Account, keep: &[String]);
+    /// The names of the `models` this host can run: for iOS, the device type and runtime that
+    /// `simctl` lists; for Android, the AVD under `android.avdHome` (and `/dev/kvm` on Linux).
+    /// A platform the host cannot be asked about offers no model.
+    async fn runnable_models(&self, models: &[CatalogModel]) -> Vec<String>;
+    /// The host's OS, architecture and, where they apply, the Xcode and AXe versions.
+    async fn host_facts(&self) -> HostFacts;
 
     // iOS: evidence and native control. Android returns an "iOS only" error.
 
@@ -598,17 +606,53 @@ impl HostDevices {
             self.runner.run(&ctx.account, spec, SHORT, &CancellationToken::new()).await?.check("reading screenshot")?;
         tokio::task::spawn_blocking(move || crate::jpeg::encode(&out.stdout)).await?.context("encoding screenshot")
     }
+
+    /// The trimmed output of a host probe; `None` when it fails.
+    async fn probe(&self, spec: CmdSpec) -> Option<String> {
+        match self.runner.run_host(spec, SHORT).await {
+            Ok(out) if out.success() => Some(String::from_utf8_lossy(&out.stdout).trim().to_string()),
+            _ => None,
+        }
+    }
+
+    /// `simctl list -j <kind>`, run as the daemon: the device types and runtimes are the host's.
+    async fn simctl_list(&self, kind: &str) -> Result<serde_json::Value> {
+        let spec = CmdSpec::new("/usr/bin/xcrun").args(["simctl", "list", "-j", kind]);
+        let out = self.runner.run_host(spec, SHORT).await?.check(&format!("simctl list {kind}"))?;
+        serde_json::from_slice(&out.stdout).with_context(|| format!("simctl list {kind} did not print JSON"))
+    }
+}
+
+/// The identifiers and names of the entries under `key` of `simctl list -j` output, without the
+/// entries `simctl` marks unavailable.
+fn simctl_names(list: &serde_json::Value, key: &str) -> HashSet<String> {
+    list[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["isAvailable"].as_bool().unwrap_or(true))
+        .flat_map(|e| [&e["identifier"], &e["name"]])
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect()
+}
+
+/// `<ID> <VERSION_ID>` of `/etc/os-release`, e.g. `ubuntu 24.04`.
+fn os_release(text: &str) -> Option<String> {
+    let get = |key: &str| {
+        text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).map(|v| v.trim().trim_matches('"'))
+    };
+    Some(format!("{} {}", get("ID")?, get("VERSION_ID").unwrap_or_default()).trim_end().to_string())
 }
 
 #[async_trait]
 impl Devices for HostDevices {
-    async fn create(&self, ctx: &DeviceCtx) -> Result<String> {
+    async fn create(&self, ctx: &DeviceCtx, model: &ModelSpec) -> Result<String> {
         let mkdir = CmdSpec::new("/bin/mkdir").arg("-p").arg(ctx.dir());
         self.run(&ctx.account, mkdir, SHORT, "creating lease dir").await?;
         match ctx.platform {
             Platform::Ios => {
-                let ios = self.config.ios.as_ref().context("ios is not configured on this host")?;
-                let model = ios.models.get(&ctx.model).with_context(|| format!("unknown iOS model {:?}", ctx.model))?;
+                self.config.ios.as_ref().context("ios is not configured on this host")?;
+                let ModelSpec::Ios(model) = model else { bail!("{:?} is not an iOS model", ctx.model) };
                 let spec = CmdSpec::new("/usr/bin/xcrun")
                     .args(["simctl", "create"])
                     .arg(format!("{SIM_PREFIX}{}", ctx.lease_id))
@@ -622,8 +666,7 @@ impl Devices for HostDevices {
             }
             Platform::Android => {
                 let a = self.android()?;
-                let model =
-                    a.models.get(&ctx.model).with_context(|| format!("unknown Android model {:?}", ctx.model))?;
+                let ModelSpec::Android(model) = model else { bail!("{:?} is not an Android model", ctx.model) };
                 let port = ctx.console_port.context("android lease without console port")?;
                 let spec = self.android_env(
                     CmdSpec::new(a.emulator())
@@ -832,6 +875,61 @@ impl Devices for HostDevices {
                 let spec = CmdSpec::new("/usr/bin/xcrun").args(["simctl", verb, udid]);
                 let _ = self.runner.run(account, spec, SHORT, &CancellationToken::new()).await;
             }
+        }
+    }
+
+    async fn runnable_models(&self, models: &[CatalogModel]) -> Vec<String> {
+        let mut out = Vec::new();
+        if models.iter().any(|m| matches!(m.spec, ModelSpec::Ios(_))) {
+            match tokio::try_join!(self.simctl_list("devicetypes"), self.simctl_list("runtimes")) {
+                Ok((types, runtimes)) => {
+                    let (types, runtimes) = (simctl_names(&types, "devicetypes"), simctl_names(&runtimes, "runtimes"));
+                    out.extend(models.iter().filter_map(|m| match &m.spec {
+                        ModelSpec::Ios(s) if types.contains(&s.device_type) && runtimes.contains(&s.runtime) => {
+                            Some(m.name.clone())
+                        }
+                        _ => None,
+                    }));
+                }
+                Err(e) => tracing::warn!("this node offers no iOS model: cannot list simulator device types: {e:#}"),
+            }
+        }
+        if let Some(a) = &self.config.android
+            && models.iter().any(|m| matches!(m.spec, ModelSpec::Android(_)))
+        {
+            if cfg!(target_os = "linux") && !Path::new("/dev/kvm").exists() {
+                tracing::warn!("this node offers no Android model: /dev/kvm is missing");
+            } else {
+                out.extend(models.iter().filter_map(|m| match &m.spec {
+                    ModelSpec::Android(s) if a.avd_home.join(format!("{}.ini", s.avd)).is_file() => {
+                        Some(m.name.clone())
+                    }
+                    _ => None,
+                }));
+            }
+        }
+        out
+    }
+
+    async fn host_facts(&self) -> HostFacts {
+        let os = if cfg!(target_os = "macos") {
+            self.probe(CmdSpec::new("/usr/bin/sw_vers").arg("-productVersion")).await.map(|v| format!("macos {v}"))
+        } else {
+            std::fs::read_to_string("/etc/os-release").ok().and_then(|t| os_release(&t))
+        };
+        let first_line = |s: String| s.lines().next().map(str::to_string);
+        let (xcode, axe) = if cfg!(target_os = "macos") && self.config.ios.is_some() {
+            let xcode = self.probe(CmdSpec::new("/usr/bin/xcodebuild").arg("-version")).await.and_then(first_line);
+            let axe = self.probe(CmdSpec::new(&self.config.axe.bin).arg("--version")).await.and_then(first_line);
+            (xcode.map(|v| v.trim_start_matches("Xcode ").to_string()), axe)
+        } else {
+            (None, None)
+        };
+        HostFacts {
+            os: os.unwrap_or_else(|| std::env::consts::OS.to_string()),
+            xcode,
+            axe,
+            arch: std::env::consts::ARCH.to_string(),
         }
     }
 
@@ -1119,5 +1217,27 @@ mod tests {
         assert_eq!(log_line(b"  seiji-sim[debug]: \x1b[31mred\x07 \r"), "seiji-sim[debug]: [31mred");
         assert_eq!(log_line(&[0xff, b'o', b'k']), "\u{fffd}ok");
         assert_eq!(log_line(b"\t \r"), "");
+    }
+
+    #[test]
+    fn simctl_lists_give_identifiers_and_names_of_available_entries() {
+        let runtimes = serde_json::json!({ "runtimes": [
+            { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-5", "name": "iOS 18.5", "isAvailable": true },
+            { "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-17-0", "name": "iOS 17.0", "isAvailable": false }
+        ]});
+        let names = simctl_names(&runtimes, "runtimes");
+        assert!(names.contains("com.apple.CoreSimulator.SimRuntime.iOS-18-5") && names.contains("iOS 18.5"));
+        assert!(!names.contains("iOS 17.0"));
+        let types = serde_json::json!({ "devicetypes": [{ "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16", "name": "iPhone 16" }] });
+        assert!(simctl_names(&types, "devicetypes").contains("iPhone 16"));
+        assert!(simctl_names(&serde_json::json!({}), "runtimes").is_empty());
+    }
+
+    #[test]
+    fn os_release_gives_the_distribution_and_version() {
+        let text = "NAME=\"Ubuntu\"\nID_LIKE=debian\nID=ubuntu\nVERSION_ID=\"24.04\"\n";
+        assert_eq!(os_release(text).as_deref(), Some("ubuntu 24.04"));
+        assert_eq!(os_release("ID=arch\n").as_deref(), Some("arch"));
+        assert_eq!(os_release("NAME=x\n"), None);
     }
 }
