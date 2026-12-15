@@ -1,0 +1,40 @@
+name: Image
+
+# Builds the container image (Dockerfile) for linux/amd64 and smoke-tests it with
+# .github/image-smoke.sh. The release workflow builds both architectures and pushes them.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - Dockerfile
+      - .dockerignore
+      - build.rs
+      - Cargo.toml
+      - Cargo.lock
+      - .github/image-smoke.sh
+      - .github/workflows/image.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: SEIJI_COMMIT=${{ github.sha }}
+          tags: seiji:ci
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: .github/image-smoke.sh seiji:ci "$GITHUB_SHA"

@@ -19,5 +19,5 @@ pub mod tenant;
 pub mod viewer;
 
 pub(crate) const USER_AGENT: &str = concat!("seiji/", env!("CARGO_PKG_VERSION"));
-/// The git commit this binary is built from (`build.rs`); `None` outside a git checkout.
+/// The git commit this binary is built from (`build.rs`); `None` when the build does not know it.
 pub const COMMIT: Option<&str> = option_env!("SEIJI_COMMIT");

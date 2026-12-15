@@ -269,6 +269,33 @@ Then [install them](#install-the-binaries).
 
 **Why root-owned:** sudoers lets the daemon account run `/usr/local/bin/seiji exec-as *` and `/usr/local/bin/seiji kill-as *` as root. If `seiji` could write the binary, or the directory that holds it, it could replace the binary and run anything as root. The binary is the only thing the root helpers trust: they never read the config, which the daemon account could change. The rest of the commands below stay in the clone directory, because they use files from `deploy/`.
 
+### Container image
+
+The image is for the control node of a cluster ([cluster.md](design/cluster.md)), not for a host that runs devices. It holds two binaries: `seiji` and `rqlited` 10.10.2, the replicated store. The command picks which one runs, so a control node runs two containers of the same image. Until the cluster steps land, `seiji serve` keeps its state in SQLite under its `dataDir` and does not use `rqlited`.
+
+- **Tags:** `ghcr.io/wiljafor1/seiji:<tag>` for each release, for example `:v0.6.0`, and `:latest` for the newest release. Each is built for `linux/amd64` and `linux/arm64`.
+- **User:** uid and gid `10001`, never root.
+- **Files:** the root filesystem may be read-only. State goes to the `/data` volume, temporary files to `/tmp`; mount a tmpfs there.
+
+1. Start `rqlited`, with its data in the volume. Replace `rqlite.example.com` with the name other nodes reach this host by:
+   ```sh
+   docker run -d --name seiji-rqlited --read-only --tmpfs /tmp -v seiji-rqlite:/data -p 4001:4001 -p 4002:4002 ghcr.io/wiljafor1/seiji:v0.6.0 rqlited -node-id 1 -http-addr 0.0.0.0:4001 -http-adv-addr rqlite.example.com:4001 -raft-addr 0.0.0.0:4002 -raft-adv-addr rqlite.example.com:4002 /data/rqlite
+   ```
+2. Start `seiji serve` with a config mounted read-only. In it, set `"dataDir": "/data/state"`, `"listen": { "host": "0.0.0.0" }` and `"isolation": { "mode": "shared" }`:
+   ```sh
+   docker run -d --name seiji --read-only --tmpfs /tmp -v seiji-data:/data -v "$PWD/seiji.json:/config/seiji.json:ro" -p 4780:4780 ghcr.io/wiljafor1/seiji:v0.6.0 seiji serve -c /config/seiji.json
+   ```
+3. Check that it answers:
+   ```sh
+   curl -fsS http://localhost:4780/healthz
+   ```
+
+To build the image yourself, from the clone:
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 --build-arg SEIJI_COMMIT=$(git rev-parse HEAD) -t seiji .
+```
+`.github/image-smoke.sh <image> <commit>` runs the checks CI runs on it.
+
 ## 4. Create the daemon account
 
 The daemon runs as `seiji`, a hidden account without admin rights. Nobody logs in as it.

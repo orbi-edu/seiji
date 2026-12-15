@@ -64,7 +64,7 @@
 | C11 | not started | | |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | not started | | |
-| K1 | not started | | |
+| K1 | done | | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
@@ -383,19 +383,43 @@ Behaviour does not change.
 ### K1. Container image
 
 - **Build:** a `Dockerfile` (Linux, multi-arch): `seiji` and a pinned `rqlited` with checksums;
-  non-root user; read-only root filesystem; one data volume; first start on an empty volume runs
-  `seiji cluster init` with the CAs from secrets. The release workflow builds and pushes it.
-- **Tests:** CI builds the image, starts it, checks `/healthz`, and joins it to a test rqlite
-  cluster.
+  non-root user; read-only root filesystem; one data volume. The release workflow builds and
+  pushes it.
+- **Tests:** CI builds the image, starts it, checks `/healthz`, and starts `rqlited` in it.
 - **Done:** CI passes.
+- **Notes:**
+  - `Dockerfile` and `.dockerignore` at the root. Runtime base `gcr.io/distroless/cc-debian12`
+    (glibc, libgcc, CA certificates; no shell, no package manager). `/usr/local/bin/seiji`,
+    `/usr/local/bin/rqlited` and `rqlite` (10.10.2, SHA-256 per architecture in `ARG`s; bump the
+    version and both sums together). User `seiji`, uid/gid 10001, `HOME=/data`, `WORKDIR /data`,
+    `VOLUME /data` owned by 10001, `TMPDIR=/tmp`. Ports 4780, 4001, 4002. Default `CMD` is
+    `seiji --help`: every container names its command.
+  - The build stages run on the build platform and cross-compile (`--target`, Debian cross gcc),
+    and the last stage has no `RUN`, so arm64 builds on an amd64 runner without QEMU.
+  - The context is `Cargo.toml`, `Cargo.lock`, `build.rs` and `src/` only; a new file the build
+    reads outside `src/` must go into `.dockerignore`'s allow list. No `.git`: `build.rs` falls
+    back to the `SEIJI_COMMIT` environment variable (the `SEIJI_COMMIT` build argument) when
+    `git` does not know the commit.
+  - The Rust image is `rust:1.89-bookworm` (the `rust-version`); bump `RUST_VERSION` with it.
+  - `.github/workflows/image.yml` builds linux/amd64 and runs `.github/image-smoke.sh <image>
+    <commit>` when the Dockerfile, `.dockerignore`, `build.rs`, `Cargo.*` or the script change.
+    The script checks `seiji --version`, `rqlited -version`, `rqlited` `/readyz` and `seiji
+    serve` `/healthz`, both with `--read-only --tmpfs /tmp` and a volume on `/data`. The
+    smallest config `serve` starts with has no platform section (see the script). K2 and C3
+    extend it: `seiji serve` against the `rqlited` container.
+  - `release.yml` job `image` (the only one with `packages: write`) pushes `:<tag>` and
+    `:latest` for linux/amd64 and linux/arm64; a dry run builds both and pushes nothing.
 
 ### K2. Control node packaging
 
 - **Build:** the plain-host path (`seiji cluster init --role control`), a `compose.yaml`, and
   `deploy/k8s/` (StatefulSet of one, PersistentVolumeClaim, Service, PodDisruptionBudget,
-  NetworkPolicy, Secret references) with overlays for Tailscale, Mesh and a LAN.
-- **Tests:** CI starts a control node each way (Linux runner, Docker, kind); in kind a rescheduled
-  pod keeps its Raft identity; a node outside joins it.
+  NetworkPolicy, Secret references) with overlays for Tailscale, Mesh and a LAN. In the
+  [K1](#k1-container-image) image, the first start on an empty volume runs `seiji cluster init`
+  with the CAs from secrets (moved from K1: it needs C6).
+- **Tests:** CI starts a control node each way (Linux runner, Docker, kind); the image's `seiji`
+  joins a test rqlite cluster (moved from K1: it needs C3); in kind a rescheduled pod keeps its
+  Raft identity; a node outside joins it.
 - **Done:** CI passes; [install.md](../install.md) has the three ways.
 
 ### K3. Backups
