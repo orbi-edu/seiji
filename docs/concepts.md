@@ -140,6 +140,17 @@ When a `lost` or fenced node can write again, it gives up its leases that are st
 
 The home node also deletes, every 15 s, the device of any lease that another node ended: only it reaches the device.
 
+### Rollouts
+
+A new release reaches the nodes of a cluster one node at a time, without ending a lease: a **rollout** ([design/cluster.md](design/cluster.md#the-rollout)). Each node's [root updater](cli.md#seiji-updater) checks the release's signature and asks its daemon whether it may restart for it. Nobody conducts the rollout: one `rollout` row per release in the store says whose **turn** it is, and every change to it is one conditional write.
+
+1. **Start.** The first daemon whose updater asks about a release inserts its rollout, if the store's schema is within the release's range. The **order** is the `active` and `draining` nodes: the **canaries** of `cluster.updates.canary` first, then by fewest active leases, then id; without configured canaries the first node is the one canary. A node that joins later joins the end of the order when its updater asks. A newer release's rollout aborts an unfinished older one (`superseded by <version>`). With `cluster.updates.mode` `approve` (the default) the rollout waits in `waiting_approval` for `seiji cluster update approve <version>`.
+2. **Turn.** The node at the rollout's place takes the turn when its updater asks, only while no node of any rollout holds one, so two nodes never update at once. It drains: it takes no new leases, and its leases run to their end, however long that takes. Once it has none, it may restart: its updater installs the release and restarts it.
+3. **Health.** Back on the release's commit, with a heartbeat in the store, the node is healthy and takes leases again. A canary keeps the turn for its **soak time** (`soakMinutes`); then, or at once for another node, the turn passes to the next node. After the last node the rollout is `done`. A node that already runs the release passes its place on.
+4. **Pause.** The rollout pauses with a reason, and keeps its place, when the node in turn comes back on another commit after it was told it may restart (its updater put the previous version back: a failing canary pauses the rollout before any other node updates), when the node's updater skips the release (a host requirement, `updates_from`, a release that failed there before), and when a turn is held too long: no healthy heartbeat within `healthSeconds` of the restart, or no word from the node's updater for `drainMaxMinutes` + `healthSeconds` (the node died, or its updater stopped). Any node pauses a turn held too long, and the node lets go of the turn and takes leases again.
+
+`seiji cluster update pause|resume|abort <version>` stops, resumes or ends a rollout; `seiji cluster update status` and `seiji cluster status` show it ([cli.md](cli.md#seiji-cluster-update)). A paused rollout resumes with the node at its place. A single host has no rollout: its daemon may restart when it has no active lease.
+
 ## Placement and the home node
 
 In a cluster, the node that receives `acquire_device` picks where the lease runs (**placement**), and every later request on the lease runs there, on its **home node** (`leases.node_id`). A single host is the home node of all its leases.

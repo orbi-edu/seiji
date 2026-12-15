@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use reqwest::Method;
 use seiji::admin::{
-    self, Done, JoinTokens, Model, Models, NewJoinToken, NewToken, Nodes, QuotaChange, TokenRequest, Usage, Users,
+    self, Done, JoinTokens, Model, Models, NewJoinToken, NewToken, Nodes, QuotaChange, RolloutChange, Rollouts,
+    TokenRequest, Usage, Users,
 };
 use seiji::client::AdminApi;
 use seiji::cluster::{self, ACTIVE, DRAINING, PENDING, REMOVED};
@@ -307,7 +308,7 @@ enum ClusterCmd {
     },
     /// The nodes: role, state, devices in use, commit, heartbeat age, models.
     Nodes,
-    /// The store, its schema version, the nodes and the model catalog.
+    /// The store, its schema version, the nodes, the model catalog and the newest rollout.
     Status,
     /// Stop new leases on a node; its leases run to their end.
     Drain { node: String },
@@ -333,6 +334,25 @@ enum ClusterCmd {
     /// Remove a node: revoke its certificates and take it out of Raft. A node that still holds
     /// leases is drained, and the removal waits until they end.
     Remove { node: String },
+    /// The rollout of a new release over the nodes, one at a time.
+    Update {
+        #[command(subcommand)]
+        cmd: UpdateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Every rollout, the newest first: its state, whose turn it is, the order and the reason.
+    Status,
+    /// Start a rollout that waits for approval (`cluster.updates.mode` `approve`).
+    Approve { version: String },
+    /// Pause a running rollout: no node takes a new turn.
+    Pause { version: String },
+    /// Resume a paused rollout: the node at its position takes its turn again.
+    Resume { version: String },
+    /// Abort a rollout: no node updates to its release any more.
+    Abort { version: String },
 }
 
 #[derive(Subcommand)]
@@ -684,9 +704,10 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Token { cmd } => cluster_token(&target().await?, cmd).await,
         ClusterCmd::Approve { node } => cluster_node_change(&target().await?, &node, false).await,
         ClusterCmd::Remove { node } => cluster_node_change(&target().await?, &node, true).await,
+        ClusterCmd::Update { cmd } => cluster_update(&target().await?, cmd).await,
         _ if remote.remote => {
             bail!(
-                "--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`; the others run only on the host"
+                "--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`; the others run only on the host"
             )
         }
         ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
@@ -775,6 +796,54 @@ async fn cluster_status(config: &Config) -> Result<()> {
     let models = store.models().await?;
     let of = |p: Platform| models.iter().filter(|m| m.spec.platform() == p).count();
     println!("models          {}: {} ios, {} android", models.len(), of(Platform::Ios), of(Platform::Android));
+    match store.rollouts().await?.first() {
+        Some(r) => println!("rollout         {}", rollout_line(r)),
+        None => println!("rollout         -"),
+    }
+    Ok(())
+}
+
+/// A rollout in one line: its version, state, whose turn it is and the reason.
+fn rollout_line(r: &seiji::rollout::Rollout) -> String {
+    let reason = r.reason.as_deref().map(|why| format!(": {why}")).unwrap_or_default();
+    format!("{} {}, {}{reason}", r.version, r.state, r.turn())
+}
+
+async fn cluster_update(at: &Target, cmd: UpdateCmd) -> Result<()> {
+    let (version, change) = match cmd {
+        UpdateCmd::Status => {
+            let list: Rollouts = match at {
+                Target::Local { store, .. } => admin::rollouts(store).await?,
+                Target::Remote(api) => api.call(Method::GET, "/v1/admin/rollouts", None).await?,
+            };
+            for r in &list.rollouts {
+                let canary = |(i, id): (usize, &String)| {
+                    if (i as i64) < r.canaries { format!("{id} (canary)") } else { id.clone() }
+                };
+                let order: Vec<String> = r.order.iter().enumerate().map(canary).collect();
+                let age = seiji::store::now() - r.since;
+                println!("{} (commit {})", rollout_line(r), r.commit.get(..10).unwrap_or(&r.commit));
+                println!("  order  {}", order.join(", "));
+                println!("  since  {age}s ago");
+            }
+            if list.rollouts.is_empty() {
+                println!("no rollout yet: one starts when a node's updater finds a newer signed release");
+            }
+            return Ok(());
+        }
+        UpdateCmd::Approve { version } => (version, RolloutChange::Approve),
+        UpdateCmd::Pause { version } => (version, RolloutChange::Pause),
+        UpdateCmd::Resume { version } => (version, RolloutChange::Resume),
+        UpdateCmd::Abort { version } => (version, RolloutChange::Abort),
+    };
+    let done: Done = match at {
+        Target::Local { store, .. } => admin::change_rollout(store, &version, change, "local").await?,
+        Target::Remote(api) => {
+            let path = format!("/v1/admin/rollouts/{}/{}", seg(&version), change.verb());
+            api.call(Method::POST, &path, None).await?
+        }
+    };
+    println!("{}", done.message);
     Ok(())
 }
 

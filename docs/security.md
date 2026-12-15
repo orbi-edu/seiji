@@ -539,13 +539,13 @@ Setting it up, once, as the operator:
 | The release public key | `publicKey` of `updater.json`, or the key the binary pins (`release/signing.pub`). Only a manifest signed with it, by the release workflow's `sign` job behind required reviewers ([Release signing](#release-signing)), names what it installs. |
 | The manifest's sizes and SHA-256 | They are inside the signed manifest. Each download must match both. HTTPS (redirects included) keeps the downloads private, but the signature and the hashes, not TLS, decide what is installed. |
 
-**What the daemon can influence: only when.** The updater connects to `<dataDir>/run/update.sock`, sends nothing, and reads one JSON line of at most 4 KiB within 10 s: the active leases, whether the node drains, and `may_restart`. A compromised daemon, or anything that can put a socket at that path, can therefore:
+**What the daemon can influence: only when.** The updater connects to `<dataDir>/run/update.sock` and sends one JSON line, the question: the verified release's version, commit and schema range, and, when it skips the release, why. It then reads one JSON line of at most 4 KiB within 10 s: the active leases, whether the node drains, `may_restart`, and why the cluster's rollout holds the node back. The daemon reads at most 4 KiB of the question within 5 s. The question carries only facts of the signed manifest that the updater has already checked, and the daemon uses them only to keep the cluster's [rollout](concepts.md#rollouts): one node restarts at a time. A compromised daemon, or anything that can put a socket at that path, can therefore:
 
 - delay updates for ever, by answering no or not at all;
-- let an update restart the daemon while leases are active, which ends them; the daemon can end its own leases anyway;
+- let an update restart the daemon while leases are active, which ends them, or let several nodes restart at once; the daemon can end its own leases anyway;
 - answer `/healthz` or not, so a healthy release is rolled back to the previous version, or a broken one stays. Both are signed releases.
 
-It cannot choose the version, the files, their URLs or where they go. If it points the socket path at another socket, the updater only connects and reads.
+It cannot choose the version, the files, their URLs or where they go: the updater installs the release it verified, whatever the answer says. If it points the socket path at another socket, the updater only sends the question, which holds nothing secret, and reads.
 
 **No downgrade.** The manifest's version must not be older than the version of the running binary (`release::verify` with the running version), unless the root-owned `allowDowngrade` says so. A release of another channel, one whose `updates_from` is newer than the running version, and one that failed its health check on this host before are skipped. The only way back to an older version is the rollback, and it goes only to the version that ran before, from the install directory.
 
@@ -562,7 +562,7 @@ It cannot choose the version, the files, their URLs or where they go. If it poin
 
 **What it runs as root.** The installed `seiji --version`, `/usr/bin/tar`, and `restartCommand` from its own config (an absolute path, no shell). Nothing it runs as root comes from the daemon.
 
-Tests: `tests/updater.rs` runs the updater against a release server in the test, with throwaway keys: an approved release installs by rename and runs; an unsigned, changed, other-key, older, wrong-checksum or wrong-size release changes nothing; an unhealthy release is rolled back and not retried; a lease, a missing daemon and the window defer it; the config check refuses a group- or world-writable file and a file root does not own. The ownership of real root files, launchd and systemd are verified on a real host.
+Tests: `tests/updater.rs` runs the updater against a release server in the test, with throwaway keys: an approved release installs by rename and runs; an unsigned, changed, other-key, older, wrong-checksum or wrong-size release changes nothing; an unhealthy release is rolled back and not retried; a lease, a missing daemon and the window defer it; the config check refuses a group- or world-writable file and a file root does not own. `tests/rollout.rs` checks the daemon's answers in a cluster: one node at a time. The ownership of real root files, launchd and systemd are verified on a real host.
 
 ## Known limits
 

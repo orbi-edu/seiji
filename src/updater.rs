@@ -24,13 +24,14 @@ use minisign_verify::PublicKey;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::cluster::DRAINING;
 use crate::config::Config;
 use crate::pool::Pool;
-use crate::release::{self, Artifact, Channel, Verified};
+use crate::release::{self, Artifact, Channel, Schema, Verified};
+use crate::rollout::Turn;
 
 /// The updater's config file.
 pub const CONFIG_PATH: &str = "/usr/local/etc/seiji/updater.json";
@@ -224,15 +225,39 @@ fn parent_of(path: &Path) -> PathBuf {
     }
 }
 
+/// The updater's question on the question socket: may this host restart for this release? The
+/// facts come from the verified manifest. The daemon uses them only for the cluster's rollout
+/// ([`crate::rollout`]): they set when, never what the updater installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub version: String,
+    pub commit: String,
+    pub schema: Schema,
+    /// The updater does not take the release, for this reason: the rollout pauses at this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+impl Question {
+    pub fn of(release: &Verified) -> Self {
+        let m = &release.manifest;
+        Self { version: release.version.to_string(), commit: m.commit.clone(), schema: m.schema, skipped: None }
+    }
+}
+
 /// The daemon's answer on the question socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     /// Leases on this node that have not ended.
     pub active_leases: u64,
-    /// The node takes no new leases (`seiji cluster drain`).
+    /// The node takes no new leases (`seiji cluster drain`, or its rollout turn).
     pub draining: bool,
-    /// The daemon may restart now: it has no active lease.
+    /// The daemon may restart now: it has no active lease and, in a cluster, holds the
+    /// release's rollout turn.
     pub may_restart: bool,
+    /// Why the cluster's rollout holds this node back, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<String>,
 }
 
 /// The daemon's question socket: `<dataDir>/run/update.sock`.
@@ -240,12 +265,24 @@ pub fn question_socket(config: &Config) -> PathBuf {
     config.data_dir.join("run").join("update.sock")
 }
 
-/// The daemon's answer to the updater.
-pub async fn answer(pool: &Pool) -> Result<Answer> {
+/// The daemon's answer to the updater's question. A single host may restart when it has no
+/// active lease. A node of a cluster may restart only when it holds the release's rollout turn
+/// and has drained ([`Pool::rollout_turn`]).
+pub async fn answer(pool: &Pool, question: &Question) -> Result<Answer> {
     let node = &pool.config.node().node_id;
+    let turn = match pool.config.cluster {
+        Some(_) => Some(pool.rollout_turn(question).await?),
+        None => None,
+    };
     let active_leases = pool.store.active_leases_on(node).await?.len() as u64;
     let draining = pool.store.nodes().await?.iter().any(|n| n.id == *node && n.state == DRAINING);
-    Ok(Answer { active_leases, draining, may_restart: active_leases == 0 })
+    let (may_restart, wait) = match turn {
+        None => (active_leases == 0, None),
+        Some(Turn::Restart) => (true, None),
+        Some(Turn::Drain) => (false, None),
+        Some(Turn::Wait(why)) => (false, Some(why)),
+    };
+    Ok(Answer { active_leases, draining, may_restart, wait })
 }
 
 /// Listens on the question socket (mode `600`, the daemon account's) until `shutdown`. Each
@@ -285,25 +322,37 @@ pub fn listen(pool: Arc<Pool>, shutdown: CancellationToken) -> Result<()> {
     Ok(())
 }
 
-async fn reply(pool: &Pool, mut stream: tokio::net::UnixStream) -> Result<()> {
-    let answer = answer(pool).await?;
+async fn reply(pool: &Pool, stream: tokio::net::UnixStream) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut line = Vec::new();
+    let mut read = tokio::io::BufReader::new(read.take(MAX_ANSWER_BYTES));
+    tokio::time::timeout(Duration::from_secs(5), read.read_until(b'\n', &mut line)).await.context("timed out")??;
+    let question: Question = serde_json::from_slice(&line).context("not a question")?;
+    let answer = answer(pool, &question).await?;
     tracing::info!(
+        version = %question.version,
         active_leases = answer.active_leases,
         may_restart = answer.may_restart,
+        wait = answer.wait.as_deref().unwrap_or_default(),
         "the updater asked whether this node may restart"
     );
     let mut line = serde_json::to_vec(&answer)?;
     line.push(b'\n');
-    tokio::time::timeout(Duration::from_secs(5), stream.write_all(&line)).await.context("timed out")??;
+    tokio::time::timeout(Duration::from_secs(5), write.write_all(&line)).await.context("timed out")??;
     Ok(())
 }
 
-/// Asks the daemon on its question socket whether it may restart now.
-pub async fn ask(socket: &Path) -> Result<Answer> {
+/// Asks the daemon on its question socket whether it may restart now for `question`'s release.
+pub async fn ask(socket: &Path, question: &Question) -> Result<Answer> {
     tokio::time::timeout(ANSWER_TIMEOUT, async {
         let stream = tokio::net::UnixStream::connect(socket).await?;
+        let (read, mut write) = stream.into_split();
+        let mut line = serde_json::to_vec(question)?;
+        line.push(b'\n');
+        write.write_all(&line).await?;
+        write.shutdown().await?;
         let mut buf = Vec::new();
-        stream.take(MAX_ANSWER_BYTES).read_to_end(&mut buf).await?;
+        read.take(MAX_ANSWER_BYTES).read_to_end(&mut buf).await?;
         serde_json::from_slice::<Answer>(&buf).context("not an answer")
     })
     .await
@@ -502,46 +551,45 @@ pub async fn run(
     let version = release.version.clone();
     let m = &release.manifest;
     tracing::info!("release {version} ({}, commit {}) is signed with the release key", m.channel, m.commit);
+    let question = Question::of(&release);
 
     if !(m.channel == Channel::Stable || config.channel == Channel::Canary) {
-        return Ok(Outcome::Skipped(format!(
-            "release {version} is a {} release; this host follows {}",
-            m.channel, config.channel
-        )));
+        let why = format!("release {version} is a {} release; this host follows {}", m.channel, config.channel);
+        return Ok(skip(config, &question, why).await);
     }
     if version == *current {
         return Ok(Outcome::Current(version));
     }
     let updates_from = Version::parse(&m.updates_from)?;
     if *current < updates_from {
-        return Ok(Outcome::Skipped(format!(
-            "release {version} updates only from {updates_from} or later; this host runs {current}"
-        )));
+        let why = format!("release {version} updates only from {updates_from} or later; this host runs {current}");
+        return Ok(skip(config, &question, why).await);
     }
     let targets = targets(config, &release)?;
     let Some(dir) = InstallDir::open(&config.install_dir)? else {
         return Ok(Outcome::Deferred("another seiji updater is running".into()));
     };
     if let Some(reason) = dir.failed(&version)? {
-        return Ok(Outcome::Skipped(format!(
+        let why = format!(
             "release {version} failed on this host before ({reason}); delete {} to try it again",
             dir.failed_marker(&version).display()
-        )));
+        );
+        return Ok(skip(config, &question, why).await);
     }
     if let Some(reason) = unmet(&m.host, host).await? {
-        return Ok(Outcome::Skipped(format!("release {version}: {reason}")));
+        return Ok(skip(config, &question, format!("release {version}: {reason}")).await);
     }
     let hour = time::OffsetDateTime::now_utc().hour();
     if !config.window_hours.contains(&hour) {
         return Ok(Outcome::Deferred(format!("{hour}:00 UTC is outside windowHours")));
     }
-    if let Some(reason) = not_now(&config.question_socket).await {
+    if let Some(reason) = not_now(&config.question_socket, &question).await {
         return Ok(Outcome::Deferred(reason));
     }
 
     let staged = dir.stage(client, &version, &targets).await?;
     // The downloads take a while: ask again right before the restart.
-    if let Some(reason) = not_now(&config.question_socket).await {
+    if let Some(reason) = not_now(&config.question_socket, &question).await {
         let _ = fs::remove_dir_all(&staged);
         return Ok(Outcome::Deferred(reason));
     }
@@ -604,10 +652,11 @@ async fn unmet(requirements: &BTreeMap<String, String>, host: &dyn Host) -> Resu
     Ok(None)
 }
 
-/// Why the daemon may not restart now, or `None` when it may.
-async fn not_now(socket: &Path) -> Option<String> {
-    match ask(socket).await {
+/// Why the daemon may not restart now for `question`'s release, or `None` when it may.
+async fn not_now(socket: &Path, question: &Question) -> Option<String> {
+    match ask(socket, question).await {
         Ok(a) if a.may_restart => None,
+        Ok(Answer { wait: Some(why), .. }) => Some(format!("the cluster's rollout: {why}; not now")),
         Ok(a) => Some(format!(
             "the daemon has {} active lease(s){}; not now",
             a.active_leases,
@@ -615,6 +664,16 @@ async fn not_now(socket: &Path) -> Option<String> {
         )),
         Err(e) => Some(format!("no answer from the daemon on {}: {e:#}", socket.display())),
     }
+}
+
+/// Skips the release for `why`, and tells the daemon, so that a cluster's rollout does not wait
+/// for this host.
+async fn skip(config: &UpdaterConfig, question: &Question, why: String) -> Outcome {
+    let skipped = Question { skipped: Some(why.clone()), ..question.clone() };
+    if let Err(e) = ask(&config.question_socket, &skipped).await {
+        tracing::warn!("telling the daemon that this host skips the release: {e:#}");
+    }
+    Outcome::Skipped(why)
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, max: u64) -> Result<Vec<u8>> {

@@ -49,6 +49,8 @@ fn routes() -> Vec<(Method, &'static str, Option<Value>)> {
         (Method::DELETE, "/v1/admin/join-tokens/0123456789ab", None),
         (Method::POST, "/v1/admin/nodes/local/approve", None),
         (Method::DELETE, "/v1/admin/nodes/local", None),
+        (Method::GET, "/v1/admin/rollouts", None),
+        (Method::POST, "/v1/admin/rollouts/1.1.0/pause", None),
     ]
 }
 
@@ -352,4 +354,50 @@ async fn the_remote_cli_makes_join_tokens_and_approves_and_removes_nodes() {
     assert_eq!(store.revoked_certs().await.unwrap()[0].serial, "5e71a1");
     let err = remote(&env, &alice, &["cluster", "approve", "mac-p"]).await.unwrap_err();
     assert!(err.contains("node mac-p is removed, not pending"), "{err}");
+}
+
+#[tokio::test]
+async fn the_remote_cli_approves_pauses_resumes_and_aborts_a_rollout() {
+    let (env, alice, bob) = admin_env().await;
+    let out = remote(&env, &alice, &["cluster", "update", "status"]).await.unwrap();
+    assert!(out.starts_with("no rollout yet"), "{out}");
+    // A rollout as the first node whose updater found release 1.1.0 inserts it.
+    let order = ["mac-a".to_string(), "mac-b".to_string()];
+    let new = seiji::rollout::NewRollout {
+        version: "1.1.0",
+        commit: "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+        state: seiji::rollout::WAITING_APPROVAL,
+        order: &order,
+        canaries: 1,
+        soak_seconds: 1800,
+        drain_seconds: 3600,
+        health_seconds: 300,
+        schema: seiji::release::Schema::current(),
+        at: seiji::store::now(),
+    };
+    assert!(env.pool.store.insert_rollout(&new).await.unwrap());
+    let state = || async { env.pool.store.rollouts().await.unwrap()[0].state.clone() };
+
+    let (status, refused) = api(&env, &bob, Method::POST, "/v1/admin/rollouts/1.1.0/abort", None).await;
+    assert_eq!((status, refused["error"].as_str()), (403, Some("admin access required")));
+    let (status, listed) = api(&env, &alice, Method::GET, "/v1/admin/rollouts", None).await;
+    assert_eq!((status, listed["rollouts"][0]["order"].clone()), (200, json!(["mac-a", "mac-b"])));
+    let out = remote(&env, &alice, &["cluster", "update", "status"]).await.unwrap();
+    assert!(out.starts_with("1.1.0 waiting_approval, next: mac-a (1 of 2) (commit 9f8e7d6c5b)"), "{out}");
+
+    for (verb, after) in [("approve", "running"), ("pause", "paused"), ("resume", "running"), ("abort", "aborted")] {
+        let out = remote(&env, &alice, &["cluster", "update", verb, "1.1.0"]).await.unwrap();
+        assert!(out.starts_with("rollout of 1.1.0 "), "{verb}: {out}");
+        assert_eq!(state().await, after, "{verb}");
+    }
+    let reason = env.pool.store.rollouts().await.unwrap()[0].reason.clone();
+    assert_eq!(reason.as_deref(), Some("aborted by alice"));
+    let err = remote(&env, &alice, &["cluster", "update", "resume", "1.1.0"]).await.unwrap_err();
+    assert!(err.contains("the rollout of 1.1.0 is aborted; resume takes a rollout that is paused"), "{err}");
+    let (status, _) = api(&env, &alice, Method::POST, "/v1/admin/rollouts/1.1.0/resume", None).await;
+    assert_eq!(status, 409);
+    let (status, _) = api(&env, &alice, Method::POST, "/v1/admin/rollouts/9.9.9/pause", None).await;
+    assert_eq!(status, 404);
+    let (status, _) = api(&env, &alice, Method::POST, "/v1/admin/rollouts/1.1.0/skip", None).await;
+    assert_eq!(status, 404);
 }

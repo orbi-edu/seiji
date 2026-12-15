@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod node_api;
 pub mod pool;
 pub mod release;
+pub mod rollout;
 pub mod routing;
 pub mod runs;
 #[cfg(target_os = "macos")]

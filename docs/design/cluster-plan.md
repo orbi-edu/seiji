@@ -72,7 +72,7 @@
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | done | #57 | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
-| R4 | not started | | |
+| R4 | done | | Schema 8: `rollout`. `src/rollout.rs` (`Pool::rollout_turn`, `Pool::rollout_job`); the updater now asks with a `Question` (version, commit, schema, `skipped`); `cluster.updates`; `seiji cluster update status\|approve\|pause\|resume\|abort` (local and `--remote`); see [R4 notes](#r4-cluster-rollout) |
 | I1–I5 | not started | | each needs approval before it runs |
 
 ## Milestones
@@ -130,7 +130,7 @@ redoing a step.
 | Third vote | a control node; it runs anywhere (the first one runs in Kubernetes) | a second control node in another failure domain |
 | Node network | Cloudflare Mesh; Tailscale and LAN are built and tested too | the operator picks Tailscale |
 | Update mode | `approve`: a person starts each rollout | the first releases went through without trouble; then `auto` |
-| Canary | the node with the fewest users | the cluster grows |
+| Canary | the node with the fewest active leases when the rollout starts (`cluster.updates.canary` empty) | the cluster grows |
 | Isolation on Linux | `shared` first | a second team uses Android |
 | Builds and evidence | on the node's disk until C10 | the bucket exists (I5) |
 | Versions | one version for the binary, the plugin and the release tag (`vX.Y.Z`) | never |
@@ -1049,6 +1049,52 @@ milestone graph, C6 is done when both are.
   two at once, with no lease ended; a failing canary pauses it; a node that dies on its turn
   pauses it.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - Changed from the design: **the root updater finds the release, not the daemon.** It
+    already fetches and verifies every 15 minutes, so the daemon needs no manifest URL, key or
+    channel. The socket now carries a question: the updater writes one JSON line,
+    `updater::Question { version, commit, schema, skipped }` from the verified manifest, then
+    reads `Answer { active_leases, draining, may_restart, wait }`. `updater::ask(socket,
+    &question)`; `updater::answer(pool, &question)` is the seam the tests call. A skip (channel,
+    `updates_from`, failed marker, host requirements) is told too (`skipped: Some(why)`), and
+    pauses a running rollout at that node's place (`Store::skip_turn`). security.md has the new
+    protocol. The first R4 release is rolled out by pre-R4 updaters, which ask nothing.
+  - Policy: `cluster.updates` (`mode` `approve`|`auto`, `canary`, `soakMinutes` 30,
+    `drainMaxMinutes` 60, `healthSeconds` 300) in `seiji.json`, not a `settings` table yet. The
+    inserting node writes `soak_seconds`, `drain_seconds`, `health_seconds` and `canaries` into
+    the row, so every node follows one policy. The window stays `windowHours` of `updater.json`.
+  - Schema 8 (`MIGRATIONS[7]`): `rollout` with `commit_sha`, `canaries`, the three durations,
+    `drained`, `asked_at`, `restart_at`, `healthy_at`, `created_at` beyond the design's columns
+    (cluster.md has the table). JSON1 (`json_extract`, `json_insert '$[#]'`, `json_each`,
+    `json_array_length`) runs on both backends. `tests/store.rs` now drops `rollout` for the
+    "newest migration" test: a later migration moves it again.
+  - Store writes (all conditional, all `execute_idempotent`): `insert_rollout` (schema range in
+    the `WHERE`; aborts other unfinished rows but the newest by `created_at`), `join_rollout`
+    (appends a late node; `done` runs again), `take_turn` (refresh or take, at the position,
+    only while no row has `current`, and drain, in one transaction), `restart_turn` (no active
+    lease, in SQL), `turn_healthy` (the node's heartbeat has `commit_sha`, then undrain if
+    `drained`), `pass_turn` (after the soak of a canary), `release_turn` and `fail_turn`
+    (`end_turn`), `pass_position` (a node that runs the release already), `skip_removed`,
+    `pause_held_turns`, `set_rollout_state` (admin).
+  - Decisions: the drain timeout lets the turn wait (cluster.md): a node keeps its turn and
+    drains while its updater asks (`asked_at`); only `drainMaxMinutes + healthSeconds` without an
+    ask pauses it. `healthSeconds` counts from `restart_at`. A turn held too long is cleared (and
+    undrained), the position stays: resume gives that node its turn again. A node back on the
+    old commit is detected by the daemon: `current = me`, `restart_at` set, another commit, and
+    this process never took the turn (`Pool::rollout_held`, in memory). A restart during the
+    drain (before `restart_at`) keeps the turn. Pause and abort do not clear a turn whose
+    restart is under way; the node lets go when it is back, or `pause_held_turns` does.
+  - `Pool::commit` replaces `crate::COMMIT` in the heartbeat; `Pool::with_commit` is the test
+    seam. The harness's `Node` has `stop`; `Nodes::stop(i)` and `Nodes::restart(i, commit)`.
+    `tests/rollout.rs` runs nodes with `"nodeApi": null` (a restart rebinds no port) and calls
+    `rollout_job` itself; CI's rqlite pass runs `--test rollout`.
+  - Not built: the design's fuller health self-check (preferences table, `axe`, `seiji-sim`,
+    peers, S3, a doctor boot); health is the heartbeat with the release's commit. The 30 s
+    question: the updater still runs every 15 minutes, so a rollout of N nodes takes at least N
+    updater runs. rqlite voters' own updates (design, Releases) are not coordinated. A release
+    on another channel than some nodes' pauses at those nodes: keep one channel per cluster.
+  - **K2/C6b:** a node's `cluster.updates` should be the same on every node; `node join` can
+    copy the control node's. **C10/S3, later migrations:** renumber after schema 8 as usual.
 
 ## Infrastructure
 

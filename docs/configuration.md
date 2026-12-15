@@ -415,6 +415,12 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 | `cluster.enrollment.caCertFile` | path | required in `enrollment` | The enrollment CA's certificate (`enrollment-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). Read at each signing, so a replaced file takes effect without a restart. |
 | `cluster.enrollment.caKeyFile` | path | required in `enrollment` | The enrollment CA's private key (`enrollment-ca-key.pem`). Readable only by the daemon account: whoever reads it can add nodes. |
 | `cluster.enrollment.url` | string | `https://<first advertise host>:<listen port>` | The enrollment URL that join commands name. Its host must be one of this node's certificate names: `cluster.nodeId` or a host of `cluster.advertise`. Set it when hosts reach the endpoint through another port, for example a Kubernetes Service. |
+| `cluster.updates` | object | the defaults below | How a new release [rolls out](concepts.md#rollouts) over the cluster. The node whose updater finds a release first writes these values into its rollout, and every node follows the rollout's values: set the same ones on every node. |
+| `cluster.updates.mode` | `"approve"` or `"auto"` | `"approve"` | `approve`: a new rollout waits for [`seiji cluster update approve`](cli.md#seiji-cluster-update). `auto`: it starts at once. |
+| `cluster.updates.canary` | list of node ids | `[]` | The nodes that update first, in this order; ids not in the cluster are left out. Empty: the node with the fewest active leases goes first and is the one canary. The other nodes follow by fewest active leases, then id. |
+| `cluster.updates.soakMinutes` | integer | `30` | How long a canary runs the new release, healthy and taking leases, before the next node's turn. Other nodes pass the turn on as soon as they are healthy. `0` for no soak. |
+| `cluster.updates.drainMaxMinutes` | integer | `60` | With `healthSeconds`: how long the node in turn may go without its updater asking before any node pauses the rollout (its updater stopped, or the node is gone). An update never ends a lease: while its updater asks, a node keeps its turn and drains until its last lease ends, however long that takes. Above 0. |
+| `cluster.updates.healthSeconds` | integer | `300` | How long a node has, from the moment it was told it may restart, to heartbeat with the release's commit. After that any node pauses the rollout. Keep it at least the updater's `healthTimeoutSeconds`. Above 0. |
 
 ```json
 "cluster": {
@@ -649,9 +655,9 @@ sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seij
 | `simBin` | absolute path or `null` | `"/usr/local/bin/seiji-sim"` on macOS, `null` on Linux | Where `seiji-sim` is installed; `null` installs no `seiji-sim`. It must match `viewer.simBin` of `seiji.json`. |
 | `keepVersions` | integer, at least 2 | `3` | How many versions stay in `installDir`, the installed one included. The updater removes the older ones after an install. |
 | `healthTimeoutSeconds` | integer > 0 | `300` | How long a new release has to pass the health check after the restart. |
-| `windowHours` | list of integers, 0 to 23 | every hour | The UTC hours in which the updater may restart the daemon, for example `[2, 3, 4]`. |
+| `windowHours` | list of integers, 0 to 23 | every hour | The UTC hours in which the updater may restart the daemon, for example `[2, 3, 4]`. In a cluster it asks the daemon only in these hours, so a node takes its [rollout](concepts.md#rollouts) turn only in them. |
 | `allowDowngrade` | boolean | `false` | Take a signed release older than the running version. A rollback never needs it. |
-| `questionSocket` | absolute path | `"/usr/local/var/seiji/run/update.sock"` | The daemon's question socket, `<dataDir>/run/update.sock` of `seiji.json`. |
+| `questionSocket` | absolute path | `"/usr/local/var/seiji/run/update.sock"` | The daemon's question socket, `<dataDir>/run/update.sock` of `seiji.json`. The updater asks it about the verified release; in a cluster the daemon answers from the release's rollout. |
 | `healthUrl` | `http://` URL on loopback | `"http://127.0.0.1:4780/healthz"` | The daemon's `/healthz`, on `127.0.0.1`, `[::1]` or `localhost`. Match `listen.port`. |
 | `restartCommand` | list of strings | `["/bin/launchctl", "kickstart", "-k", "system/dev.seiji.daemon"]` on macOS, `["/usr/bin/systemctl", "restart", "seiji"]` on Linux | Restarts the daemon: the program, by absolute path, and its arguments. No shell runs it. |
 | `axeBin` | absolute path | `"/opt/homebrew/bin/axe"` | AXe, for the `axe` host requirement on macOS. Match `axe.bin` of `seiji.json`. |

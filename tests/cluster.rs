@@ -616,6 +616,12 @@ fn the_cluster_section_is_checked() {
     let mut api = files.clone();
     api["port"] = json!(4781);
     assert!(parse(json!({ "nodeId": "a", "nodeApi": api })).unwrap_err().contains("unknown field"));
+    let updates = |u: Value| parse(json!({ "nodeId": "a", "updates": u }));
+    assert_eq!(updates(json!({ "mode": "auto", "canary": ["mac-b"], "soakMinutes": 0 })), Ok(()));
+    assert!(updates(json!({ "mode": "now" })).unwrap_err().contains("unknown variant"));
+    assert!(updates(json!({ "canary": ["Mac B"] })).unwrap_err().contains("cluster.updates.canary"));
+    assert!(updates(json!({ "healthSeconds": 0 })).unwrap_err().contains("cluster.updates.healthSeconds"));
+    assert!(updates(json!({ "window": [2] })).unwrap_err().contains("unknown field"));
 }
 
 // ---- lost nodes and the cluster jobs ----

@@ -666,7 +666,8 @@ sudo install -m 644 deploy/seiji-updater.service deploy/seiji-updater.timer /etc
 
 - **Versions.** Each installed version stays in `/usr/local/libexec/seiji/<version>/`; the newest three are kept (`keepVersions`).
 - **Rollback.** When the new version does not pass its health check within 300 s (`healthTimeoutSeconds`), the updater puts the previous version back, restarts the daemon and writes the reason to `/usr/local/libexec/seiji/failed/<version>`. It does not try that release again; delete the file to let it.
-- **Leases.** The updater asks the daemon before the download and again right before the restart. A lease that starts in the seconds between the last answer and the restart ends with `server_shutdown`.
+- **Leases.** The updater asks the daemon before the download and again right before the restart. On a single host, a lease that starts in the seconds between the last answer and the restart ends with `server_shutdown`. A node of a cluster drains before it says yes, so no lease starts then.
+- **In a cluster.** Every node's updater runs as here; the nodes take the release one at a time, canaries first, in a [rollout](concepts.md#rollouts). With `cluster.updates.mode` `approve` (the default) start each rollout with `seiji cluster update approve <version>`; follow it with `seiji cluster update status`.
 - **Host requirements.** A release that needs a newer macOS, Xcode or AXe is skipped with the reason in the log. The updater installs none of them.
 - **Turn it off:** `sudo launchctl bootout system/dev.seiji.updater` (`sudo systemctl disable --now seiji-updater.timer` on Linux).
 
