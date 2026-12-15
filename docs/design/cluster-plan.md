@@ -9,7 +9,7 @@
 |---|---|---|
 | M1. Foundation | C1, C2, L1, R1 | One host as today, on async and single-request writes; Seiji builds on Linux; releases carry binaries |
 | M2. Replicated store | C3, C4, K1 | The state lives in rqlite; nodes publish what they run against a model catalog; a control node image exists |
-| M3. Join | C5, C6, K2, I2 | The control node runs in Kubernetes; a host joins with `seiji node join` over Mesh, a tailnet or a LAN |
+| M3. Join | C5, C6, K2, I2 | A cluster starts with `seiji cluster init`; the control node runs on a plain host, in a container or in Kubernetes (yours: Kubernetes); a host joins with `seiji node join` over Mesh, a tailnet or a LAN |
 | M4. Two device nodes | C7, I1, I3 | The Mac and the Linux Android host serve one URL; leases land on the node that can run them |
 | M5. Failover and cut over | C8, C9, I4 | A lost node costs only its leases; the coordinator moves without ending any; production runs as a cluster |
 | M6. Operations | C10, C11, R2, R3, R4, K3, I5 | S3, remote admin, signed updates rolled out node by node, backups |
@@ -41,7 +41,7 @@ flowchart LR
   C2 --> C3 & C4
   L1 --> K1 & I1
   C4 --> C5
-  C3 & K1 --> K2
+  C3 & K1 & C6 --> K2
   C6 --> I2 & C7
   C7 --> C8
   I2 & I3 --> I4
@@ -54,7 +54,7 @@ Until you choose otherwise, the plan uses these defaults. Each can change withou
 
 | Decision | Default | Changes when |
 |---|---|---|
-| Third vote | the control node in Kubernetes (decided) | a second control node in another cluster |
+| Third vote | a control node; it runs anywhere, and yours runs in your Kubernetes cluster (decided) | a second control node in another failure domain |
 | Node network | Cloudflare Mesh, since people are already on WARP; Tailscale and LAN are built and tested too | you pick Tailscale for the first cluster |
 | Update mode | `approve`: a person starts each rollout | the first releases went through without trouble; then `auto` |
 | Canary | the node with the fewest users | the cluster grows |
@@ -116,19 +116,22 @@ handshake.
 - Done: a node refuses a client without a certificate, one from another CA, one on the deny list,
   and a node API version it does not know.
 
-### C6. Joining: tokens, `seiji node join`, renewal
+### C6. Starting and joining: `cluster init`, tokens, `node join`, renewal
 
-On the control node: `seiji cluster token create` (role, voter or replica, labels, lifetime, uses,
+`sudo seiji cluster init --role control|device` starts a cluster on its first node (root and
+enrollment CA, `rqlited` as the only voter, config, services, the first admin token). On the
+control node: `seiji cluster token create` (role, voter or replica, labels, lifetime, uses,
 approval), the enrollment endpoint, certificate signing and renewal, `approve`, `remove`. On the
 host: `sudo seiji node join` (key pair, host facts, address discovery for Tailscale, Mesh and LAN,
 reachability check of the control node and every peer, files and config, launchd or systemd
 services, tenant accounts, `rqlited -join`, first heartbeat, `seiji doctor --cluster`) and
-`sudo seiji node leave`. The [security.md](../security.md) review for a new root command.
+`sudo seiji node leave`. The [security.md](../security.md) review for the new root commands.
 
 - Needs: C5.
-- Done: in a test, a second node joins a running one with a token and the CA hash; a wrong hash,
-  an expired token and a used token are refused; `remove` cuts the node off at its next handshake;
-  a certificate renews before it expires. On a real host, the join takes one command.
+- Done: in a test, a cluster starts with `init` and a second node joins it with a token and the
+  CA hash; a wrong hash, an expired token and a used token are refused; `remove` cuts the node
+  off at its next handshake; a certificate renews before it expires. On a real host, starting and
+  joining take one command each.
 
 ### C7. Placement and routing
 
@@ -203,22 +206,29 @@ a CI job builds and tests on Linux (Android and core tests).
 
 ### K1. Container image
 
-A multi-arch Linux image with `seiji` (role `control`) and a pinned `rqlited`, built by the release
-workflow and signed. Runs as a non-root user with a read-only root filesystem.
+A multi-arch Linux image with `seiji` and a pinned `rqlited`, built by the release workflow and
+signed. Runs as a non-root user with a read-only root filesystem. Its first start on an empty
+volume runs `seiji cluster init`, with the CAs given as secrets.
 
 - Needs: L1.
 - Done: the image starts, answers `/healthz`, and joins a test rqlite cluster as a voter.
 
-### K2. Kubernetes manifests
+### K2. Control node packaging
 
-`deploy/k8s/`: the StatefulSet (one replica), the PersistentVolumeClaim, the Service, the
-PodDisruptionBudget, a NetworkPolicy that admits only the node network and the connector, and the
-Secret references. Overlays for the three node networks: the Tailscale operator annotation, a
-cloudflared route for Mesh, an internal load balancer for a LAN or peered VPC.
+Three ways to run the control node, all tested:
 
-- Needs: K1, C3.
-- Done: on a local Kubernetes (kind) in CI, the control node starts, a rescheduled pod keeps its
-  Raft identity, and a node outside the cluster joins it.
+- **Plain host:** `seiji cluster init --role control` installs the systemd unit (Linux) or the
+  launchd job (macOS) and `rqlited`.
+- **Container:** a `compose.yaml` example with one volume.
+- **Kubernetes:** `deploy/k8s/`: the StatefulSet (one replica), the PersistentVolumeClaim, the
+  Service, the PodDisruptionBudget, a NetworkPolicy that admits only the node network and the
+  connector, and the Secret references. Overlays for the three node networks: the Tailscale
+  operator annotation, a cloudflared route for Mesh, an internal load balancer for a LAN or a
+  peered VPC.
+
+- Needs: K1, C3, C6.
+- Done: in CI, a control node starts each way (a Linux runner, Docker, kind); in kind, a
+  rescheduled pod keeps its Raft identity; a node outside joins it.
 
 ### K3. Backups
 
@@ -261,7 +271,8 @@ the window. Needs the [security.md](../security.md) review for a new root subcom
 ### R4. Cluster rollout
 
 The coordinator's rollout: policy, drain, one device node at a time, health gate, pause and
-resume. The control node follows its image through the Kubernetes tooling.
+resume. A control node on a plain host takes the same path; one in a container or in Kubernetes
+follows its image through that deployment tooling.
 
 - Needs: R3 and C9.
 - Done: on a three-node test cluster, a release reaches every node in turn with no lease ended,

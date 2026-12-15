@@ -71,7 +71,7 @@ Non-goals:
 | **Worker** | The role of a node toward its own devices: it creates, drives and deletes them, and holds their op locks, viewer sessions and tunnels. |
 | **Coordinator** | The one node that runs the cluster-wide jobs: detecting lost nodes, retention, schema migrations. It is elected; see [The coordinator](#the-coordinator). |
 | **Voter** | A node whose replica votes in the consensus. The cluster can write while more than half of its voters are up. |
-| **Control node** | A node with no devices: a voter, the preferred coordinator, the enrollment service and a public entry. It runs in Kubernetes; see [The control node](#the-control-node). |
+| **Control node** | A node with no devices: a voter, the preferred coordinator, the enrollment service and a public entry. It runs on any small Linux or macOS host, in a container, or in Kubernetes; see [The control node](#the-control-node). |
 | **Device node** | A node that runs devices (iOS on a Mac, Android on Linux). |
 | **Home node** | The node that runs a lease's device. It is recorded in the lease. |
 | **Term** | A number that grows each time a node becomes coordinator. A write from an older term is refused (fencing). |
@@ -91,7 +91,7 @@ flowchart TB
     shared["shared hostname:<br/>a connector on every node"]
     nodehost["one hostname per device node<br/>(viewer, forward)"]
   end
-  subgraph k8s["Kubernetes"]
+  subgraph k8s["Anywhere: a VM, a container, Kubernetes"]
     ctl["control node:<br/>seiji (no devices), rqlite voter,<br/>enrollment, connector"]
   end
   subgraph net["Node network: Cloudflare Mesh, tailnet or LAN (mutual TLS on top)"]
@@ -162,7 +162,7 @@ cut off from the rest.
 So the first cluster (one Mac and one Android host) needs a third vote: the **control node**, in
 another failure domain ([The control node](#the-control-node)). Without it, two voters are worse
 than one: either node going down stops admission everywhere. The control node holds one vote,
-never more: a Kubernetes cluster that held the majority would decide alone for every host.
+never more: one place that held the majority would decide alone for every host.
 
 Raft commits a write after a round trip to a majority. With voters on different continents, each
 write costs about one inter-site round trip (100–150 ms). Seiji writes on admission, on boot, at
@@ -425,7 +425,9 @@ stateDiagram-v2
 ## The control node
 
 The control node is a node with role `control`: `seiji serve` with no platforms and no capacity,
-next to an rqlite voter. It runs in Kubernetes.
+next to an rqlite voter. It is the same binary as every other node, so it runs wherever a Linux or
+macOS process runs. It is recommended, not required: a cluster of three or more device nodes in
+different failure domains has its votes already, and any of its nodes can coordinate and enroll.
 
 | Job | Why there |
 |---|---|
@@ -436,33 +438,50 @@ next to an rqlite voter. It runs in Kubernetes.
 | Admin API | `seiji cluster …` and `seiji user …` from an admin's machine, with an admin token, instead of SSH to a host. |
 | Backups | An rqlite backup to S3 every hour (any replica can serve it). |
 
-### In Kubernetes
+### Starting a cluster
 
-```text
-StatefulSet seiji-control (replicas: 1)
-  container rqlited    voter, node id "control", data on a PersistentVolumeClaim
-  container seiji      seiji serve, role control
-  container cloudflared (or the cluster's own connector Deployment)
-Service seiji-control  Raft, rqlite HTTP, node API: exposed on the node network only
-Secret                 the enrollment CA key, the node certificate (from the secrets manager)
-PodDisruptionBudget    minAvailable 1
+The first node starts the cluster; every other node joins it.
+
+```sh
+sudo seiji cluster init --role control --network auto
+# makes the root CA (written once, for the operator to take offline) and the enrollment CA,
+# starts rqlited as the only voter, writes the config, installs the services,
+# and prints the first admin token, once.
 ```
 
-- **One replica, one vote.** More replicas in the same Kubernetes cluster would put the majority in
-  one place. Two control nodes in two different clusters are possible later.
-- **A stable address.** rqlite advertises a name that does not change when the pod moves
-  (`-raft-adv-addr`): the tailnet name, an internal DNS name of the Service, or a private route.
-  The PersistentVolumeClaim keeps its Raft identity.
-- **On the node network:**
-  - Tailscale: the Tailscale Kubernetes operator puts the Service on the tailnet with a fixed name.
-  - Cloudflare: a cloudflared connector in the cluster routes the Service's private address; the
-    device nodes reach it as Mesh participants.
-  - LAN or a peered VPC: an internal load balancer.
-- **Updates** come from the release's container image (multi-arch, signed), through the cluster's
-  own deployment tooling, not the root updater. The same two-version rule applies.
-- **The CA.** The root CA stays offline with the operator. The control node holds an intermediate
-  enrollment CA in a Kubernetes Secret fed from the secrets manager. Nodes trust the root, so the
-  intermediate can be replaced.
+An existing single host becomes a cluster the same way: `seiji cluster init --role device` on it,
+then `seiji cluster import` loads its `seiji.db`. Its leases keep their place, under its node id.
+
+In a container or in Kubernetes, the first start with an empty data volume runs the same init,
+with the root CA's certificate and the enrollment CA given as secrets instead of made on the spot.
+
+### Where it runs
+
+| Packaging | How | Fits |
+|---|---|---|
+| A plain host | `seiji cluster init --role control` installs a systemd unit on Linux or a launchd job on macOS, with `rqlited` beside it | a small VM, an always-on box in the office |
+| A container | the release's image (`seiji` and a pinned `rqlited`), one volume for the rqlite data | Docker or Podman on any host |
+| Kubernetes | `deploy/k8s/`: a StatefulSet of one replica, a PersistentVolumeClaim, a Service, a PodDisruptionBudget, a NetworkPolicy | a cluster you already run |
+
+Whatever the packaging:
+
+- **One process, one vote.** Two control nodes in the same place (two pods of one Kubernetes
+  cluster, two VMs on one host) would put two votes in one failure domain. A second control node
+  belongs somewhere else.
+- **A stable address.** rqlite advertises a name that does not change when the process moves
+  (`-raft-adv-addr`), and the data volume keeps its Raft identity: a tailnet name, an internal DNS
+  name, or a fixed LAN address.
+- **On the node network:** a plain host or a container joins it as any node does (Tailscale, the
+  Cloudflare One Client, the LAN). In Kubernetes: the Tailscale operator puts the Service on the
+  tailnet with a fixed name; or a cloudflared connector in the cluster routes the Service's
+  private address for Mesh participants; or an internal load balancer serves a LAN or a peered
+  VPC.
+- **Updates.** A plain host uses the root updater ([Updates](#updates)). A container or Kubernetes
+  takes the release's image (multi-arch, signed) through its own deployment tooling. The same
+  two-version rule applies.
+- **The CA.** The root CA stays offline with the operator. The control node holds the enrollment
+  CA: a root-only file on a plain host, a secret in a container or in Kubernetes, ideally fed from
+  a secrets manager. Nodes trust the root, so the enrollment CA can be replaced.
 - **If it is down:** device nodes keep their leases, the cluster keeps writing while the other
   voters are a majority (three voters: both device nodes up), another node coordinates, and no
   host can join until it is back.
@@ -550,7 +569,7 @@ Gateway network policies, lowest precedence number first, above any default deny
 ### Tailscale
 
 Each node joins with a tagged auth key (`tag:seiji-node`); the control node through the Tailscale
-Kubernetes operator. ACLs allow `tag:seiji-node` to `tag:seiji-node` on the Raft, rqlite and node API
+Kubernetes operator when it runs there. ACLs allow `tag:seiji-node` to `tag:seiji-node` on the Raft, rqlite and node API
 ports, and a people group to the viewer UDP ports.
 
 ### LAN
@@ -594,7 +613,8 @@ What changes against [security.md](../security.md):
   stored hashed and shown once. The enrollment CA can be replaced without touching the nodes,
   and a removed node's certificate goes on a deny list at once.
 - **The control node holds the enrollment CA.** Whoever controls it can add nodes, so its
-  Kubernetes Secret, namespace and service account are as sensitive as a node's root account.
+  enrollment CA file or secret, and the account or namespace that can read it, are as sensitive
+  as a node's root account.
 - **S3 objects are private**, written and read only by nodes.
 - **Only a root updater replaces the binary**, and only with a manifest signed by the pinned key,
   never with an older version unless root allows it ([Updates](#updates)).
