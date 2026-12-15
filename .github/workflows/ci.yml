@@ -30,9 +30,9 @@ jobs:
         run: cargo test --locked
 
   linux:
-    # Linux builds the Android path: the simulators' preferences table is left out, and the root
-    # helpers refuse to run until they have a Linux implementation. It also runs the store on
-    # rqlite, with the rqlited version and checksum that the Dockerfile pins.
+    # Linux builds the Android path (the simulators' preferences table is left out), tests the root
+    # helpers as root (the runner has passwordless sudo), and runs the store on rqlite, with the
+    # rqlited version and checksum that the Dockerfile pins.
     runs-on: ubuntu-latest
     env:
       RQLITE_VERSION: 10.10.2
@@ -58,3 +58,5 @@ jobs:
         run: cargo test --locked
       - name: Test on rqlite
         run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test runs
+      - name: Root helpers
+        run: cargo build --locked --bin seiji && sudo scripts/ci-linux-root.sh target/debug/seiji

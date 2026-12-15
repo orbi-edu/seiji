@@ -66,7 +66,7 @@ flowchart LR
 | User → user (in Seiji) | Every lease operation checks that the lease belongs to the caller ("no active lease ... for you"). A build is found by id and owner together ("no uploaded app ..."). A run is found by id and owner together (`no run "r_..." for you`, HTTP `404` on the downloads). |
 | Daemon → root | sudoers allows `seiji` to run only `seiji exec-as *` and `seiji kill-as *`, with `-n` and `env_reset`. The helpers never read the config. They refuse every account that is not a valid tenant account. |
 | Root → tenant | `exec-drop` drops to the tenant account and checks that the drop stuck. The pidfile is written as the tenant account. `kill-as` signals as the tenant account. |
-| Tenant → tenant | `os_user` only: separate macOS accounts, homes with mode `700`, separate CoreSimulator device sets, separate process ownership. This does not cover the shared adb server or the loopback ports of other devices. |
+| Tenant → tenant | `os_user` only: separate OS accounts, homes with mode `700`, separate CoreSimulator device sets (macOS), separate process ownership. This does not cover the shared adb server or the loopback ports of other devices. |
 | Tenant → daemon data | Builds, flows, typed text and push payloads reach the tenant account as a file descriptor on stdin. A tenant account never needs to read `<dataDir>/apps`. Run files travel the other way: Seiji reads them with `cat` as the tenant account, cleans their paths and bounds their size (see [Recorded runs and evidence](#recorded-runs-and-evidence)). |
 | Daemon → internet | Build downloads accept only `https`, for the URL and every redirect (at most 5), with a 600 s timeout. The host is not restricted. The cheat sheet comes from one fixed `https` URL. |
 
@@ -100,16 +100,37 @@ The root helpers are `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`. The
 |---|---|
 | They never read the config. | The daemon account can write its own data, and maybe the config. Root must not trust anything that the daemon controls about who counts as a tenant. |
 | The tenant group is fixed: `seiji-tenants`. It is not configurable. | Same reason. Only an admin can change group membership. |
-| The target account must exist, have uid 501 or higher, be in `seiji-tenants`, and not be in the admin group (gid 80). `exec-as` and `exec-drop` both check. | The daemon can never become root, a system account or an admin. |
+| The target account must exist, have uid 501 or higher (1000 on Linux), be in `seiji-tenants`, and not be in an admin group: `admin` (gid 80) on macOS; `sudo`, `wheel`, `adm` and the root group (gid 0) on Linux. `exec-as` and `exec-drop` both check. | The daemon can never become root, a system account or an admin. |
 | They require an effective uid of 0 ("must run as root (through sudo)"). | They run only through sudo. |
 | `exec-drop` clears the environment. It sets `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, and then each `--env KEY=VALUE`. | No root or daemon environment reaches the tenant process unless the daemon names it. |
 | After `initgroups`, `setgid` and `setuid`, `setuid(0)` must fail and the effective uid and gid must be the tenant's. Otherwise: "privilege drop did not stick". `exec-drop` and `kill-as` use the same drop. | A partial drop never runs a program or sends a signal. |
 | `exec-drop` changes to the working directory (`--cwd`, or the home) after the drop. | The daemon chooses the path. The kernel checks it against the tenant's rights, not root's. |
 | The pidfile is written after the drop, as the tenant account, with mode `0644`. Then the umask becomes `077`. | The daemon chooses the path. Root writing it would let the daemon overwrite any file. The program's own files stay private to the tenant account. |
 | `kill-as` refuses a pgid of 1 or less, drops to the tenant account, then calls `killpg`. | The kernel lets it reach only that account's processes. |
-| The binary is owned by root and not writable by `seiji` (`install -o root -g wheel -m 755`). `isolation.helper` names the same path as sudoers. | sudoers runs this file as root. If `seiji` could replace it, `seiji` would be root. |
+| The binary is owned by root and not writable by `seiji` (`install -o root -g wheel -m 755`; `-g root` on Linux). `isolation.helper` names the same path as sudoers. | sudoers runs this file as root. If `seiji` could replace it, `seiji` would be root. |
 
-`seiji tenant provision` is the exception: an admin runs it with sudo, and it reads the config for `isolation.userPrefix`. It accepts only names of `[A-Za-z0-9_-]`. It creates the group if needed. For a new name, it creates the account with `dscl`: the shell `/usr/bin/false`, the uid one above the highest existing uid (at least 600), primary group 20, and the home `/Users/<account>`, and adds it to `seiji-tenants`. For both new and existing tenants, it disables authentication with `AuthenticationAuthority ;DisabledUser;`, hides the account and sets the home to mode `700`. It does not write the protected `Password` attribute, which current macOS rejects with `eDSPermissionError`. It refuses an existing account that is not already a tenant account ("already exists and is not a Seiji tenant account; refusing to change it"), so it never takes over a person's account.
+`seiji tenant provision` is the exception: an admin runs it with sudo, and it reads the config for `isolation.userPrefix`. It accepts only names of `[A-Za-z0-9_-]` that do not start with `-`, so a name never reads as an option of the account tools. It creates the group if needed. On macOS, for a new name, it creates the account with `dscl`: the shell `/usr/bin/false`, the uid one above the highest existing uid (at least 600), primary group 20, and the home `/Users/<account>`, and adds it to `seiji-tenants`. For both new and existing tenants, it disables authentication with `AuthenticationAuthority ;DisabledUser;`, hides the account and sets the home to mode `700`. It does not write the protected `Password` attribute, which current macOS rejects with `eDSPermissionError`. On Linux, see [The Linux root helpers](#the-linux-root-helpers). It refuses an existing account that is not already a tenant account ("already exists and is not a Seiji tenant account; refusing to change it"), so it never takes over a person's account.
+
+### The Linux root helpers
+
+Linux has the same three helpers, the same sudoers file and the same binary path. The code in `src/tenant.rs` is shared: one function (`check_tenant`) holds the tenant rules for both systems, and one function (`drop_to`) does the drop. Unit tests cover the rules without root, and `scripts/ci-linux-root.sh` runs the helpers as root in the Linux CI job: it provisions a tenant, runs `/usr/bin/id` and `kill-as` through the daemon's sudo rule, and checks the refusals. What differs:
+
+| Part | macOS | Linux | Why the Linux side is as strong |
+|---|---|---|---|
+| Lowest tenant uid | 501 | 1000 | Each is where person accounts start (`UID_MIN` in `/etc/login.defs` on Debian, Ubuntu and Fedora). System accounts and root (uid 0) are below it. |
+| Admin groups | `admin` (gid 80) | `sudo`, `wheel` and `adm` when they exist, looked up by name, and the root group (gid 0) | `sudo` (Debian, Ubuntu) and `wheel` (Fedora, Arch) get root through the default sudoers and polkit rules. `adm` reads every system log. The root group owns files that only root should read. |
+| `exec-as` | Re-runs itself as `exec-drop` through `launchctl asuser <uid>`, to join the tenant's launchd domain | Is `exec-drop`: Linux has no per-user domain to join | The same steps in the same order, one exec fewer: root check, `validate_tenant`, `setsid`, the drop and its check, `chdir`, pidfile, umask, exec. `exec-drop` stays out of sudoers. |
+| Drop | `initgroups`, `setgid`, `setuid`, then `setuid(0)` must fail | The same calls with the Linux signatures (`gid_t`) | Linux clears every capability when root changes all its uids to a non-zero uid, unless a process set `SECBIT_KEEP_CAPS`; Seiji does not. The failed `setuid(0)` proves it. |
+| Environment | `SHELL=/bin/zsh`, `PATH` with `/opt/homebrew/bin` first | `SHELL=/bin/sh`, `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin` | The environment is still cleared first. `SHELL` is only a variable; no login shell runs. |
+| Account database | Directory Services | NSS: `/etc/passwd` and `/etc/group`, or a directory service that an admin set up | Both are root-controlled. The helpers still read no file the daemon can write. |
+| Provisioning | `dscl`, `dseditgroup`, `createhomedir`, `chmod` | `groupadd --system`, `useradd`, `usermod`, by absolute path with a fixed argument list and no shell | See below. |
+
+On Linux `seiji tenant provision` creates a new account with `useradd`: uid from `useradd` (1000 or higher), primary group `seiji-tenants`, home `/home/<account>`. Then, for new and existing tenants, `usermod` locks the password, sets the shell to `/usr/sbin/nologin`, sets the primary group to `seiji-tenants` and adds the account to `kvm` when that group exists. Last, it sets the home to mode `700`; it refuses a home that is a symlink, not a directory, or owned by another account, and creates a missing one.
+
+- **Primary group.** Tenants share `seiji-tenants` as their primary group, as macOS tenants share `staff` (gid 20). Files stay private because every tenant command runs with umask `077`. The shared group lets the nftables rule of [install.md](install.md#block-the-instance-metadata-service) match every tenant socket.
+- **`kvm`.** The Android emulator opens `/dev/kvm`. The group gives virtual machines, not root, and the emulator already runs as the tenant.
+- **sudo.** `env_reset` works as on macOS, and `exec-drop` clears the environment anyway. Ubuntu's `Defaults use_pty` does nothing without a terminal, and the daemon has none.
+- **The systemd unit.** [`deploy/seiji.service`](../deploy/seiji.service) runs the daemon, and so the root helpers, with `/usr`, `/boot` and `/etc` read-only (`ProtectSystem=full`). The helpers write nothing there. It cannot set `NoNewPrivileges=`, or the options that may turn it on for a service that does not run as root, because the daemon reaches the helpers through sudo, which is setuid root. It cannot set `ProtectHome=`, because tenant homes are under `/home`.
 
 ## The daemon account
 
@@ -118,7 +139,7 @@ The root helpers are `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`. The
 | The daemon account can | The daemon account cannot |
 |---|---|
 | Run any program, with any arguments, environment variables and working directory, as any tenant account. | Run anything as root except `exec-as` and `kill-as`. |
-| Send any signal to any process group of a tenant account. | Act as an admin, a system account (uid below 501), or any account outside `seiji-tenants`. |
+| Send any signal to any process group of a tenant account. | Act as an admin, a system account (uid below 501, 1000 on Linux), or any account outside `seiji-tenants`. |
 | Read and write `<dataDir>`: the database, all builds, all evidence, the logs. | Read a tenant account's home directly (mode `700`). It goes through `exec-as`. |
 | Add, change and remove users in the database. | Signal a process of another account. |
 | Make outbound network connections. | |
@@ -129,7 +150,7 @@ So a compromise of the daemon account is a compromise of every tenant account an
 
 | Path | Owner | Mode | Notes |
 |---|---|---|---|
-| `/usr/local/bin/seiji` | root:wheel | `755` | sudoers runs it as root. Never writable by `seiji`. |
+| `/usr/local/bin/seiji` | root:wheel (root:root on Linux) | `755` | sudoers runs it as root. Never writable by `seiji`. |
 | `/etc/sudoers.d/seiji` | root | `440` | From `deploy/sudoers.seiji`. Check it with `visudo -cf`. |
 | `/usr/local/etc/seiji/seiji.json` | admin's choice | admin's choice | Read by `seiji serve`, the CLI and `seiji tenant provision`. Not by the root helpers. |
 | `<dataDir>` | `seiji` | `0711`, set at every start | Others cannot list it. Tenant accounts can pass through it to reach `run/pids`. |
@@ -138,7 +159,7 @@ So a compromise of the daemon account is a compromise of every tenant account an
 | `<dataDir>/runs/` | `seiji` | private (umask `077`) | All users' evidence, in `<user id>/<run id>/`. Only the daemon account reads it. |
 | `<dataDir>/run/` | `seiji` | `0711`, set at every start | Files in transit, all private (umask `077`): flow YAML, typed text, push payloads, `evidence.zip` builds, JPEG previews, capture and emulator logs. Others cannot list it. |
 | `<dataDir>/run/pids/` | `seiji` | `1733`, set at every start | Tenant accounts create pidfiles. They cannot list the directory or remove another account's file. |
-| `/Users/<tenant account>` | tenant account | `700`, set by `seiji tenant provision` | Other tenant accounts and `seiji` cannot read it. |
+| `/Users/<tenant account>` (`/home/<tenant account>` on Linux) | tenant account | `700`, set by `seiji tenant provision` | Other tenant accounts and `seiji` cannot read it. |
 | `~<tenant account>/seiji/leases/<lease id>` | tenant account | private (umask `077` of `exec-drop`) | The lease dir, with the tenant run dirs (`runs/<run id>/`) of runs in progress. Deleted at release. |
 | `<dataDir>/tenants/<user>` | `seiji` | private (umask `077`) | The workspace under `shared`. |
 
@@ -164,7 +185,7 @@ A flow is code that the agent writes. Seiji runs it with `maestro test` as the t
 - Maestro commands that take a path read files as that account: `runFlow` and `runScript` with a file, and `addMedia`. Absolute paths work.
 - Under `shared`, a flow can read everything that `seiji` can read: every user's builds, every user's lease dirs, every user's evidence in `<dataDir>/runs`, and the database. For example, `addMedia` can put another user's file into the caller's simulator, where a screenshot shows it. Use `shared` only for users who trust each other.
 - Under `os_user`, a flow can read the tenant account's own files and whatever is readable by every account on the host.
-- A flow runs on the host's network. Maestro's JavaScript (`runScript`, `evalScript`) has an HTTP client, so a flow can reach your VPC and the EC2 instance metadata service at `169.254.169.254`. Give the instance no IAM role, or a role with no permissions, or turn off the metadata service.
+- A flow runs on the host's network. Maestro's JavaScript (`runScript`, `evalScript`) has an HTTP client, so a flow can reach your VPC and the EC2 instance metadata service at `169.254.169.254`. Give the instance no IAM role, or a role with no permissions, or turn off the metadata service. On Linux, the nftables rule in [install.md](install.md#block-the-instance-metadata-service) also refuses the address to the daemon account and every tenant account.
 - Flow variables (`run_flow` `env`) become `-e KEY=VALUE` arguments. Under `os_user` they are also arguments of `sudo`, `exec-as`, `launchctl` and `exec-drop`. Any local account can read them with `ps`, and sudo can log the command line. Do not pass secrets in `env`. The manifest keeps only the keys (`env_keys`), but Maestro's own output in the evidence can print a value that the flow uses.
 - `run_flow` keeps Maestro's console output in the evidence (`maestro/output.txt`) and puts its last line in the verdict.
 - `cheat_sheet` returns third-party text from the URL above to the agent as it is.
@@ -380,7 +401,7 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 
 ## Known limits
 
-- **`os_user` is not tested on a real host.** It runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. Run `seiji doctor <user>` for each user. The fallback is `isolation.mode: "shared"`, where separation between users is enforced only by Seiji.
+- **`os_user` is not tested on a real host.** On macOS it runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. On Linux, CI runs the root helpers as root, but no emulator has run as a tenant account yet. Run `seiji doctor <user>` for each user. The fallback is `isolation.mode: "shared"`, where separation between users is enforced only by Seiji.
 - **`shared` mode.** Commands run as `seiji` with the daemon's environment plus `PATH` and the command's variables. A flow or an XCTest bundle can read every user's files, and a run can collect another user's crash reports (see [Crash reports](#crash-reports)).
 - **Daemon compromise.** It gives every tenant account. See [The daemon account](#the-daemon-account).
 - **Download host.** See [Uploads and downloads](#uploads-and-downloads).
@@ -401,7 +422,7 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 
 ## Operator checklist
 
-1. Install the binary as root with mode `755`, and check that `isolation.helper` names the same path as the sudoers file.
+1. Install the binary as root with mode `755`, and check that `isolation.helper` names the same path as the sudoers file. On Linux use `-g root`.
 
    ```sh
    sudo install -o root -g wheel -m 755 target/release/seiji /usr/local/bin/seiji
@@ -434,7 +455,7 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 
 6. Bind `listen.host` to `127.0.0.1`, put a TLS proxy in front, and add the public hostname to `listen.allowedHosts`. Set `listen.publicUrl` to the proxy's `https://` URL, so that the viewer cookie is `Secure`. The MCP endpoint sends SSE keepalive comments every 15 s, so the proxy's idle read timeout must be above 15 s (most proxies default higher).
 7. In the EC2 security group, open only the proxy's HTTPS port, and SSH from the admins' addresses.
-8. Give the instance no IAM role with permissions, or turn off the instance metadata service.
+8. Give the instance no IAM role with permissions, or turn off the instance metadata service. On Linux, also load the nftables rule in [install.md](install.md#block-the-instance-metadata-service).
 9. Tell users not to put secrets in `run_flow` `env`, `launch_app` `arguments` or selectors, to mark passwords with `secret: true` in `type` steps, and that the video, screenshots and `app.log` are not redacted. Tell them that a viewer link works for anyone who opens it first within 60 s, and to share view-only links unless the other person must drive.
 10. Under `shared`, give tokens only to users who trust each other: their flows and XCTest bundles run as the daemon account. Set `xctest.enabled` to `false` if they must not run native test code.
 11. Install AXe as an admin (`brew install cameroncooke/axe/axe`). Check that `axe.bin` (default `/opt/homebrew/bin/axe`), `maestro.bin` and their directories are not writable by `seiji` or a tenant account. After each Xcode or AXe update, run `seiji doctor <user>` again before users run tests.

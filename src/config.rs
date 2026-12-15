@@ -33,7 +33,7 @@ impl Platform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
-    /// Every tenant is a dedicated macOS account; commands run as that account through
+    /// Every tenant is a dedicated OS account; commands run as that account through
     /// `sudo seiji exec-as`, so simulators, files and processes are separated by the OS.
     OsUser,
     /// Every command runs as the daemon's own account; separation is enforced only by Seiji.
@@ -44,7 +44,7 @@ pub enum IsolationMode {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Isolation {
     pub mode: IsolationMode,
-    /// macOS account name = prefix + Seiji user name.
+    /// OS account name = prefix + Seiji user name.
     #[serde(default = "default_user_prefix")]
     pub user_prefix: String,
     /// Absolute path of the seiji binary that sudoers allows (`exec-as`, `kill-as`).
@@ -600,9 +600,6 @@ impl Config {
             {
                 bail!("adminUsers: {name:?} is not a valid user name (1-32 chars of [a-z0-9-])");
             }
-        }
-        if cfg!(not(target_os = "macos")) && config.isolation.mode == IsolationMode::OsUser {
-            bail!("isolation.mode \"os_user\" is not supported on Linux yet; use \"shared\"");
         }
         if let Some(problem) = config.store.problem() {
             bail!("{problem}");

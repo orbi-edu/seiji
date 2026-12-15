@@ -17,7 +17,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Capture** | A recording that runs for the whole of an iOS run: the screen video (`simctl io recordVideo`, stopped with SIGINT) or the unified-log stream into `app.log`. |
 | **Console port** | The even port from `android.consolePortRange` that Seiji passes to the emulator as `-port`; the emulator also uses the next port, and its serial is `emulator-<console port>`. |
 | **CoreSimulatorService** | The macOS service that owns the simulators of one account, in that account's launchd domain; each tenant account has its own, and so its own device set. |
-| **Daemon account** | The unprivileged, hidden macOS account `seiji` that runs `seiji serve`. |
+| **Daemon account** | The unprivileged account `seiji` that runs `seiji serve`: hidden on macOS, a system account on Linux. |
 | **Device** | An iOS simulator (named `seiji-<lease id>`) or an Android emulator (`emulator-<console port>`), created for one lease and deleted at its release. |
 | **Device address** | `host:port` at which a lease's device reaches a tunnel: `127.0.0.1:<port>` on an iOS simulator, `10.0.2.2:<port>` on an Android emulator; `seiji forward` prints it ([apps.md](apps.md)). |
 | **Device-minute** | One minute that one lease exists, from admission (boot included) to its end. |
@@ -44,7 +44,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Step** | One action of `run_actions` (for example `tap` or `wait_for`), or one Maestro command or test case of a run, recorded with its status, timing, error and files. |
 | **Store** | Where Seiji keeps users, leases, builds and runs: the SQLite file `<dataDir>/seiji.db`, or rqlite with `store.kind` `"rqlite"` ([configuration.md](configuration.md#store)). Both run the same statements; a store request is one `query` or one `execute`. |
 | **Streamable HTTP** | The MCP transport over plain HTTP `POST`; Seiji serves it at `/mcp` without sessions, with SSE responses and 15 s keepalive comments. |
-| **Tenant account** | The macOS account of a user under `os_user` isolation, named `<isolation.userPrefix><user>` (default `seiji-alice`), member of the fixed group `seiji-tenants`. |
+| **Tenant account** | The OS account (macOS or Linux) of a user under `os_user` isolation, named `<isolation.userPrefix><user>` (default `seiji-alice`), member of the fixed group `seiji-tenants`. |
 | **Tern plugin** | `tern-plugin/`: a [Tern](https://tern.sh) panel with a user's budget, devices and runs that opens the viewer beside it; it reads the token with `seiji token print --json` ([tern.md](tern.md)). |
 | **Ticket** | The single-use, 64-hex secret in a viewer link; it lives 60 s, in memory only, and `GET /view/open/<ticket>` trades it for a viewer session. |
 | **Token** | A user's credential, `sj_` plus 43 URL-safe base64 characters, sent as `Authorization: Bearer <token>` and stored only as its SHA-256. |

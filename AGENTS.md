@@ -50,7 +50,7 @@ document in the same commit.
 | `src/simprefs.rs` | The preferences table that every iOS simulator on the host shares: `seiji serve` creates it with mode `0666`, `seiji doctor` checks it. macOS only. |
 | `src/maestro.rs` | Maestro CLI calls with a driver port for each lease. |
 | `src/exec.rs` | `Runner`: runs a command as a user's account, captures output or streams it to a file, kills or interrupts process groups. |
-| `src/tenant.rs` | Root helpers and tenant account provisioning. Security-critical. On Linux they refuse to run for now. |
+| `src/tenant.rs` | Root helpers and tenant account provisioning, for macOS and Linux. Security-critical. |
 | `src/mcp.rs` | The MCP tools. |
 | `src/http.rs` | axum router: `/mcp`, `/v1/apps`, `/v1/runs/…`, `/v1/me`, `/v1/admin/…`, `/v1/leases/{lease_id}/viewer`, `/v1/leases/{lease_id}/screenshot.jpg`, `/v1/leases/{lease_id}/forward` (WebSocket), `/healthz`, bearer auth. Merges the viewer routes. |
 | `src/viewer.rs` | The viewer: viewer links, tickets and viewer sessions (in memory), the `/view/…` routes and cookie checks, the page's WebSocket, one shared `seiji-sim` helper per lease with per-viewer flow control, input under the op lock. Security-critical. |
@@ -65,9 +65,10 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
-| `deploy/` | Example config, sudoers rule, launchd plist. |
+| `deploy/` | Example config, sudoers rule, launchd plist, systemd unit. |
+| `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). |
 | `Dockerfile`, `.dockerignore` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)). |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, and the image on GHCR). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, and the image on GHCR). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands
@@ -86,8 +87,7 @@ document in the same commit.
 
 The tests need no simulator, no Xcode and no network; they replace `seiji-sim` with a fake. Seiji
 builds on macOS and Linux. On Linux it serves Android only: the simulators' preferences table is
-left out, the root helpers refuse to run and `isolation.mode: "os_user"` fails validation, until
-the Linux root helpers land (step L2 of [docs/design/cluster-plan.md](docs/design/cluster-plan.md)).
+left out. The Linux CI job also runs the root helpers as root (`scripts/ci-linux-root.sh`).
 
 ## 4. Rules that you must obey
 
@@ -106,7 +106,8 @@ These rules protect the host. A change that breaks one of them is a security bug
   `seiji tenant provision` run as root.
 - The root helpers never read `seiji.json` or any other file that the daemon account can write.
   Everything that decides who a tenant is, is fixed in `src/tenant.rs`: the group
-  `TENANT_GROUP` (`seiji-tenants`), uid 501 or higher, and not a member of `admin` (gid 80).
+  `TENANT_GROUP` (`seiji-tenants`), uid 501 or higher (1000 on Linux), and not a member of an
+  admin group (`admin`, gid 80, on macOS; `sudo`, `wheel`, `adm` and the root group on Linux).
 - Every root helper calls `validate_tenant` before it acts. Do not add a root path that skips it.
 - `exec-drop` drops privileges with `initgroups`, `setgid`, `setuid`, in that order, and then
   checks that `setuid(0)` fails. It writes the pidfile only after the drop. Keep this order.
