@@ -371,7 +371,6 @@ Only for `os_user`. In shared mode Seiji never calls sudo; skip this step.
 [`deploy/sudoers.seiji`](../deploy/sudoers.seiji) lets the daemon account run exactly two commands as root, without a password:
 
 ```text
-Defaults:seiji !requiretty, env_reset
 seiji ALL=(root) NOPASSWD: /usr/local/bin/seiji exec-as *, /usr/local/bin/seiji kill-as *
 ```
 
