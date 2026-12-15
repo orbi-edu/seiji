@@ -53,10 +53,10 @@ You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android
    cargo fmt --check
    ```
 
-7. Run the rqlite pass: the store, end-to-end, admin and runs tests with the store on rqlite. Each test starts its own `rqlited` (with `-fk`, on free ports, in a temp dir) and stops it at the end. It fails, instead of skipping, when `rqlited` is not on `PATH`:
+7. Run the rqlite pass: the store, end-to-end, admin, runs and cluster tests with the store on rqlite. Each test starts its own `rqlited` (with `-fk`, on free ports, in a temp dir) and stops it at the end. It fails, instead of skipping, when `rqlited` is not on `PATH`:
 
    ```sh
-   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs
+   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs --test cluster
    ```
 
 CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` and on `ubuntu-latest`. Both run `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`. The Linux job installs `rqlited` 10.10.2 first (pinned, with its SHA-256 checked), so its `cargo test` runs the rqlite tests of `tests/store.rs` too, and then it runs the rqlite pass. Then it runs `sudo scripts/ci-linux-root.sh target/debug/seiji`, the root test of the Linux root helpers: it installs the binary and the sudoers rule, creates the daemon account and a tenant with `seiji tenant provision`, runs `/usr/bin/id`, `env` and `pwd` through `sudo -u seiji sudo -n seiji exec-as`, and checks the uid, the groups, the pidfile, the environment and the working directory. It checks that `kill-as` stops the tenant's process and cannot reach another tenant's, and that unknown, outside, system and admin accounts (`sudo`, `adm`, `wheel`, root group) are refused. It changes the machine, so run it only on a throwaway one, such as a container.
