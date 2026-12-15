@@ -94,8 +94,8 @@ pub struct Cluster {
     /// The node API: its listener and this node's TLS files. Without it the node serves no
     /// node API.
     pub node_api: Option<NodeApi>,
-    /// Enrollment: this control node holds the enrollment CA, signs the certificates of joining
-    /// nodes and renews node certificates. Only on a `control` node, with `nodeApi`.
+    /// Enrollment: this node holds the enrollment CA, signs the certificates of joining nodes
+    /// and renews node certificates. Needs `nodeApi`; a node of any role may hold it.
     pub enrollment: Option<Enrollment>,
     /// The rollout of a new release over the nodes ([`crate::rollout`]). The node that finds a
     /// release first writes its values into the release's rollout.
@@ -167,6 +167,11 @@ pub struct Enrollment {
     pub ca_cert_file: PathBuf,
     /// The enrollment CA's private key. It signs node certificates.
     pub ca_key_file: PathBuf,
+    /// The store CA's certificate (`store-ca.pem`): it signs the short store certificates that an
+    /// `active` or `draining` node gets for `rqlited`.
+    pub store_ca_cert_file: PathBuf,
+    /// The store CA's private key.
+    pub store_ca_key_file: PathBuf,
     /// The enrollment URL that join commands name; `https://<first advertise host>:<listen
     /// port>` when unset. Its host must be one of this node's certificate names.
     pub url: Option<String>,
@@ -847,8 +852,8 @@ impl Config {
                 bail!("cluster.nodeApi.listen: {:?} is not host:port", api.listen);
             }
             if let Some(e) = &c.enrollment {
-                if c.role != Role::Control || c.node_api.is_none() {
-                    bail!("cluster.enrollment is only for a node with cluster.role \"control\" and cluster.nodeApi");
+                if c.node_api.is_none() {
+                    bail!("cluster.enrollment needs cluster.nodeApi");
                 }
                 if !e
                     .listen
@@ -888,7 +893,9 @@ impl Config {
             None => (None, None),
         };
         let node_api_files = node_api.into_iter().flat_map(|a| [&mut a.ca_file, &mut a.cert_file, &mut a.key_file]);
-        let enrollment_files = enrollment.into_iter().flat_map(|e| [&mut e.ca_cert_file, &mut e.ca_key_file]);
+        let enrollment_files = enrollment.into_iter().flat_map(|e| {
+            [&mut e.ca_cert_file, &mut e.ca_key_file, &mut e.store_ca_cert_file, &mut e.store_ca_key_file]
+        });
         for f in node_api_files.chain(enrollment_files).chain(
             [&mut config.store.ca_file, &mut config.store.cert_file, &mut config.store.key_file].into_iter().flatten(),
         ) {

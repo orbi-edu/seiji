@@ -107,7 +107,7 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
     let status = nodes.cli(&["cluster", "status"]).unwrap();
     let schema = format!("schema version  {}", seiji::store::SCHEMA_VERSION);
     assert!(status.contains(&schema), "{status}");
-    assert!(status.contains("nodes           2: 2 active, 0 draining, 0 pending, 0 removed"), "{status}");
+    assert!(status.contains("nodes           2: 2 active, 0 draining, 0 lost, 0 pending, 0 removed"), "{status}");
     assert!(status.contains("models          1: 1 ios, 0 android"), "{status}");
     match &nodes.db {
         TestDb::Sqlite(_) => {
@@ -883,12 +883,19 @@ fn the_enrollment_section_is_checked() {
         });
         Config::parse(&config.to_string(), dir.path()).map_err(|e| format!("{e:#}"))
     };
-    let files = json!({ "caCertFile": "enrollment-ca.pem", "caKeyFile": "enrollment-ca-key.pem" });
+    let files = json!({
+        "caCertFile": "enrollment-ca.pem",
+        "caKeyFile": "enrollment-ca-key.pem",
+        "storeCaCertFile": "store-ca.pem",
+        "storeCaKeyFile": "store-ca-key.pem"
+    });
     let config = parse("control", files.clone()).unwrap();
     assert_eq!(config.enrollment_url().as_deref(), Some("https://[fd7a::1]:4782"));
     let e = config.node().enrollment.as_ref().unwrap();
     assert_eq!(e.ca_key_file, dir.path().join("enrollment-ca-key.pem"));
-    assert!(parse("device", files.clone()).unwrap_err().contains("only for a node with cluster.role \"control\""));
+    // A cluster may start on a device node, and that node enrolls the others.
+    let config = parse("device", files.clone()).unwrap();
+    assert!(config.node().enrollment.is_some());
 
     let mut url = files.clone();
     url["url"] = json!("https://control-a.example.internal:443/");

@@ -20,6 +20,7 @@ This document tells you how to install Seiji on one Mac, an AWS EC2 Mac host for
 14. [Uninstall](#14-uninstall)
 15. [Local development (shared mode)](#15-local-development-shared-mode)
 16. [Linux host (Android only)](#16-linux-host-android-only)
+17. [Start a cluster](#17-start-a-cluster)
 
 > **Not tested:** These paths have not been verified on a real host. (1) Under `isolation.mode: "os_user"`, Seiji runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. (2) Under `os_user`, AXe and `simctl io recordVideo` run as a tenant account through `exec-as`. `seiji doctor <user>` is the check for both; `isolation.mode: "shared"` is the fallback ([step 9](#9-check-the-host-with-seiji-doctor)). (3) The exact JSON of `xcrun xcresulttool get test-results tests`. Seiji's parser is tolerant: an unknown shape gives a `run_xctest` run without per-test steps, but the `.xcresult` is still kept. (4) Android emulators on an EC2 Mac (Hypervisor.framework on bare metal). Run `seiji doctor <user> --platform android` before you offer Android.
 
@@ -885,3 +886,88 @@ On a cloud instance, a Maestro flow or an app in an emulator can reach the insta
    ```
 
 Create the accounts before you load the rule: nft resolves the names when it loads the file. The rule does not replace step 8 of the [operator checklist](security.md#operator-checklist): still give the instance no IAM role with permissions.
+
+## 17. Start a cluster
+
+A cluster is several hosts on one replicated store, `rqlite` ([design/cluster.md](design/cluster.md)). The first node starts it with `seiji cluster init`; every other host joins it with `seiji node join` and a join token. Both run as root: they write the node's files into `/usr/local/etc/seiji/cluster`, install `rqlited` and the daemon as services (launchd or systemd), and check the node with `seiji doctor --cluster`. [cli.md](cli.md#seiji-cluster-init) lists every step, and [security.md](security.md#the-root-commands-of-a-node) reviews them.
+
+> **Not tested on a real host:** the services, the root-owned files and the commands' children as `seiji`. The tests fake them. Try the steps below on test hosts first.
+
+### Prepare every host
+
+1. Install the binary and create the daemon account and the directories: steps [3](#3-build-and-install-the-binary), [4](#4-create-the-daemon-account) and [5](#5-create-the-data-and-config-directories) (on Linux, [step 16](#binary-and-daemon-account)). On a device host, also prepare the host, write its config and check it: steps 2 and 6 to 9. Skip step 10: the commands install the daemon's service themselves.
+2. Install `rqlited` 10.10 or later, owned by root, at `/usr/local/bin/rqlited`. On a Mac:
+   ```sh
+   brew install rqlite && sudo install -o root -g wheel -m 755 "$(brew --prefix)/bin/rqlited" /usr/local/bin/rqlited
+   ```
+   On Linux, the release that the [container image](#container-image) pins; check its SHA-256 against the `Dockerfile`'s `RQLITE_SHA256_AMD64` (or `_ARM64`):
+   ```sh
+   curl -fsSLO https://github.com/rqlite/rqlite/releases/download/v10.10.2/rqlite-v10.10.2-linux-amd64.tar.gz && sha256sum rqlite-v10.10.2-linux-amd64.tar.gz
+   ```
+   ```sh
+   tar -xzf rqlite-v10.10.2-linux-amd64.tar.gz && sudo install -o root -g root -m 755 rqlite-v10.10.2-linux-amd64/rqlited /usr/local/bin/rqlited
+   ```
+3. Check that the config directory is root's alone (`drwxr-xr-x root`); the commands refuse to write there otherwise:
+   ```sh
+   ls -ld /usr/local/etc/seiji
+   ```
+4. Put the host on the node network (Tailscale, Cloudflare Mesh or a LAN, [cluster.md](design/cluster.md#node-network-options)). Allow ports 4781 (node API), 4001 (rqlite HTTP) and 4002 (Raft) between the nodes, and 4782 (enrollment) on the first node from the hosts that join. Keep the clocks in sync (`timed` on macOS, `chrony` on Linux).
+
+### Start the cluster on the control node
+
+The control node runs no devices; a small Linux VM is enough. Without a `seiji.json`, `cluster init` writes one (no platforms, `shared` isolation).
+
+1. Start the cluster. It prints the token of the admin user `admin` once, and the checks:
+   ```sh
+   sudo seiji cluster init --role control --node-id control-1 --network tailscale
+   ```
+2. Copy the root CA's key, `/usr/local/etc/seiji/ca/root-ca-key.pem`, to offline storage, then delete it from the host: it only signs a new enrollment CA.
+   ```sh
+   sudo rm /usr/local/etc/seiji/ca/root-ca-key.pem
+   ```
+3. Check the services: `systemctl status seiji seiji-rqlited` on Linux, `sudo launchctl print system/dev.seiji.rqlited` on a Mac. The cluster's state:
+   ```sh
+   sudo -u seiji seiji cluster status
+   ```
+
+An existing single host can start the cluster instead: `sudo seiji cluster init --role device` on it stops its daemon (its leases end), loads its `seiji.db` into the new store, and its users keep their tokens. The enrollment CA then lives on that device host ([security.md](security.md#which-nodes-hold-the-enrollment-ca)).
+
+### Create a join token
+
+On the control node, or from your Mac with `--remote` once the admin API is behind TLS ([step 11](#11-put-tls-in-front), [cli.md](cli.md#remote-mode)). It prints the join command and, once, the token. `--approve` makes the node wait for `seiji cluster approve`:
+
+```sh
+sudo -u seiji seiji cluster token create --role device --labels site=office --ttl 1h
+```
+
+### Join a Mac
+
+On the Mac, after steps 2 to 9, run the printed command and paste the token when it asks. Under `os_user` it creates the tenant account of every user of the cluster:
+
+```sh
+sudo seiji node join https://control-1.example.ts.net:4782 --control control-1 --ca sha256:<hex> --token - --network auto
+```
+
+It ends with the checks of `seiji doctor --cluster`. Then check a user's device path, as in [step 9](#9-check-the-host-with-seiji-doctor):
+
+```sh
+sudo -u seiji seiji doctor alice --platform ios
+```
+
+`seiji cluster nodes` on the control node shows the Mac `active` with its models. Give the node its own public hostname for viewer and forward links (`cluster.publicUrl`, [configuration.md](configuration.md#cluster)), then restart the daemon.
+
+### Join a Linux host
+
+The same command, after [step 16](#16-linux-host-android-only) (its config with the `android` section). The services are the systemd units `seiji.service` and `seiji-rqlited.service`:
+
+```sh
+sudo seiji node join https://control-1.example.ts.net:4782 --control control-1 --ca sha256:<hex> --token - --network tailscale
+```
+
+```sh
+systemctl status seiji seiji-rqlited
+```
+
+### Take a host out
+
+`sudo seiji node leave` drains the node, waits up to 10 minutes for its leases (`--force` ends them after that), removes it from the cluster, stops and removes its services and deletes its key and its copy of the store ([cli.md](cli.md#seiji-node-join-and-seiji-node-leave)). A host that is gone for good is removed from another node with `seiji cluster remove <node>`.

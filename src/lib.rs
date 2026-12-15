@@ -8,6 +8,7 @@ pub mod devices;
 pub mod evidence;
 pub mod exec;
 pub mod forward;
+pub mod host;
 pub mod http;
 pub mod ios;
 pub mod join;

@@ -448,7 +448,7 @@ pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 /// API and the enrollment endpoint (reading the deny list and the certificate files every
 /// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
 /// node's HTTP URL. It stops with `stop`. `commit` stands for the binary's commit.
-async fn start_node(
+pub async fn start_node(
     config: &Value,
     base: &Path,
     fake: FakeDevices,
@@ -690,7 +690,9 @@ pub fn control_node(dir: &Path) -> (Value, seiji::ca::CaFiles) {
             "enrollment": {
                 "listen": "127.0.0.1:0",
                 "caCertFile": ca.enrollment_cert,
-                "caKeyFile": ca.enrollment_key
+                "caKeyFile": ca.enrollment_key,
+                "storeCaCertFile": ca.store_cert,
+                "storeCaKeyFile": ca.store_key
             }
         }
     });

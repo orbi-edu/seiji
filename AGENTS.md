@@ -19,7 +19,7 @@ Read these documents before you change a component:
 |---|---|
 | Any code | [docs/architecture.md](docs/architecture.md), [docs/concepts.md](docs/concepts.md) |
 | Admission, leases, the reaper, billing | [docs/concepts.md](docs/concepts.md) |
-| `src/tenant.rs`, `src/exec.rs`, sudoers, permissions | [docs/security.md](docs/security.md) |
+| `src/tenant.rs`, `src/exec.rs`, `src/host.rs`, sudoers, permissions | [docs/security.md](docs/security.md) |
 | MCP tools or HTTP routes | [docs/mcp.md](docs/mcp.md) |
 | `src/viewer.rs`, `src/viewer/`, `sim/`, `/view/…` routes | [docs/security.md](docs/security.md#the-viewer), [docs/mcp.md](docs/mcp.md#viewer-routes) |
 | `src/ca.rs`, `src/node_api.rs`, `src/join.rs`, `/node/v1/…` routes | [docs/security.md](docs/security.md#the-cluster-ca-and-the-node-api), [docs/security.md](docs/security.md#joining-a-cluster), [docs/design/cluster.md](docs/design/cluster.md) |
@@ -40,14 +40,15 @@ document in the same commit.
 | Path | Contents |
 |---|---|
 | `build.rs` | Records the git commit the binary is built from (`SEIJI_COMMIT`, `seiji --version`) and the target triple (`SEIJI_TARGET`, the release files `seiji updater` installs). |
-| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`, `ca init`, `token`, `approve`, `remove`, `update`), `release`, the root `updater`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
+| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor` (and `--cluster`), `cluster` (`init`, `import`, `nodes`, `status`, `drain`, `undrain`, `models`, `ca init`, `token`, `approve`, `remove`, `update`), `node` (`join`, `leave`), `release`, the root `updater`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
 | `src/config.rs` | `seiji.json`: types, defaults, validation. |
 | `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes, the model catalog, join tokens, the certificates issued to nodes and the deny list of node certificates, the rollouts of releases, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
 | `src/admin.rs` | The admin operations of `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`, shared by the CLI on the store's host and the `/v1/admin/…` routes that the CLI's `--remote` calls. |
 | `src/ca.rs` | The cluster CA: `seiji cluster ca init` (offline root, enrollment CA), node key pairs and certificate requests, node certificates, the node id and serial of a peer certificate. Security-critical. |
 | `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header, a server certificate read again when its files change), `/node/v1/ping`, the boot and call routes of a lease's home node, and the client with the address choice. Security-critical. |
-| `src/join.rs` | Joining: the enrollment endpoint of a control node (`POST /node/v1/enroll`, its own server-only TLS listener, a join token), renewal (`POST /node/v1/renew` on the node API, and the hourly check of `seiji serve`), and `join::enroll`, the client that pins the root CA's SHA-256. Security-critical. |
+| `src/join.rs` | Joining: the enrollment endpoint of the node that enrolls (`POST /node/v1/enroll`, its own server-only TLS listener, a join token), renewal (`POST /node/v1/renew` on the node API, and the hourly check of `seiji serve`), and `join::enroll`, the client that pins the root CA's SHA-256. Security-critical. |
+| `src/host.rs` | The root commands of a node: `seiji cluster init`, `seiji node join`, `seiji node leave`, and `seiji doctor --cluster`. The host's side (services, tenant accounts, address discovery, `seiji` children as the daemon account) is behind `HostOps`; `SystemOps` is launchd or systemd. Security-critical. |
 | `src/routing.rs` | Placement of a new lease on a node, and routing of every request on a lease to its home node over the node API. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
@@ -83,7 +84,7 @@ document in the same commit.
 | `tests/admin_api.rs` | The admin API of the CLI: each route for an admin and `403` for others, tokens shown once, and the real CLI with `--remote`. |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, placement and routing between nodes, with several nodes in one process. |
 | `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
-| `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off. |
+| `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off; `cluster init`, `node join` (pending until approved), `node leave` and `doctor --cluster` with a fake host (`FakeOps`). |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plists and systemd units of the daemon and the root updater. |
 | `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). `release-manifest.sh`: writes a release's `release-manifest.json` (the release workflow runs it). |
@@ -99,7 +100,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test rollout` (needs `rqlited` on `PATH`) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout` (needs `rqlited` on `PATH`) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |
@@ -123,7 +124,9 @@ left out. The Linux CI job also runs the root helpers as root (`scripts/ci-linux
 These rules protect the host. A change that breaks one of them is a security bug.
 
 - The daemon never runs as root. Only `seiji exec-as`, `seiji exec-drop`, `seiji kill-as`,
-  `seiji tenant provision` and `seiji updater` run as root.
+  `seiji tenant provision`, `seiji updater` and the root commands of a node (`seiji cluster
+  init`, `seiji node join`, `seiji node leave`) run as root. Those three leave everything that
+  needs the store to `seiji` children as the daemon account ([docs/security.md](docs/security.md#the-root-commands-of-a-node)).
 - The root helpers never read `seiji.json` or any other file that the daemon account can write.
   Everything that decides who a tenant is, is fixed in `src/tenant.rs`: the group
   `TENANT_GROUP` (`seiji-tenants`), uid 501 or higher (1000 on Linux), and not a member of an

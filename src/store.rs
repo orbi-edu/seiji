@@ -468,7 +468,10 @@ impl Sqlite {
 /// After a write whose outcome is unknown ([`OutcomeUnknown`]), a `level=strong` read tells
 /// whether it applied.
 struct Rqlite {
-    http: reqwest::Client,
+    /// Made again by [`Rqlite::reload`] after the node's certificate was renewed.
+    http: std::sync::RwLock<reqwest::Client>,
+    /// Where the client's TLS files are, to read them again.
+    cfg: config::Store,
     /// The base URL, without a trailing `/`.
     url: String,
 }
@@ -656,6 +659,15 @@ fn from_json(v: serde_json::Value, real: bool) -> Result<Value> {
 impl Rqlite {
     fn connect(cfg: &config::Store) -> Result<Self> {
         let url = cfg.url.as_deref().context("store.url is required when store.kind is \"rqlite\"")?;
+        Ok(Self {
+            http: std::sync::RwLock::new(Self::client(cfg)?),
+            cfg: cfg.clone(),
+            url: url.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// An HTTP client with the TLS files of `cfg`, read now.
+    fn client(cfg: &config::Store) -> Result<reqwest::Client> {
         let read = |p: &Path| std::fs::read(p).with_context(|| format!("reading {}", p.display()));
         let mut http =
             reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(30));
@@ -671,10 +683,19 @@ impl Rqlite {
             let identity = reqwest::Identity::from_pem(&pem).context("loading store.certFile and store.keyFile")?;
             http = http.identity(identity);
         }
-        Ok(Self {
-            http: http.build().context("building the rqlite client")?,
-            url: url.trim_end_matches('/').to_owned(),
-        })
+        http.build().context("building the rqlite client")
+    }
+
+    /// The current HTTP client.
+    fn http(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads the TLS files again, for the requests from now on. On an error the old client stays.
+    fn reload(&self) -> Result<()> {
+        let client = Self::client(&self.cfg)?;
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = client;
+        Ok(())
     }
 
     async fn query(&self, stmt: Stmt, level: Level) -> Result<Rows> {
@@ -739,7 +760,7 @@ impl Rqlite {
         let mut in_doubt = false;
         loop {
             let sent =
-                self.http.post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
+                self.http().post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
             let reaching = |e: reqwest::Error| format!("reaching rqlite at {}: {:#}", self.url, anyhow!(e));
             let attempt = match sent.await {
                 Ok(res) => {
@@ -774,7 +795,7 @@ impl Rqlite {
     async fn remove(&self, id: &str) -> Result<()> {
         let url = format!("{}/remove", self.url);
         let body = serde_json::to_vec(&serde_json::json!({ "id": id }))?;
-        let sent = self.http.delete(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
+        let sent = self.http().delete(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
         let res = sent.await.with_context(|| format!("asking rqlite at {} to remove node {id:?}", self.url))?;
         let status = res.status();
         if !status.is_success() {
@@ -791,7 +812,7 @@ impl Rqlite {
             nodes: Vec<RaftNode>,
         }
         let url = format!("{}/nodes?nonvoters&ver=2", self.url);
-        let answer = self.http.get(&url).send().await.and_then(|r| r.error_for_status());
+        let answer = self.http().get(&url).send().await.and_then(|r| r.error_for_status());
         let answer = answer.with_context(|| format!("asking rqlite at {} for its nodes", self.url))?;
         let body = answer.bytes().await.context("reading rqlite's nodes")?;
         Ok(serde_json::from_slice::<Nodes>(&body).context("reading rqlite's nodes")?.nodes)
@@ -2052,6 +2073,44 @@ impl Store {
                 let sql = "SELECT 1 FROM node_certs WHERE serial = ?1";
                 self.applied(err, sql, vec![serial.into()], |_| Ok(())).await
             }
+        }
+    }
+
+    /// Records a certificate of `node_id` that no enrollment or renewal recorded: the first
+    /// certificate of a node that signs its own (`seiji cluster init`), so that `cluster remove`
+    /// revokes it too. A serial already recorded is left as it is.
+    pub async fn record_cert(&self, node_id: &str, serial: &str, not_after: i64, at: i64) -> Result<()> {
+        self.execute_idempotent(
+            "INSERT INTO node_certs (serial, node_id, not_after, issued_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (serial) DO NOTHING",
+            vec![serial.into(), node_id.into(), not_after.into(), at.into()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The newest expiry among the certificates issued to each node that are not on the deny
+    /// list: `(node id, not_after)`, by node id.
+    pub async fn cert_expiries(&self) -> Result<Vec<(String, i64)>> {
+        let rows = self.query(
+            "SELECT node_id, MAX(not_after) FROM node_certs
+             WHERE serial NOT IN (SELECT serial FROM revoked_certs) GROUP BY node_id ORDER BY node_id",
+            vec![],
+        );
+        decode(rows.await?, |r| Ok((text_at(r, 0)?, i64_at(r, 1)?)))
+    }
+
+    /// The database clock, `unixepoch()`, as the node that answers the read sees it.
+    pub async fn clock(&self) -> Result<i64> {
+        first(self.query("SELECT unixepoch()", vec![]).await?, |r| i64_at(r, 0))?.context("no time")
+    }
+
+    /// Reads `store.certFile` and `keyFile` again, for the requests from now on: after the node's
+    /// certificate was renewed. Nothing to do on the SQLite file.
+    pub fn reload_identity(&self) -> Result<()> {
+        match &self.db {
+            Backend::Sqlite(_) => Ok(()),
+            Backend::Rqlite(db) => db.reload(),
         }
     }
 
