@@ -15,7 +15,7 @@ This document tells you how to run the checks, what the tests in `tests/` and th
 
 ## Run the checks
 
-You need macOS and Rust 1.89 or later. Seiji builds only on macOS: the root helpers use the Darwin signatures of `getgrouplist` and `initgroups`. The tests need no simulator, no Xcode, no AXe, no Maestro and no network. They use the macOS tools `sips` (image previews) and `ditto` (`evidence.zip`), which every Mac has. `tests/tern.rs` also needs `tern` on `PATH`; without it, the test prints `skipped: tern is not on PATH` and passes.
+You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android path only: the simulators' preferences table (`src/simprefs.rs`) is left out, the root helpers refuse to run and `isolation.mode: "os_user"` fails validation. The tests need no simulator, no Xcode, no AXe, no Maestro and no network. They use `ditto` on macOS, which every Mac has, or `zip` on Linux to build `evidence.zip`. `tests/tern.rs` also needs `tern` on `PATH`; without it, the test prints `skipped: tern is not on PATH` and passes.
 
 1. Run all tests:
 
@@ -263,7 +263,7 @@ The helpers:
 | `cleanup_orphans` | Does nothing |
 | `ui` | A tap on the label `Missing` fails with `tap failed (elementNotFound): No accessibility element matched --label 'Missing'.`. A tap on `Sign In` sets `signed_in`. Logs `tap label=<label>`, `tap <x>,<y>` (with ` hold <seconds>` for a long press) for a tap on a point, `type <text read from the stdin file>`, `key <code>`, or the debug form of other inputs |
 | `describe_ui` | An `Application` `Demo` with a `Button` `Sign In` (`AXUniqueId` `signin`, with a frame). After the sign-in, also a `StaticText` `Welcome, Ana!` |
-| `save_screenshot` | Writes a valid 1×1 PNG (`PNG`), so `sips` previews work |
+| `save_screenshot` | Writes a valid 1×1 PNG (`PNG`), so image previews work |
 | `start_capture` | Video: writes `fake mp4` to the destination. Log: writes `predicate: <predicate>` and `Demo: started` to `app.log` |
 | `stop_capture` | Counts the call in `stopped_captures` |
 | `device_op` | Logs `op <name> <bundle id>`, `op permissions <action> <service> <bundle id>`, `op push_notification <bundle id> <payload>`, or the debug form of other operations. `LogShow` returns `log for <predicate>` and logs nothing |
@@ -290,7 +290,7 @@ The stub writes no `commands-*.json` debug files, so a flow run in the tests has
 - The tests use `isolation.mode: "shared"`. Every command runs as the account that runs `cargo test`, with no `sudo`. The root helpers do not run.
 - The server is the real `seiji::http::router` on a real `TcpListener`. Auth, the `Host` check, the upload route and the `/v1/runs/…` routes are the production code.
 - The MCP client is the real rmcp client (`StreamableHttpClientTransport`) with the bearer token in its auth header. The tests see exactly what an agent sees: text, image blocks and `isError`.
-- The evidence path is the production code: `copy_out` reads each tenant file with `cat` through the real `Runner`, `hash_tree` hashes it, `sips` makes previews and `ditto` builds `evidence.zip`.
+- The evidence path is the production code: `copy_out` reads each tenant file with `cat` through the real `Runner`, `hash_tree` hashes it, `src/jpeg.rs` makes previews and `ditto` (or `zip` on Linux) builds `evidence.zip`.
 - Users and tokens come from `Store::add_user` in each test. A test uses only the tokens that it made.
 
 ### Why no simulators run in CI
@@ -301,7 +301,7 @@ The tests must be fast and deterministic, and they must run on any Mac. A real d
 
 | Not covered | Checked by |
 |---|---|
-| `HostDevices`: `simctl`, `emulator`, `adb`, `sips` screenshots, `INSTALL_SCRIPT` and the Android install | `seiji doctor`, the smoke test |
+| `HostDevices`: `simctl`, `emulator`, `adb`, screenshots, `INSTALL_SCRIPT` and the Android install | `seiji doctor`, the smoke test |
 | AXe against a real simulator: taps, typing, gestures, `describe-ui`, the JSON envelope of a real AXe version (only the argument lists and the error parser are unit-tested) | `seiji doctor` (`describe-ui`), the smoke test |
 | The screen helper on a real simulator: framebuffer capture, H.264 encoding, HID input, and its framing against the daemon's parser | `seiji doctor` (`screen session`), and by hand on Xcode 27.2 with an iOS 26.5 runtime under `shared`: taps, drags, typing and paste in a browser, also through a 140 ms round trip. `sim/` has no automated tests |
 | `seiji forward` against a real simulator: `RCT_jsLocation` through `simctl spawn … defaults write`, Metro and Fast Refresh through the tunnel, Expo Go's archive in `INSTALL_SCRIPT`, and the tunnel on Android | Not verified yet. The tunnel itself is tested end to end |

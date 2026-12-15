@@ -740,7 +740,7 @@ A screenshot of your device (JPEG, longest side at most 2000 pixels).
 |---|---|---|---|
 | `lease_id` | string | No | Lease from `acquire_device`; optional when you hold exactly one device |
 
-**What happens:** Seiji captures a PNG (`xcrun simctl io <udid> screenshot --type=png` for iOS, `adb -s <serial> exec-out screencap -p` for Android). Then `sips` converts it to JPEG at quality 85, with the longest side at most 2000 pixels. Vision models reject larger images.
+**What happens:** Seiji captures a PNG (`xcrun simctl io <udid> screenshot --type=png` for iOS, `adb -s <serial> exec-out screencap -p` for Android). Then Seiji converts it to JPEG at quality 85 in its own process, with the longest side at most 2000 pixels. Vision models reject larger images.
 
 **Result:** one image block: base64 JPEG data, `mimeType` `image/jpeg`.
 
@@ -749,7 +749,8 @@ A screenshot of your device (JPEG, longest side at most 2000 pixels).
 | Error text | Cause |
 |---|---|
 | `taking screenshot exited <n>: <output>` | The capture failed |
-| `encoding screenshot exited <n>: <output>` | `sips` failed |
+| `reading screenshot exited <n>: <output>` | The capture wrote no PNG |
+| `encoding screenshot: <cause>` | The PNG could not be decoded |
 | `… timed out: <output>` | A step took more than 60 seconds |
 | [Lease errors](#lease-errors) | The lease could not be used |
 
@@ -1167,7 +1168,7 @@ One file of a run. Images come back as a JPEG, small text files (logs, trees, JS
 
 | Extension | Content type | Result |
 |---|---|---|
-| `png`, `jpg`, `jpeg` | `image/png`, `image/jpeg` | One image block: a JPEG made with `sips` from the daemon's copy, longest side at most 2000 pixels, quality 85. `sips` runs as the daemon account and parses an image that the tenant wrote |
+| `png`, `jpg`, `jpeg` | `image/png`, `image/jpeg` | One image block: a JPEG made in Seiji's own process from the daemon's copy, longest side at most 2000 pixels, quality 85. The daemon account parses an image that the tenant wrote |
 | `txt`, `log`, `ips`, `json`, `xml`, `yaml`, `yml`, at most 200 000 bytes (`MAX_INLINE_ARTIFACT`) | `text/plain; charset=utf-8`, `application/json`, `application/xml`, `application/yaml` | One text block with the whole file |
 | The same, above 200 000 bytes | The same | One text block: `<bytes> bytes; last 200000 shown. Full file: <url>`, a blank line, then the last 200 000 bytes |
 | Anything else (`mp4`, `zip`, …) | `video/mp4`, `application/zip`, `application/octet-stream` | One text block with JSON: `{"path", "bytes", "content_type", "download"}` |
@@ -1179,7 +1180,7 @@ One file of a run. Images come back as a JPEG, small text files (logs, trees, JS
 | Error text | Cause |
 |---|---|
 | `the run has no file "<path>"` | The manifest does not list the path |
-| `sips could not convert the image: <output>` | `sips` failed on the image |
+| `converting the image: <cause>` | The file is not a PNG or JPEG that Seiji can decode |
 | The `get_run` errors | `no run "<run id>" for you`, `run <run id> is still running`, `the run has no manifest yet: <cause>` |
 
 **Example:**
@@ -1648,13 +1649,13 @@ curl -s -H "Authorization: Bearer $SEIJI_TOKEN" -o video.mp4 https://seiji.examp
 
 ### `GET /v1/runs/{run_id}/evidence.zip`
 
-Returns the whole run dir, `manifest.json` included, as a zip that `ditto -c -k --keepParent` makes. The top folder of the zip is the run id. The response has `Content-Type: application/zip` and `Content-Disposition: attachment; filename="<run id>-evidence.zip"`. Seiji builds the zip in `<dataDir>/run/` for every request and deletes it while it streams. A large run costs the same work at each download, so download it once and keep the file.
+Returns the whole run dir, `manifest.json` included, as a zip that `ditto -c -k --keepParent` makes (`zip -r -y` on Linux). The top folder of the zip is the run id. The response has `Content-Type: application/zip` and `Content-Disposition: attachment; filename="<run id>-evidence.zip"`. Seiji builds the zip in `<dataDir>/run/` for every request and deletes it while it streams. A large run costs the same work at each download, so download it once and keep the file.
 
 | Status | Body | Cause |
 |---|---|---|
 | `200` | The zip | The run is yours |
 | `404` | `{"error": "<text>"}` | The `get_run` errors: `no run "<run id>" for you`, `run <run id> is still running`, `the run has no manifest yet: <cause>` |
-| `500` | `{"error": "ditto failed: <output>"}` or `{"error": "running ditto: <cause>"}` | The zip could not be built |
+| `500` | `{"error": "ditto failed: <output>"}` or `{"error": "running ditto: <cause>"}` (`zip` on Linux) | The zip could not be built |
 
 ```sh
 curl -s -H "Authorization: Bearer $SEIJI_TOKEN" -o evidence.zip https://seiji.example.com/v1/runs/r_9b2c4e1f0a37/evidence.zip

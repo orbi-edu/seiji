@@ -46,10 +46,11 @@ document in the same commit.
 | `src/evidence.rs` | Evidence: copy-out from the tenant, manifest and SHA-256s, Markdown summary, step parsers, zip. |
 | `src/devices.rs` | The `Devices` trait and `HostDevices`: lifecycle, input, captures, device ops, XCTest, crashes. |
 | `src/ios.rs` | Command builders for `simctl`, AXe and `seiji-sim`, and the install, XCTest and crash scripts. |
-| `src/simprefs.rs` | The preferences table that every iOS simulator on the host shares: `seiji serve` creates it with mode `0666`, `seiji doctor` checks it. |
+| `src/jpeg.rs` | The JPEG of screenshots and run image previews: decode PNG or JPEG, fit in 2000 px, quality 85. |
+| `src/simprefs.rs` | The preferences table that every iOS simulator on the host shares: `seiji serve` creates it with mode `0666`, `seiji doctor` checks it. macOS only. |
 | `src/maestro.rs` | Maestro CLI calls with a driver port for each lease. |
 | `src/exec.rs` | `Runner`: runs a command as a user's account, captures output or streams it to a file, kills or interrupts process groups. |
-| `src/tenant.rs` | Root helpers and tenant account provisioning. Security-critical. |
+| `src/tenant.rs` | Root helpers and tenant account provisioning. Security-critical. On Linux they refuse to run for now. |
 | `src/mcp.rs` | The MCP tools. |
 | `src/http.rs` | axum router: `/mcp`, `/v1/apps`, `/v1/runs/…`, `/v1/me`, `/v1/admin/…`, `/v1/leases/{lease_id}/viewer`, `/v1/leases/{lease_id}/screenshot.jpg`, `/v1/leases/{lease_id}/forward` (WebSocket), `/healthz`, bearer auth. Merges the viewer routes. |
 | `src/viewer.rs` | The viewer: viewer links, tickets and viewer sessions (in memory), the `/view/…` routes and cookie checks, the page's WebSocket, one shared `seiji-sim` helper per lease with per-viewer flow control, input under the op lock. Security-critical. |
@@ -64,7 +65,7 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist. |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests); `release.yml` (attaches the Tern plugin to each published release). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands
@@ -81,7 +82,9 @@ document in the same commit.
 | Check a real host | `seiji doctor <user> --platform ios` |
 
 The tests need no simulator, no Xcode and no network; they replace `seiji-sim` with a fake. Seiji
-builds only on macOS: the root helpers use the Darwin signatures of `getgrouplist` and `initgroups`.
+builds on macOS and Linux. On Linux it serves Android only: the simulators' preferences table is
+left out, the root helpers refuse to run and `isolation.mode: "os_user"` fails validation, until
+the Linux root helpers land (step L2 of [docs/design/cluster-plan.md](docs/design/cluster-plan.md)).
 
 ## 4. Rules that you must obey
 

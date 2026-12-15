@@ -191,8 +191,8 @@ Seiji treats every tenant-written file as untrusted. At the end of a run, `copy_
 What the controls do not give:
 
 - **Authorship.** The SHA-256s are computed by Seiji after the copy. They prove that a file did not change after Seiji stored it, not who wrote it. A process of the tenant account (the user's XCTest code, for example) can write any new file into its tenant run dir during the run, and it lands in the evidence. It cannot replace a file that Seiji wrote. Treat the tenant files of a run as a statement of its user, recorded by Seiji.
-- **Image parsing.** `get_run_artifact` converts an image with `sips` as the daemon account, on the daemon's copy of a tenant-written file. `sips` parses data that the tenant controls.
-- **Download cost.** Each `evidence.zip` request builds a new zip with `ditto` in `<dataDir>/run/`. Seiji has no cache and no rate limit for it.
+- **Image parsing.** Seiji decodes images in its own process, as the daemon account, with the `image` crate (PNG and JPEG only): the preview of `get_run_artifact`, from the daemon's copy of a tenant-written file, and every screenshot, from the PNG that the device tool wrote and the daemon read back as the account with `cat`. Both parse data that the tenant controls.
+- **Download cost.** Each `evidence.zip` request builds a new zip with `ditto` (`zip` on Linux) in `<dataDir>/run/`. Seiji has no cache and no rate limit for it.
 
 ### Typed text and payloads
 

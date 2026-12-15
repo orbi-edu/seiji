@@ -34,7 +34,7 @@ flowchart LR
     serve["seiji serve"]
     db[("SQLite<br/>seiji.db")]
     evidence[("dataDir/runs<br/>evidence")]
-    tools["simctl, xcodebuild, axe,<br/>emulator, adb, maestro, sips"]
+    tools["simctl, xcodebuild, axe,<br/>emulator, adb, maestro"]
   end
   web["https build URLs,<br/>Maestro cheat sheet"]
 
@@ -66,7 +66,7 @@ flowchart LR
 | Evidence | The run dir layout, `copy_out` (tenant files into the daemon dir), the `Manifest` (schema `seiji.run.v1`), SHA-256s, `markdown`, the `maestro_steps` and `xctest_steps` parsers, `preview_jpeg` and `zip`. | `src/evidence.rs` |
 | `Store` | SQLite in WAL mode: users, leases (the usage ledger), builds and runs. Async methods that send every statement through two internal calls, `query` and `execute` (optionally one IMMEDIATE transaction). One connection behind a mutex, used only on a blocking thread (`spawn_blocking`). A 5 s busy timeout lets the CLI write while `seiji serve` runs. | `src/store.rs` |
 | `Runner` | Runs every host command as the right account: directly (`shared`) or through `sudo -n seiji exec-as` (`os_user`). Each command leads its own process group. Enforces timeouts and cancellation, and caps captured output at 32 MiB for each stream. `run_to_file` streams a command's stdout into a daemon file up to a byte cap. `interrupt` stops a group with SIGINT (for `recordVideo`). | `src/exec.rs` |
-| `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, `sips` for screenshots, app install (returns `InstalledApp`), orphan cleanup. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
+| `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, screenshots (JPEG through `src/jpeg.rs`), app install (returns `InstalledApp`), orphan cleanup. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
 | `Maestro` | Builds `maestro --device <id> --driver-host-port <port> test` and `hierarchy` calls. Optional: only with `maestro` in the config. | `src/maestro.rs` |
 | Root helpers | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as`: hidden subcommands that run as root through sudo and never read the config. `seiji tenant provision` creates tenant accounts; an admin runs it with sudo. | `src/tenant.rs`, `src/main.rs` |
 | CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
@@ -293,7 +293,7 @@ maestro --device <device id> --driver-host-port <driver port> test --no-ansi \
 - The environment adds `MAESTRO_CLI_NO_ANALYTICS=1`, `MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true`, `MAESTRO_DISABLE_UPDATE_CHECK=true`, and `JAVA_HOME` (from `maestro.javaHome`) and `ANDROID_HOME` (from `android.sdkRoot`) when they are set.
 - The timeout is `maestro.flowTimeoutSeconds`. On a timeout, the Runner kills the process group and the verdict is "the flow timed out (maestro.flowTimeoutSeconds)".
 - `inspect_screen` on Android runs `maestro --device <id> --driver-host-port <port> hierarchy --no-ansi --compact` with a 120 s timeout. On iOS it runs `axe --output json describe-ui --udid=<udid>` and renders the tree with `render_tree`.
-- Screenshots for the agent: `simctl io <udid> screenshot --type=png` or `adb -s <serial> exec-out screencap -p` into the lease dir, then `sips -Z 2000 -s format jpeg -s formatOptions 85`. The JPEG has its longest side at 2000 px or less. Screenshots in a run stay full-resolution PNGs.
+- Screenshots for the agent: `simctl io <udid> screenshot --type=png` or `adb -s <serial> exec-out screencap -p` into the lease dir. Seiji reads the PNG back with `cat` as the account, deletes it, and makes the JPEG in its own process (`src/jpeg.rs`, the `image` crate): it shrinks the image to fit in 2000 px on the longest side and encodes it at quality 85. Screenshots in a run stay full-resolution PNGs.
 
 ## Viewer sequence
 

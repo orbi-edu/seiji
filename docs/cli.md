@@ -33,9 +33,9 @@
 | `seiji serve` | daemon account `seiji` (launchd `UserName`) | It owns the data directory and is the only account sudoers lets run the root helpers. |
 | `seiji user …`, `seiji usage` | daemon account: `sudo -u seiji seiji …` | They open `seiji.db` for writing (WAL mode, table creation), with umask `077`. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
-| `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates macOS accounts and groups. |
+| `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates macOS accounts and groups. On Linux it refuses with `os_user isolation is not supported on Linux yet`. |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
-| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. |
+| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
 
 The examples below use `sudo -u seiji` as on a host. In local development (shared mode) you run everything as yourself ([install.md](install.md#15-local-development-shared-mode)).
@@ -172,7 +172,7 @@ Exercises the real host path for one user, as the daemon would, without a lease 
 | `simulator preferences table` | `--platform ios` | Creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666` if it does not exist, as `seiji serve` does at startup, and prints its state. Under `os_user` it fails unless the mode is `666`, because the simulators of every tenant account must write it; in shared mode it fails when the daemon account cannot write it. Without it, simulators keep no preference cache, and keys take seconds ([troubleshooting.md](troubleshooting.md#keys-are-seconds-late)). |
 | `create <platform> <model>` | always | Creates a device of the platform's `defaultModel`: simulator `seiji-doctor-<8 hex>`, or an emulator on the first free even port of `android.consolePortRange` that no active lease holds. |
 | `boot` | always | Waits for boot with the configured boot timeout. |
-| `screenshot` | always | Captures a JPEG through `sips`. |
+| `screenshot` | always | Captures a screenshot and converts it to JPEG. |
 | `accessibility tree (axe describe-ui)` | `--platform ios` | Reads the accessibility tree with `axe describe-ui` and prints the number of elements. |
 | `screen session (seiji-sim: capture, H.264, HID)` | `--platform ios` | Starts the viewer's screen helper as the user's account, waits up to 20 s for its decoder setup and first keyframe, then stops it. Prints the codec, the size, the keyframe's bytes and the time it took. Its HID connection opens before the first frame, so a pass shows that input can connect too; it does not prove that a touch reaches the app. |
 | `video and log capture (3 s)` | `--platform ios` | Starts `xcrun simctl io <udid> recordVideo` and `xcrun simctl spawn <udid> log stream` (predicate `process == "SpringBoard"`) as the user's account, waits 3 s, stops the video with `SIGINT` and the log stream, then prints both sizes. It fails with `video file exited <code>: <output>` when no video file was written. A log of 0 bytes does not fail the step. |

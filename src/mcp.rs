@@ -746,9 +746,7 @@ impl SeijiMcp {
             let kind = evidence::content_type(&args.path);
             let url = format!("{}/files/{}", self.pool.run_url(&args.run_id), args.path);
             if kind.starts_with("image/") {
-                return anyhow::Ok(CallToolResult::success(vec![jpeg(
-                    &evidence::preview_jpeg(&path, &self.pool.config).await?,
-                )]));
+                return anyhow::Ok(CallToolResult::success(vec![jpeg(&evidence::preview_jpeg(&path).await?)]));
             }
             let textual = kind.starts_with("text/")
                 || kind == "application/json"

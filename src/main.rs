@@ -438,6 +438,7 @@ fn build_pool(config: Config) -> Result<Arc<Pool>> {
 async fn serve(config: Config) -> Result<()> {
     init_tracing();
     let addr = format!("{}:{}", config.listen.host, config.listen.port);
+    #[cfg(target_os = "macos")]
     if config.ios.is_some() {
         share_prefs_table();
     }
@@ -473,6 +474,7 @@ async fn serve(config: Config) -> Result<()> {
 }
 
 /// Creates the simulators' preferences table before any simulator does (`src/simprefs.rs`).
+#[cfg(target_os = "macos")]
 fn share_prefs_table() {
     use seiji::simprefs::{NAME, REMEDY, Table, share};
     match share(NAME) {
@@ -520,15 +522,18 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
             "{}",
             runner.run(&account, spec, Duration::from_secs(30), &never).await?.check("seiji-sim --version")?.text()
         );
-        step("simulator preferences table");
-        let table = seiji::simprefs::share(seiji::simprefs::NAME)?;
-        println!("{}: {table}", seiji::simprefs::NAME);
-        let usable = match &account.os_user {
-            // Every tenant's simulators must write it, not only this user's.
-            Some(_) => table.is_shared(),
-            None => table.serves(unsafe { libc::geteuid() }),
-        };
-        anyhow::ensure!(usable, "{table}: {}", seiji::simprefs::REMEDY);
+        #[cfg(target_os = "macos")]
+        {
+            step("simulator preferences table");
+            let table = seiji::simprefs::share(seiji::simprefs::NAME)?;
+            println!("{}: {table}", seiji::simprefs::NAME);
+            let usable = match &account.os_user {
+                // Every tenant's simulators must write it, not only this user's.
+                Some(_) => table.is_shared(),
+                None => table.serves(unsafe { libc::geteuid() }),
+            };
+            anyhow::ensure!(usable, "{table}: {}", seiji::simprefs::REMEDY);
+        }
     }
 
     let model =

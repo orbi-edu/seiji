@@ -431,23 +431,14 @@ pub fn xctest_steps(tests_json: &Path) -> Vec<serde_json::Value> {
     out
 }
 
-/// A JPEG of a run image, longest side <= 2000 px, made with `sips` on the daemon's own copy.
-pub async fn preview_jpeg(src: &Path, config: &Config) -> Result<Vec<u8>> {
-    let dest = config.data_dir.join("run").join(format!("{}.jpg", uuid::Uuid::new_v4().simple()));
-    let out = tokio::process::Command::new("/usr/bin/sips")
-        .args(["-Z", "2000", "-s", "format", "jpeg", "-s", "formatOptions", "85"])
-        .arg(src)
-        .arg("--out")
-        .arg(&dest)
-        .output()
-        .await
-        .context("running sips")?;
-    let bytes = if out.status.success() { std::fs::read(&dest).ok() } else { None };
-    let _ = std::fs::remove_file(&dest);
-    bytes.with_context(|| format!("sips could not convert the image: {}", String::from_utf8_lossy(&out.stderr).trim()))
+/// A JPEG of a run image (`crate::jpeg`), made in-process from the daemon's own copy.
+pub async fn preview_jpeg(src: &Path) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+    tokio::task::spawn_blocking(move || crate::jpeg::encode(&bytes)).await?.context("converting the image")
 }
 
 /// Builds `evidence.zip` of a run dir into `dest` with `ditto` (keeps the run id as top folder).
+#[cfg(target_os = "macos")]
 pub async fn zip(dir: &Path, dest: &Path) -> Result<()> {
     let out = tokio::process::Command::new("/usr/bin/ditto")
         .args(["-c", "-k", "--keepParent"])
@@ -458,6 +449,24 @@ pub async fn zip(dir: &Path, dest: &Path) -> Result<()> {
         .context("running ditto")?;
     if !out.status.success() {
         bail!("ditto failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(())
+}
+
+/// Builds `evidence.zip` of a run dir into `dest` with `zip` (keeps the run id as top folder).
+#[cfg(not(target_os = "macos"))]
+pub async fn zip(dir: &Path, dest: &Path) -> Result<()> {
+    let (parent, name) = (dir.parent().context("the run dir has no parent")?, dir.file_name().context("no run id")?);
+    let out = tokio::process::Command::new("/usr/bin/zip")
+        .args(["-q", "-r", "-y"])
+        .arg(std::path::absolute(dest)?)
+        .arg(name)
+        .current_dir(parent)
+        .output()
+        .await
+        .context("running zip")?;
+    if !out.status.success() {
+        bail!("zip failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(())
 }
