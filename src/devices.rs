@@ -588,21 +588,15 @@ impl HostDevices {
         Ok(dest)
     }
 
-    async fn sips_jpeg(&self, ctx: &DeviceCtx, capture: CmdSpec) -> Result<Vec<u8>> {
-        let dir = ctx.dir();
-        let png = dir.join("screen.png");
+    /// Runs `capture` (it writes `screen.png` in the lease dir), reads the PNG back and deletes it
+    /// as the tenant, then makes the JPEG in-process.
+    async fn screenshot_jpeg(&self, ctx: &DeviceCtx, capture: CmdSpec) -> Result<Vec<u8>> {
+        let png = ctx.dir().join("screen.png");
         self.runner.run(&ctx.account, capture, SHORT, &CancellationToken::new()).await?.check("taking screenshot")?;
-        let jpg = dir.join("screen.jpg");
-        let spec = CmdSpec::sh(
-            r#"set -e; /usr/bin/sips -Z 2000 -s format jpeg -s formatOptions 85 "$1" --out "$2" >/dev/null; cat "$2"; rm -f "$1" "$2""#,
-            [png.as_os_str(), jpg.as_os_str()],
-        );
-        let out = self
-            .runner
-            .run(&ctx.account, spec, SHORT, &CancellationToken::new())
-            .await?
-            .check("encoding screenshot")?;
-        Ok(out.stdout)
+        let spec = CmdSpec::sh(r#"set -e; cat "$1"; rm -f "$1""#, [png.as_os_str()]);
+        let out =
+            self.runner.run(&ctx.account, spec, SHORT, &CancellationToken::new()).await?.check("reading screenshot")?;
+        tokio::task::spawn_blocking(move || crate::jpeg::encode(&out.stdout)).await?.context("encoding screenshot")
     }
 }
 
@@ -806,7 +800,7 @@ impl Devices for HostDevices {
                 ))?
             }
         };
-        self.sips_jpeg(ctx, capture).await
+        self.screenshot_jpeg(ctx, capture).await
     }
 
     async fn cleanup_orphans(&self, account: &Account, keep: &[String]) {

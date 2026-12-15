@@ -631,3 +631,21 @@ fn config_refuses_a_zero_build_limit() {
     let err = seiji::config::Config::parse(&config(0), &dir).unwrap_err();
     assert_eq!(format!("{err:#}"), "defaultQuota: monthlyMinutes must be >= 0 and the other limits >= 1");
 }
+
+#[test]
+fn config_refuses_os_user_isolation_outside_macos() {
+    let config = json!({
+        "seats": 1,
+        "capacity": { "ios": 0, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "os_user" },
+    })
+    .to_string();
+    let parsed = seiji::config::Config::parse(&config, &std::env::temp_dir());
+    if cfg!(target_os = "macos") {
+        assert_eq!(parsed.unwrap().isolation.mode, seiji::config::IsolationMode::OsUser);
+    } else {
+        let err = parsed.unwrap_err();
+        assert_eq!(format!("{err:#}"), "isolation.mode \"os_user\" is not supported on Linux yet; use \"shared\"");
+    }
+}

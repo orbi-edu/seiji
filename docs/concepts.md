@@ -377,7 +377,7 @@ Runs do not change billing. A run happens inside a lease, and the lease is what 
 
 ## Isolation modes
 
-`isolation.mode` decides as whom Seiji runs the device commands (`simctl`, `emulator`, `adb`, `maestro`, `axe`, `xcodebuild`, `sips`).
+`isolation.mode` decides as whom Seiji runs the device commands (`simctl`, `emulator`, `adb`, `maestro`, `axe`, `xcodebuild`).
 
 | | `os_user` | `shared` |
 |---|---|---|

@@ -433,7 +433,7 @@ The run result and the manifest list what was kept: `video` (true or false), `cr
 | `the run has no manifest yet` | `404` | Seiji could not write the run's manifest (the log has `writing its manifest:` or `closing a failed run:`). Check the free disk space. |
 | `status must be running, passed, failed, error or cancelled` | (`list_runs`) | Pass one of these values as `status`. |
 | `the run has no file "<path>"` | `404` | Seiji serves only the files the manifest lists, plus `manifest.json`. Use the `path` exactly as `get_run` lists it. A file under `dropped` was never kept. |
-| `ditto failed: <cause>` | `500` | `evidence.zip` could not be built in `<dataDir>/run/`. Seiji builds it again for every request. Check the free disk space. |
+| `ditto failed: <cause>` (`zip failed: <cause>` on Linux) | `500` | `evidence.zip` could not be built in `<dataDir>/run/`. Seiji builds it again for every request. Check the free disk space. |
 
 Links in tool results are server-relative (`/v1/runs/<run id>/…`) unless `listen.publicUrl` is set ([configuration.md](configuration.md#listen)). A client that cannot follow a relative link needs `listen.publicUrl`.
 
@@ -487,7 +487,7 @@ Seiji replaces characters outside `[A-Za-z0-9._-]` in file names with `_` and re
 
 ## Screenshots
 
-Seiji captures a PNG (`xcrun simctl io <udid> screenshot --type=png --display=1`, or `adb exec-out screencap -p`) and converts it with `/usr/bin/sips -Z 2000 -s format jpeg -s formatOptions 85`. The longest side is at most 2000 px, because vision models reject larger images. The size and quality are fixed in the code; there is no config key.
+Seiji captures a PNG (`xcrun simctl io <udid> screenshot --type=png --display=1`, or `adb exec-out screencap -p`), reads it back, and converts it to JPEG in its own process: quality 85, shrunk to fit in 2000 px on the longest side, because vision models reject larger images. The size and quality are fixed in the code; there is no config key.
 
 iOS screenshots and `recordVideo` explicitly select primary display 1. A multi-display simulator such as iPhone Duo otherwise fails with `Cannot choose between 2 displays`. This applies to doctor, standalone screenshots and recorded runs.
 
@@ -496,7 +496,8 @@ For iOS, Seiji waits for a nonempty AXe accessibility tree after `simctl bootsta
 | Message | Cause | Fix |
 |---|---|---|
 | `taking screenshot exited <code>: <output>` | simctl or adb could not capture the screen. | Make sure the device is booted (`budget_status` shows `ready`). |
-| `encoding screenshot exited <code>: <output>` | `sips` failed, often on an empty PNG. | Take the screenshot again. |
+| `reading screenshot exited <code>: <output>` | The capture wrote no PNG. | Take the screenshot again. |
+| `encoding screenshot: decoding the image: <cause>` | The PNG is empty or broken. | Take the screenshot again. |
 
 When a run does not pass, Seiji adds a screenshot of the screen to the result. If that capture fails, the result has no screenshot and no error about it. A `cancelled` run has no screenshot, because the device is being released.
 

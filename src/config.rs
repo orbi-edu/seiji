@@ -554,6 +554,9 @@ impl Config {
                 bail!("adminUsers: {name:?} is not a valid user name (1-32 chars of [a-z0-9-])");
             }
         }
+        if cfg!(not(target_os = "macos")) && config.isolation.mode == IsolationMode::OsUser {
+            bail!("isolation.mode \"os_user\" is not supported on Linux yet; use \"shared\"");
+        }
         if config.data_dir.is_relative() {
             config.data_dir = base_dir.join(&config.data_dir);
         }

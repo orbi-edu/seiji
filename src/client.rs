@@ -12,7 +12,41 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-const SERVICE: &str = "seiji";
+/// The login keychain holds the token on macOS. Elsewhere there is none: `seiji login` refuses,
+/// and `SEIJI_URL` with `SEIJI_TOKEN` is the only credential.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use security_framework::passwords;
+
+    const SERVICE: &str = "seiji";
+
+    pub fn set(url: &str, token: &[u8]) -> anyhow::Result<()> {
+        Ok(passwords::set_generic_password(SERVICE, url, token)?)
+    }
+
+    pub fn get(url: &str) -> anyhow::Result<Vec<u8>> {
+        Ok(passwords::get_generic_password(SERVICE, url)?)
+    }
+
+    pub fn delete(url: &str) {
+        let _ = passwords::delete_generic_password(SERVICE, url);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod keychain {
+    const NONE: &str = "seiji login needs the macOS keychain; set SEIJI_URL and SEIJI_TOKEN instead";
+
+    pub fn set(_url: &str, _token: &[u8]) -> anyhow::Result<()> {
+        anyhow::bail!(NONE)
+    }
+
+    pub fn get(_url: &str) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!(NONE)
+    }
+
+    pub fn delete(_url: &str) {}
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ClientFile {
@@ -89,8 +123,7 @@ pub async fn login(url: &str) -> Result<()> {
     let url = normalize(url)?;
     let token = read_token()?;
     let user = whoami(&url, &token).await?;
-    security_framework::passwords::set_generic_password(SERVICE, &url, token.as_bytes())
-        .context("storing the token in the keychain")?;
+    keychain::set(&url, token.as_bytes()).context("storing the token in the keychain")?;
     let path = client_file()?;
     std::fs::create_dir_all(path.parent().expect("has a parent"))?;
     std::fs::write(&path, serde_json::to_vec_pretty(&ClientFile { url: url.clone(), user: Some(user.clone()) })?)?;
@@ -105,7 +138,7 @@ pub fn logout() -> Result<()> {
         return Ok(());
     };
     let file: ClientFile = serde_json::from_slice(&bytes).context("reading client.json")?;
-    let _ = security_framework::passwords::delete_generic_password(SERVICE, &file.url);
+    keychain::delete(&file.url);
     std::fs::remove_file(&path)?;
     println!("signed out of {}", file.url);
     Ok(())
@@ -129,7 +162,7 @@ fn credential() -> std::result::Result<Credential, (&'static str, String)> {
     let path = client_file().map_err(|e| ("error", format!("{e:#}")))?;
     let bytes = std::fs::read(&path).map_err(|_| not_in())?;
     let file: ClientFile = serde_json::from_slice(&bytes).map_err(|e| ("error", format!("client.json: {e}")))?;
-    let token = security_framework::passwords::get_generic_password(SERVICE, &file.url).map_err(|_| not_in())?;
+    let token = keychain::get(&file.url).map_err(|_| not_in())?;
     let token = String::from_utf8(token).map_err(|_| ("error", "the stored token is not text".to_string()))?;
     Ok(Credential { url: file.url, token, user: file.user })
 }

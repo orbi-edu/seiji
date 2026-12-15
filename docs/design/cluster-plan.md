@@ -60,7 +60,7 @@
 | C9 | not started | | |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | not started | | |
-| L1 | in progress | | |
+| L1 | done | | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | not started | | |
 | K1 | not started | | |
 | K2 | not started | | |
@@ -350,6 +350,20 @@ Behaviour does not change.
 - **Tests:** the suite on macOS and Linux; a screenshot test checks size and JPEG output.
 - **Done:** both CI jobs pass. On a real Linux host with KVM, `seiji doctor --platform android`
   passes in `shared` mode (checked at I1).
+- **Notes:**
+  - Only `src/simprefs.rs` and the Darwin parts of `src/tenant.rs` are behind
+    `cfg(target_os = "macos")`. The rest of the iOS code compiles on Linux, and the config does
+    not refuse an `ios` section there. On Linux, `mod unsupported` in `src/tenant.rs` gives
+    `validate_tenant`, `exec_as`, `exec_drop`, `kill_as` and `provision`, which all fail with
+    "os_user isolation is not supported on Linux yet". L2 replaces that module and drops the
+    `os_user` check in `Config::parse`.
+  - `security-framework` is a macOS-only dependency. On Linux `seiji login` refuses, and the
+    other client commands need `SEIJI_URL` and `SEIJI_TOKEN`.
+  - `evidence.zip` is built with `ditto` on macOS and `/usr/bin/zip -r -y` on Linux, so a Linux
+    node (I1) needs the `zip` package.
+  - `src/jpeg.rs` makes every JPEG: screenshots (the daemon reads the PNG as the account with
+    `cat`) and run image previews. The daemon now decodes screenshots itself, not `sips` as the
+    account; [security.md](../security.md) says so.
 
 ### L2. Linux root helpers and services
 

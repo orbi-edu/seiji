@@ -4,20 +4,32 @@
 //! `/usr/local/bin/seiji exec-as *` and `/usr/local/bin/seiji kill-as *` as root. Both refuse any
 //! account that is not a member of the tenant group, is an admin, or is a system account, so the
 //! daemon can never act as anyone but a tenant.
+//!
+//! On Linux the root helpers and provisioning refuse to run: `os_user` isolation is macOS only
+//! for now (`seiji.json` validation refuses it too).
 
 use std::ffi::{CStr, CString, OsString};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "macos")]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 
 /// Fixed, not configurable: the root helpers must not trust a daemon-writable config for who
 /// counts as a tenant.
 pub const TENANT_GROUP: &str = "seiji-tenants";
+#[cfg(target_os = "macos")]
 const ADMIN_GID: u32 = 80;
+#[cfg(target_os = "macos")]
 const MIN_TENANT_UID: u32 = 501;
+#[cfg(target_os = "macos")]
 const TENANT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Debug, Clone)]
@@ -49,12 +61,14 @@ pub fn lookup(name: &str) -> Result<Option<OsAccount>> {
     }))
 }
 
+#[cfg(target_os = "macos")]
 fn group_gid(group: &str) -> Result<Option<u32>> {
     let cname = CString::new(group)?;
     let gr = unsafe { libc::getgrnam(cname.as_ptr()) };
     Ok((!gr.is_null()).then(|| unsafe { (*gr).gr_gid }))
 }
 
+#[cfg(target_os = "macos")]
 fn groups_of(account: &OsAccount) -> Result<Vec<u32>> {
     let cname = CString::new(account.name.as_str())?;
     let mut n: libc::c_int = 64;
@@ -74,6 +88,7 @@ fn groups_of(account: &OsAccount) -> Result<Vec<u32>> {
 }
 
 /// The account must exist, be in [`TENANT_GROUP`], not be an admin and not be a system account.
+#[cfg(target_os = "macos")]
 pub fn validate_tenant(name: &str) -> Result<OsAccount> {
     let account = lookup(name)?.with_context(|| format!("no macOS account {name:?}"))?;
     if account.uid < MIN_TENANT_UID {
@@ -99,6 +114,7 @@ pub struct ExecArgs {
     pub command: Vec<OsString>,
 }
 
+#[cfg(target_os = "macos")]
 fn require_root() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         bail!("must run as root (through sudo)");
@@ -108,6 +124,7 @@ fn require_root() -> Result<()> {
 
 /// Stage 1 (root, via sudo): re-exec through `launchctl asuser` so the command joins the tenant's
 /// per-user launchd domain, where its CoreSimulatorService lives.
+#[cfg(target_os = "macos")]
 pub fn exec_as(args: ExecArgs) -> Result<()> {
     require_root()?;
     let account = validate_tenant(&args.user)?;
@@ -128,6 +145,7 @@ pub fn exec_as(args: ExecArgs) -> Result<()> {
 }
 
 /// Stage 2 (root, inside the tenant's launchd domain): new session, drop to the tenant, exec.
+#[cfg(target_os = "macos")]
 pub fn exec_drop(args: ExecArgs) -> Result<()> {
     require_root()?;
     let account = validate_tenant(&args.user)?;
@@ -173,6 +191,7 @@ pub fn exec_drop(args: ExecArgs) -> Result<()> {
 }
 
 /// `initgroups`, `setgid`, `setuid`, in that order, then proves root cannot be regained.
+#[cfg(target_os = "macos")]
 unsafe fn drop_to(user: &CStr, uid: u32, gid: u32) -> std::io::Result<()> {
     unsafe {
         if libc::initgroups(user.as_ptr(), gid as libc::c_int) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0
@@ -188,6 +207,7 @@ unsafe fn drop_to(user: &CStr, uid: u32, gid: u32) -> std::io::Result<()> {
 
 /// Sends `signal` to process group `pgid` as the tenant: the kernel only lets it reach the
 /// tenant's own processes.
+#[cfg(target_os = "macos")]
 pub fn kill_as(user: &str, pgid: i32, signal: i32) -> Result<()> {
     require_root()?;
     if pgid <= 1 {
@@ -207,6 +227,7 @@ pub fn kill_as(user: &str, pgid: i32, signal: i32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn run(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program).args(args).output().with_context(|| format!("running {program}"))?;
     if !out.status.success() {
@@ -221,6 +242,7 @@ fn run(program: &str, args: &[&str]) -> Result<String> {
 }
 
 /// Smallest uid above every existing one, and at least 600.
+#[cfg(target_os = "macos")]
 fn next_uid() -> Result<u32> {
     let out = run("/usr/bin/dscl", &[".", "-list", "/Users", "UniqueID"])?;
     let max = out.lines().filter_map(|l| l.split_whitespace().last()?.parse::<u32>().ok()).max().unwrap_or(0);
@@ -230,6 +252,7 @@ fn next_uid() -> Result<u32> {
 /// Creates the tenant group and a hidden, non-admin macOS account in it that cannot log in,
 /// with a private home. Re-running it repairs a tenant account. It refuses to touch an existing
 /// account that is not already a tenant. Must run as root.
+#[cfg(target_os = "macos")]
 pub fn provision(os_user: &str) -> Result<OsAccount> {
     require_root()?;
     if !os_user.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -272,4 +295,36 @@ pub fn provision(os_user: &str) -> Result<OsAccount> {
     // Private home: other tenants (and the daemon) cannot read it; the daemon goes through exec-as.
     run("/bin/chmod", &["700", &home])?;
     Ok(account)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub use unsupported::*;
+
+/// Linux has no tenant accounts until the Linux root helpers land: every entry point refuses.
+#[cfg(not(target_os = "macos"))]
+mod unsupported {
+    use super::{ExecArgs, OsAccount};
+    use anyhow::{Result, bail};
+
+    const UNSUPPORTED: &str = "os_user isolation is not supported on Linux yet";
+
+    pub fn validate_tenant(_name: &str) -> Result<OsAccount> {
+        bail!(UNSUPPORTED)
+    }
+
+    pub fn exec_as(_args: ExecArgs) -> Result<()> {
+        bail!(UNSUPPORTED)
+    }
+
+    pub fn exec_drop(_args: ExecArgs) -> Result<()> {
+        bail!(UNSUPPORTED)
+    }
+
+    pub fn kill_as(_user: &str, _pgid: i32, _signal: i32) -> Result<()> {
+        bail!(UNSUPPORTED)
+    }
+
+    pub fn provision(_os_user: &str) -> Result<OsAccount> {
+        bail!(UNSUPPORTED)
+    }
 }
