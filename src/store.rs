@@ -604,7 +604,8 @@ impl Rqlite {
         let url = format!("{}/nodes?nonvoters&ver=2", self.url);
         let answer = self.http.get(&url).send().await.and_then(|r| r.error_for_status());
         let answer = answer.with_context(|| format!("asking rqlite at {} for its nodes", self.url))?;
-        Ok(answer.json::<Nodes>().await.context("reading rqlite's nodes")?.nodes)
+        let body = answer.bytes().await.context("reading rqlite's nodes")?;
+        Ok(serde_json::from_slice::<Nodes>(&body).context("reading rqlite's nodes")?.nodes)
     }
 }
 
