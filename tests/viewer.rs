@@ -579,9 +579,7 @@ async fn a_short_look_keeps_the_lease_from_idling_out() {
     let (token, lease) = device(&env, "alice").await;
     // Idle for longer than the 10 minute limit.
     let idle_since = seiji::store::now() - 11 * 60;
-    let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-    conn.execute("UPDATE leases SET last_activity_at = ?1 WHERE id = ?2", rusqlite::params![idle_since, lease])
-        .unwrap();
+    env.db.exec("UPDATE leases SET last_activity_at = ?1 WHERE id = ?2", json!([idle_since, lease])).await;
 
     // A few seconds of watching, without input, well under the 60 s between touches.
     let mut ws = open(&env, &token, &lease, false).await.ws().await;

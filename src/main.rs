@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use seiji::config::{Config, IsolationMode, Platform, Quota};
+use seiji::config::{Config, IsolationMode, Platform, Quota, StoreKind};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{self, Pool, account_for, free_console_port};
@@ -64,6 +64,13 @@ enum Cmd {
         user: String,
         #[arg(long, value_parser = ["ios", "android"], default_value = "ios")]
         platform: String,
+    },
+    /// The cluster: its replicated store.
+    Cluster {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(subcommand)]
+        cmd: ClusterCmd,
     },
     /// Client: sign in to a Seiji server (the token is read from stdin and kept in the keychain).
     Login {
@@ -240,6 +247,15 @@ enum TenantCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Load a single host's SQLite database into the empty rqlite that `store` names.
+    Import {
+        /// The SQLite file, `<dataDir>/seiji.db` of the host.
+        db: PathBuf,
+    },
+}
+
 fn valid_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 32
@@ -279,6 +295,7 @@ fn main() -> Result<()> {
         Cmd::Doctor { config, user, platform } => {
             runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
         }
+        Cmd::Cluster { config, cmd } => runtime()?.block_on(cluster_cmd(&Config::load(&config.config)?, cmd)),
         Cmd::Login { url } => runtime()?.block_on(seiji::client::login(&url)),
         Cmd::Logout => seiji::client::logout(),
         Cmd::Token { cmd: TokenCmd::Print { json } } => seiji::client::token_print(json),
@@ -304,7 +321,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     match cmd {
         UserCmd::Add { name, quota } => {
             valid_name(&name)?;
@@ -377,8 +394,24 @@ async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
     Ok(())
 }
 
+async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
+    match cmd {
+        ClusterCmd::Import { db } => cluster_import(config, &db).await,
+    }
+}
+
+async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
+    if config.store.kind != StoreKind::Rqlite {
+        bail!("store.kind is \"sqlite\"; set store.kind \"rqlite\" and store.url to import into rqlite");
+    }
+    let store = seiji::store::import_sqlite(db, &config.store).await?;
+    let url = config.store.url.as_deref().unwrap_or_default();
+    println!("imported {} into rqlite at {url}: {} users", db.display(), store.users().await?.len());
+    Ok(())
+}
+
 async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     let t = now();
     let (from, to) = match month {
         Some(m) => parse_month(m)?,
@@ -429,7 +462,7 @@ fn init_tracing() {
 
 async fn build_pool(config: Config) -> Result<Arc<Pool>> {
     let config = Arc::new(config);
-    let store = Arc::new(Store::open(&config.db_path()).await?);
+    let store = Arc::new(Store::open(&config).await?);
     let runner = Arc::new(Runner::new(&config)?);
     let devices: Arc<dyn Devices> = Arc::new(HostDevices::new(config.clone(), runner.clone()));
     Ok(Arc::new(Pool::new(config, store, runner, devices)))
@@ -489,7 +522,7 @@ fn share_prefs_table() {
 async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
     init_tracing();
     let config = Arc::new(config);
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(&config).await?;
     let user = store.user_by_name(name).await?.with_context(|| format!("no user {name:?}"))?;
     let runner = Arc::new(Runner::new(&config)?);
     let devices = HostDevices::new(config.clone(), runner.clone());

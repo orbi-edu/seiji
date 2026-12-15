@@ -1,6 +1,6 @@
 # `seiji` (command line)
 
-`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
+`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
 
 ## Contents
 
@@ -11,6 +11,7 @@
 - [`seiji usage`](#seiji-usage)
 - [`seiji tenant provision`](#seiji-tenant-provision)
 - [`seiji doctor`](#seiji-doctor)
+- [`seiji cluster import`](#seiji-cluster-import)
 - [`seiji login`](#seiji-login)
 - [`seiji logout`](#seiji-logout)
 - [`seiji token print`](#seiji-token-print)
@@ -31,7 +32,8 @@
 | Command | Run it as | Why |
 |---|---|---|
 | `seiji serve` | daemon account `seiji` (launchd `UserName`) | It owns the data directory and is the only account sudoers lets run the root helpers. |
-| `seiji user …`, `seiji usage` | daemon account: `sudo -u seiji seiji …` | They open `seiji.db` for writing (WAL mode, table creation), with umask `077`. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
+| `seiji user …`, `seiji usage` | daemon account: `sudo -u seiji seiji …` | They open the store for writing: `seiji.db` (WAL mode, table creation) with umask `077`, or rqlite with the daemon's TLS files. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
+| `seiji cluster import` | daemon account: `sudo -u seiji seiji cluster import …` | It reads the host's `seiji.db` and talks to rqlite with the daemon's TLS files. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
 | `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates macOS accounts and groups. On Linux it refuses with `os_user isolation is not supported on Linux yet`. |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
@@ -208,6 +210,25 @@ OK: seiji-alice can boot, capture and delete ios devices
 The values above show the shape of the output; yours differ. Any failed step exits 1 with the error. Under `os_user` this is the check for the untested paths: simctl for an account that never logged in to the GUI, through `launchctl asuser`, and AXe and `recordVideo` run as a tenant account through `exec-as`. If `create` or `boot` fails, use `isolation.mode: "shared"` ([configuration.md](configuration.md#isolation)). If an AXe step or the capture fails, see [troubleshooting.md](troubleshooting.md#axe-does-not-start).
 
 Doctor does not go through admission: its device is not counted against `capacity` or any budget. Run it when the host is quiet. In shared mode it runs in your SSH session, not under launchd, so a passing doctor does not prove the daemon's context.
+
+## `seiji cluster import`
+
+```sh
+seiji cluster import [-c PATH] <seiji.db>
+```
+
+Moves a single host to rqlite. It loads the SQLite file `<seiji.db>` (the host's `<dataDir>/seiji.db`) into the rqlite that the config's [`store`](configuration.md#store) section names, then applies the migrations the file lacks, as `Store::open` does. The config must have `store.kind` `"rqlite"`; otherwise it fails with `store.kind is "sqlite"; set store.kind "rqlite" and store.url to import into rqlite`.
+
+1. It refuses a file without a `users` table: `<path> is not a Seiji database: it has no users table`.
+2. It copies the file with SQLite's `VACUUM INTO`, so the copy is consistent and holds what the WAL still holds. Stop `seiji serve` first anyway: writes after the copy stay in the file only.
+3. It refuses an rqlite that holds any table or index: `rqlite at <url> is not empty: it holds <n> tables and indexes; import only into an empty rqlite`. So a second import changes nothing. It also refuses an `rqlited` without `-fk`.
+4. It sends the copy to rqlite's `/db/load`, which replaces rqlite's empty database on every node.
+
+```text
+imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users
+```
+
+Builds and run evidence stay in `<dataDir>`; the import moves only the database. Then set the same `store` section in the config of `seiji serve` and start it.
 
 ## `seiji login`
 

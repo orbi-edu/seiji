@@ -53,7 +53,7 @@
 | Design | done | #44 | [cluster.md](cluster.md) |
 | C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
 | C2 | done | | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
-| C3 | not started | | |
+| C3 | done | | `store` section (`kind`, `url`, TLS files); `Store::open(&Config)`; reads `level=weak`; writes retried only when provably not run; tests pick the backend with `SEIJI_TEST_STORE`; see [C3 notes](#c3-rqlite-backend) |
 | C4 | not started | | |
 | C5 | not started | | |
 | C6 | not started | | |
@@ -229,9 +229,9 @@ Behaviour does not change.
 
 - **Build:**
   - `src/store.rs`: an rqlite backend over HTTP (`reqwest`, already a dependency):
-    `/db/execute?transaction` for writes, `/db/query?level=strong` for reads that decide and
-    `level=weak` for lists; JSON values mapped to `Value`; per-statement errors mapped like
-    SQLite's; optional mutual TLS.
+    `/db/execute?transaction` for writes, `/db/query?level=weak` for reads (decisions happen
+    inside writes, never on a read); JSON values mapped to `Value`; per-statement errors mapped
+    like SQLite's; optional mutual TLS.
   - Config: a `store` section (`kind: "sqlite" | "rqlite"`, URL, TLS files), default SQLite at
     today's path; [configuration.md](../configuration.md).
   - `seiji cluster import <seiji.db>`: loads a SQLite file into an empty rqlite (`/db/load`).
@@ -239,6 +239,48 @@ Behaviour does not change.
   otherwise); a three-node `rqlited` on one machine keeps serving after one voter is killed. CI
   installs a pinned `rqlited` and runs both.
 - **Done:** both CI runs pass.
+- **Notes:**
+  - Backends: `enum Backend { Sqlite, Rqlite }` in `store.rs` behind the unchanged `query` and
+    `execute`; every `Store` method runs on both. `Store::open(&Config)` picks one;
+    `Store::open_sqlite(&Path)` and `Store::open_rqlite(&config::Store)` open one directly (tests,
+    the C4 harness). `config.store` is top-level (`config::Store`, `StoreKind`), not inside
+    `cluster`.
+  - Reads are `level=weak` (the leader answers after checking it leads). A store method that must
+    see the latest state puts its condition into a write (assertion, `WHERE`, `RETURNING`).
+  - Retry rule (`Retry` in `store.rs`, 5 s, backoff to 500 ms): a read after any connection error
+    or `503`; a write only after a connect error or `503 leader not found` (rqlite answers that
+    before Raft sees the request). A write that may have run is an error to the caller. During a
+    leader change a follower may still forward to the dead leader, so a few writes fail before a
+    new leader is known (the three-node test retries at test level).
+  - Without `?transaction`, rqlite runs the statements after a failed one: send one statement per
+    request without a transaction (as `execute_one` does).
+  - Values go out with `serde::Serialize` for `Stmt` (`[sql, params…]`) and `Value` (BLOB as a
+    byte array) and come back with `blob_array`. JSON has one number type: a number is an INTEGER
+    unless the column's declared type has REAL affinity or it has a fraction. rqlite leaves
+    `rows_affected` out of a `RETURNING` result; the store counts the returned rows instead.
+    `last_insert_id` is 0 there.
+  - Verified on rqlite 10.10: `CREATE TEMP TABLE` / named `CHECK` / `DROP TABLE` in one
+    transactional request (the error text is the same as SQLite's, and the temp table rolls back),
+    `RETURNING`, `ALTER TABLE`, partial unique indexes and `pragma_table_info` (the `meta`
+    bootstrap). `rqlited` must run with `-fk`; `Store::open` refuses one without foreign keys.
+  - `seiji cluster import`: `VACUUM INTO` a temp copy (consistent, WAL included), refuses a file
+    without `users` and a non-empty rqlite (any row in `sqlite_master`), `/db/load`, then the
+    migrations. `Cmd::Cluster { config, cmd: ClusterCmd }` and `cluster_cmd` in `src/main.rs` take
+    the other `cluster` subcommands.
+  - Tests: `tests/common/db.rs` has `TestDb` (the SQLite file or a fresh `rqlited`), `Rqlited`
+    (free ports, temp dir, `-fk`, killed on drop; `start(id, join)` joins by Raft address;
+    `start_with(…, Some(Tls))` for HTTPS with client certificates) and `rqlite_available()`.
+    `setup` honours `SEIJI_TEST_STORE=rqlite` (one `rqlited` per test; it fails without
+    `rqlited`); `env.db.exec`/`exec_batch`/`query_i64` replace direct `rusqlite` writes in tests.
+    `tests/store.rs` runs its tests as `<name>::sqlite` and `<name>::rqlite` (`on_both_backends!`).
+  - CI: the Linux job installs `rqlited` 10.10.2 (the Dockerfile's amd64 checksum; bump both
+    together) before `cargo test`, then runs `SEIJI_TEST_STORE=rqlite cargo test --test store
+    --test e2e --test admin --test runs`. The macOS job skips the rqlite tests.
+  - **C4:** a new table or migration needs nothing per backend; run the rqlite pass after
+    adding it. `unixepoch()` in a write is pinned by rqlite to the sending node's clock.
+  - **C5/C6:** the `rqlited` that `cluster init` and `node join` install needs `-fk`, and on a
+    device host `-http-verify-client` with the node's certificate as `store.certFile`: tenant
+    processes reach loopback ([security.md](../security.md#filesystem-layout-and-permissions)).
 
 ### C4. Nodes, heartbeat and the model catalog
 

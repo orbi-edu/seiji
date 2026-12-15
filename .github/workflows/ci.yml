@@ -31,8 +31,12 @@ jobs:
 
   linux:
     # Linux builds the Android path: the simulators' preferences table is left out, and the root
-    # helpers refuse to run until they have a Linux implementation.
+    # helpers refuse to run until they have a Linux implementation. It also runs the store on
+    # rqlite, with the rqlited version and checksum that the Dockerfile pins.
     runs-on: ubuntu-latest
+    env:
+      RQLITE_VERSION: 10.10.2
+      RQLITE_SHA256: c7b8611d14214054c95f444ab7ea3abf645ade0283b7a4a49824e3ff9a4e8ece
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -43,5 +47,14 @@ jobs:
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --all-targets --locked
+      - name: Install rqlited
+        run: |
+          name="rqlite-v$RQLITE_VERSION-linux-amd64"
+          curl -fsSLo "$RUNNER_TEMP/rqlite.tar.gz" "https://github.com/rqlite/rqlite/releases/download/v$RQLITE_VERSION/$name.tar.gz"
+          echo "$RQLITE_SHA256  $RUNNER_TEMP/rqlite.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/rqlite.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - name: Test
         run: cargo test --locked
+      - name: Test on rqlite
+        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test runs

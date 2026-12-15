@@ -146,10 +146,7 @@ async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
     // A running lease that started 11 minutes ago crosses the budget: the reaper releases it.
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     let id = lease["lease_id"].as_str().unwrap();
-    {
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        conn.execute("UPDATE leases SET started_at = ?1 WHERE id = ?2", rusqlite::params![t - 11 * 60, id]).unwrap();
-    }
+    env.db.exec("UPDATE leases SET started_at = ?1 WHERE id = ?2", json!([t - 11 * 60, id])).await;
     env.pool.reap().await.unwrap();
     let ended = env.pool.store.lease(id).await.unwrap().unwrap();
     assert_eq!(ended.end_reason.as_deref(), Some("budget_exhausted"));
@@ -175,15 +172,13 @@ async fn idle_leases_are_released_and_failed_boots_are_free() {
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     let id = lease["lease_id"].as_str().unwrap();
     let t = now();
-    {
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        // Booted 15 min ago, last tool call 11 min ago (idle limit 10).
-        conn.execute(
+    // Booted 15 min ago, last tool call 11 min ago (idle limit 10).
+    env.db
+        .exec(
             "UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3",
-            rusqlite::params![t - 15 * 60, t - 11 * 60, id],
+            json!([t - 15 * 60, t - 11 * 60, id]),
         )
-        .unwrap();
-    }
+        .await;
     env.pool.reap().await.unwrap();
     assert_eq!(env.pool.store.lease(id).await.unwrap().unwrap().end_reason.as_deref(), Some("idle"));
 
@@ -213,11 +208,8 @@ async fn expired_builds_are_deleted() {
     let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let dir = env.pool.apps_dir(user.id, app_id);
     assert!(dir.exists());
-    {
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        let old = now() - env.pool.config.app_retention_hours * 3600 - 1;
-        conn.execute("UPDATE apps SET created_at = ?1 WHERE id = ?2", rusqlite::params![old, app_id]).unwrap();
-    }
+    let old = now() - env.pool.config.app_retention_hours * 3600 - 1;
+    env.db.exec("UPDATE apps SET created_at = ?1 WHERE id = ?2", json!([old, app_id])).await;
     env.pool.reap().await.unwrap();
     assert!(!dir.exists());
     ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
@@ -346,16 +338,11 @@ async fn reaper_ends_leases_of_disabled_users_and_overlong_leases() {
     let (a, b) = (a["lease_id"].as_str().unwrap(), b["lease_id"].as_str().unwrap());
 
     env.pool.store.set_disabled("alice", true).await.unwrap();
-    {
-        // Bob's lease is 31 minutes old (limit 30) but was used a minute ago.
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        let t = now();
-        conn.execute(
-            "UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3",
-            rusqlite::params![t - 31 * 60, t - 60, b],
-        )
-        .unwrap();
-    }
+    // Bob's lease is 31 minutes old (limit 30) but was used a minute ago.
+    let t = now();
+    env.db
+        .exec("UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3", json!([t - 31 * 60, t - 60, b]))
+        .await;
     env.pool.reap().await.unwrap();
     assert_eq!(env.pool.store.lease(a).await.unwrap().unwrap().end_reason.as_deref(), Some("user_disabled"));
     assert_eq!(env.pool.store.lease(b).await.unwrap().unwrap().end_reason.as_deref(), Some("max_lease_duration"));
@@ -389,8 +376,7 @@ async fn releasing_during_boot_is_billed_and_destroys_the_device() {
     let lease = env.pool.store.lease(&id).await.unwrap().unwrap();
     assert_eq!(lease.end_reason.as_deref(), Some("released"));
     assert_eq!(env.fake.destroyed.lock().unwrap().as_slice(), std::slice::from_ref(&id));
-    let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-    let billable: i64 = conn.query_row("SELECT billable FROM leases WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+    let billable = env.db.query_i64("SELECT billable FROM leases WHERE id = ?1", json!([id])).await;
     assert_eq!(billable, 1);
 }
 
