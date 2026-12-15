@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod ca;
 pub mod client;
 pub mod cluster;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod ios;
 pub mod jpeg;
 pub mod maestro;
 pub mod mcp;
+pub mod node_api;
 pub mod pool;
 pub mod release;
 pub mod runs;

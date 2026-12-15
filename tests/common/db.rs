@@ -2,10 +2,12 @@
 //!
 //! `SEIJI_TEST_STORE=rqlite` puts every test that calls `setup` on rqlite, one `rqlited` per test;
 //! without it they use SQLite. `tests/store.rs` runs on both, on rqlite only when `rqlited` is on
-//! `PATH`.
+//! `PATH`. [`Rqlited::front`] puts a fake follower between Seiji and the node, which answers
+//! chosen requests with rqlite's forwarding error.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -53,7 +55,7 @@ impl TestDb {
     pub fn store_config(&self) -> Option<Value> {
         match self {
             TestDb::Sqlite(_) => None,
-            TestDb::Rqlite(r) => Some(json!({ "kind": "rqlite", "url": r.url() })),
+            TestDb::Rqlite(r) => Some(json!({ "kind": "rqlite", "url": r.store_url() })),
         }
     }
 
@@ -145,6 +147,81 @@ pub struct Rqlited {
     tls: Option<Tls>,
     client: reqwest::Client,
     dir: tempfile::TempDir,
+    /// The fake follower that Seiji talks to instead, once [`Rqlited::front`] started it.
+    front: Option<Front>,
+}
+
+/// One kind of request that the [`Front`] fails, as a follower does when its forwarding to a dead
+/// leader fails: `200` with a top-level `error`.
+pub struct Fault {
+    /// The start of the request's path, e.g. `/db/execute`.
+    pub path: &'static str,
+    /// Text that the request's body contains.
+    pub body: &'static str,
+    /// Whether the request reaches `rqlited` first and applies, as when the leader committed it
+    /// and died before it answered.
+    pub applied: bool,
+    /// How many matching requests fail.
+    pub times: usize,
+}
+
+/// The faults a [`Front`] has still to answer. A request takes the first matching fault.
+#[derive(Clone, Default)]
+pub struct Faults(Arc<Mutex<Vec<Fault>>>);
+
+impl Faults {
+    pub fn add(&self, fault: Fault) {
+        self.0.lock().unwrap().push(fault);
+    }
+
+    /// How many failures the faults have still to give.
+    pub fn left(&self) -> usize {
+        self.0.lock().unwrap().iter().map(|f| f.times).sum()
+    }
+
+    /// Takes one failure for a request to `path` with `body`; `Some(applied)` when one matches.
+    fn take(&self, path: &str, body: &[u8]) -> Option<bool> {
+        let body = String::from_utf8_lossy(body);
+        let mut faults = self.0.lock().unwrap();
+        let fault = faults.iter_mut().find(|f| f.times > 0 && path.starts_with(f.path) && body.contains(f.body))?;
+        fault.times -= 1;
+        Some(fault.applied)
+    }
+}
+
+/// An HTTP server that passes requests on to one `rqlited`, except those a [`Fault`] fails.
+struct Front {
+    url: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn front_answer(
+    axum::extract::State((faults, target, client)): axum::extract::State<(Faults, String, reqwest::Client)>,
+    req: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (parts, body) = req.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let fault = faults.take(parts.uri.path(), &body);
+    let failed = || {
+        let error = json!({ "error": "fake follower: forwarding to the leader failed: connection refused" });
+        (axum::http::StatusCode::OK, axum::Json(error)).into_response()
+    };
+    if fault == Some(false) {
+        return failed();
+    }
+    let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let mut sent = client.request(parts.method, format!("{target}{path}")).body(body);
+    if let Some(kind) = parts.headers.get(axum::http::header::CONTENT_TYPE) {
+        sent = sent.header(axum::http::header::CONTENT_TYPE, kind);
+    }
+    let res = sent.send().await.unwrap();
+    let status = axum::http::StatusCode::from_u16(res.status().as_u16()).unwrap();
+    let answer = res.bytes().await.unwrap();
+    if fault == Some(true) {
+        return failed();
+    }
+    (status, answer).into_response()
 }
 
 fn free_port() -> u16 {
@@ -154,11 +231,12 @@ fn free_port() -> u16 {
 impl Rqlited {
     /// Starts node `id`, as a new cluster or joining the one at `join` (a Raft address).
     pub async fn start(id: &str, join: Option<&str>) -> Rqlited {
-        Self::start_with(id, join, None).await
+        Self::start_with(id, join, None, true).await
     }
 
-    /// Like [`Rqlited::start`]; with `tls`, the HTTP API is HTTPS with client certificates.
-    pub async fn start_with(id: &str, join: Option<&str>, tls: Option<Tls>) -> Rqlited {
+    /// Like [`Rqlited::start`]; with `tls`, the HTTP API is HTTPS with client certificates; with
+    /// `fk`, foreign keys are on (`-fk`).
+    pub async fn start_with(id: &str, join: Option<&str>, tls: Option<Tls>, fk: bool) -> Rqlited {
         let mut client = reqwest::Client::builder().timeout(Duration::from_secs(10));
         if let Some(tls) = &tls {
             let ca = reqwest::Certificate::from_pem(&std::fs::read(&tls.ca).unwrap()).unwrap();
@@ -173,7 +251,10 @@ impl Rqlited {
             let dir = tempfile::tempdir().unwrap();
             let (http, raft) = (format!("127.0.0.1:{}", free_port()), format!("127.0.0.1:{}", free_port()));
             let mut cmd = Command::new("rqlited");
-            cmd.args(["-node-id", id, "-http-addr", &http, "-raft-addr", &raft, "-fk"]);
+            cmd.args(["-node-id", id, "-http-addr", &http, "-raft-addr", &raft]);
+            if fk {
+                cmd.arg("-fk");
+            }
             if let Some(join) = join {
                 cmd.args(["-join", join]);
             }
@@ -185,7 +266,7 @@ impl Rqlited {
             let log = std::fs::File::create(dir.path().join("rqlited.log")).unwrap();
             cmd.arg(dir.path().join("data")).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log);
             let child = cmd.spawn().expect("starting rqlited");
-            let mut node = Rqlited { child, http, raft, tls: tls.clone(), client: client.clone(), dir };
+            let mut node = Rqlited { child, http, raft, tls: tls.clone(), client: client.clone(), dir, front: None };
             if node.ready().await {
                 return node;
             }
@@ -193,7 +274,9 @@ impl Rqlited {
         panic!("rqlited did not start");
     }
 
-    /// Waits until the node serves and knows a leader; `false` when it exited first.
+    /// Waits until the node serves and knows a leader; `false` when it exited first. Another
+    /// test's `rqlited` can hold the port this one failed to bind, so the node that answers must
+    /// keep its data in this node's temp dir.
     async fn ready(&mut self) -> bool {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
@@ -201,12 +284,19 @@ impl Rqlited {
                 return false;
             }
             let res = self.client.get(format!("{}/readyz", self.url())).send().await;
-            if res.is_ok_and(|r| r.status().is_success()) {
-                return true;
+            if res.is_ok_and(|r| r.status().is_success()) && self.serves_this_dir().await {
+                return self.child.try_wait().unwrap().is_none();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("rqlited {} is not ready after 30 s:\n{}", self.http, self.log());
+    }
+
+    /// Whether the node at this node's address reports its data dir under this node's temp dir.
+    async fn serves_this_dir(&self) -> bool {
+        let Ok(res) = self.client.get(format!("{}/status", self.url())).send().await else { return false };
+        let status: Value = res.json().await.unwrap_or_default();
+        status["store"]["dir"].as_str().is_some_and(|dir| Path::new(dir).starts_with(self.dir.path()))
     }
 
     pub fn url(&self) -> String {
@@ -214,11 +304,31 @@ impl Rqlited {
         format!("{scheme}://{}", self.http)
     }
 
-    /// A `store` config section for this node.
+    /// The URL Seiji talks to: the [`Front`] once it runs, else the node.
+    pub fn store_url(&self) -> String {
+        self.front.as_ref().map_or_else(|| self.url(), |f| f.url.clone())
+    }
+
+    /// Starts a fake follower in front of this node (plain HTTP; not with `tls`) and returns its
+    /// faults. From now on [`Rqlited::store_config`] names it; the tests' own statements still go
+    /// to the node.
+    pub async fn front(&mut self) -> Faults {
+        assert!(self.tls.is_none(), "the front speaks plain HTTP");
+        let faults = Faults::default();
+        let app =
+            axum::Router::new().fallback(front_answer).with_state((faults.clone(), self.url(), reqwest::Client::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        self.front = Some(Front { url, task });
+        faults
+    }
+
+    /// A `store` config section for this node, or for its [`Front`] once it runs.
     pub fn store_config(&self) -> config::Store {
         config::Store {
             kind: StoreKind::Rqlite,
-            url: Some(self.url()),
+            url: Some(self.store_url()),
             ca_file: self.tls.as_ref().map(|t| t.ca.clone()),
             cert_file: self.tls.as_ref().map(|t| t.client_cert.clone()),
             key_file: self.tls.as_ref().map(|t| t.client_key.clone()),
@@ -250,6 +360,9 @@ impl Rqlited {
 
 impl Drop for Rqlited {
     fn drop(&mut self) {
+        if let Some(front) = &self.front {
+            front.task.abort();
+        }
         self.kill();
     }
 }

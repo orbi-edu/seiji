@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{self, Pool, account_for, free_console_port};
 use seiji::store::{Store, month_label, month_window, now, parse_month};
-use seiji::{http, tenant};
+use seiji::{http, node_api, tenant};
 
 #[derive(Parser)]
 #[command(
@@ -303,6 +303,21 @@ enum ClusterCmd {
         #[command(subcommand)]
         cmd: Option<ModelsCmd>,
     },
+    /// The cluster CA.
+    Ca {
+        #[command(subcommand)]
+        cmd: CaCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaCmd {
+    /// Make a new cluster CA: an offline root and the enrollment CA under it. Never overwrites.
+    Init {
+        /// The directory for the four PEM files; created with mode 700 when missing.
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -371,6 +386,7 @@ fn main() -> Result<()> {
         Cmd::Doctor { config, user, platform } => {
             runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
         }
+        Cmd::Cluster { cmd: ClusterCmd::Ca { cmd: CaCmd::Init { dir } }, .. } => ca_init(&dir),
         Cmd::Cluster { config, cmd } => runtime()?.block_on(cluster_cmd(&Config::load(&config.config)?, cmd)),
         Cmd::Login { url } => runtime()?.block_on(seiji::client::login(&url)),
         Cmd::Logout => seiji::client::logout(),
@@ -573,7 +589,20 @@ async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
         ClusterCmd::Drain { node } => cluster_set_state(config, &node, DRAINING).await,
         ClusterCmd::Undrain { node } => cluster_set_state(config, &node, ACTIVE).await,
         ClusterCmd::Models { cmd } => cluster_models(config, cmd).await,
+        ClusterCmd::Ca { .. } => unreachable!("seiji cluster ca needs no config"),
     }
+}
+
+fn ca_init(dir: &Path) -> Result<()> {
+    let files = seiji::ca::init(dir)?;
+    println!("root CA        {}", files.root_cert.display());
+    println!("root CA key    {}", files.root_key.display());
+    println!("enrollment CA  {}", files.enrollment_cert.display());
+    println!("enrollment key {}", files.enrollment_key.display());
+    println!();
+    println!("Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.");
+    println!("Every node trusts {}; the enrollment CA signs node certificates.", files.root_cert.display());
+    Ok(())
 }
 
 async fn cluster_nodes(config: &Config) -> Result<()> {
@@ -723,6 +752,9 @@ async fn serve(config: Config) -> Result<()> {
     let shutdown = CancellationToken::new();
     cluster::start(&pool, shutdown.clone()).await?;
     seiji::updater::listen(pool.clone(), shutdown.clone())?;
+    if let Some(addr) = node_api::start(&pool, node_api::DENY_LIST_REFRESH, shutdown.clone()).await? {
+        tracing::info!("node API listening on https://{addr}/node/v1/");
+    }
     pool.spawn_reaper(shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
