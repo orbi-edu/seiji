@@ -24,7 +24,7 @@
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
 - The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) do not read it either.
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
-- `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. A build outside a git checkout prints `seiji <version>`.
+- `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
 ## Which account runs what
 
@@ -299,7 +299,7 @@ On failure, `--json` prints `{"error":{"code","message"}}` and exits 1. The code
 |---|---|
 | `not_logged_in` | No credential ([`seiji token print`](#seiji-token-print)). |
 | `unreachable` | `GET /v1/me` failed, or the server refused the token. |
-| `no_commit` | The server does not report its commit: it runs a Seiji older than `seiji update`, or one built outside a git checkout. |
+| `no_commit` | The server does not report its commit: it runs a Seiji older than `seiji update`, or one built outside a git checkout without `SEIJI_COMMIT`. |
 | `busy` | Another `seiji update` holds `~/Library/Caches/seiji/update.lock`. |
 | `failed` | git, cargo or Tern failed. The message names the step. |
 

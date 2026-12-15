@@ -363,23 +363,22 @@ impl Pool {
         options.validate()?;
         let user = self.fresh_user(user).await?;
         let ev = &self.config.evidence;
-        // Read the stored bytes first: the reservation lock is a std mutex and must not be held
-        // across the store await.
-        let kept = self.store.evidence_bytes(user.id).await?.max(0) as u64;
-        let budget = {
-            let mut reserved = self.evidence_reserved.lock().expect("reservation mutex");
-            let held = kept + reserved.get(&user.id).copied().unwrap_or(0);
-            if held >= ev.max_bytes_per_user {
-                bail!(
-                    "evidence quota full: {held} of {} bytes kept or reserved by running runs; runs expire {}h after they end",
-                    ev.max_bytes_per_user,
-                    ev.retention_hours
-                );
-            }
-            let budget = ev.max_run_bytes.min(ev.max_bytes_per_user - held);
-            *reserved.entry(user.id).or_default() += budget;
-            budget
-        };
+        // The gate makes reservations one at a time. Under it, the reservations are read before
+        // the stored bytes: a run writes its bytes before it returns its reservation, so a run
+        // that ends in between is counted once or twice, never zero times.
+        let gate = self.evidence_gate.lock().await;
+        let reserved = self.evidence_reserved.lock().expect("reservation mutex").get(&user.id).copied().unwrap_or(0);
+        let held = self.store.evidence_bytes(user.id).await?.max(0) as u64 + reserved;
+        if held >= ev.max_bytes_per_user {
+            bail!(
+                "evidence quota full: {held} of {} bytes kept or reserved by running runs; runs expire {}h after they end",
+                ev.max_bytes_per_user,
+                ev.retention_hours
+            );
+        }
+        let budget = ev.max_run_bytes.min(ev.max_bytes_per_user - held);
+        *self.evidence_reserved.lock().expect("reservation mutex").entry(user.id).or_default() += budget;
+        drop(gate);
         let _reservation = Reservation { pool: self, user_id: user.id, bytes: budget };
         let lease = self.peek_lease(&user, lease_id).await?;
         if !matches!(engine, Engine::Flow { .. }) {

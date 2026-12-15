@@ -63,6 +63,7 @@ CI (`.github/workflows/ci.yml`) runs on `macos-15` and `ubuntu-latest` with `RUS
 | `tests/e2e.rs` | Leases, budgets, uploads, the reaper and `run_flow`. Real HTTP server, real MCP client, real SQLite and real `Pool` |
 | `tests/admin.rs` | Admin authorization (401/403), admin listing, admin PUT limits, `/v1/me` `is_admin`, unlimited budget admission and metering, zero-vs-unlimited, concurrency/capacity/time enforcement with unlimited budgets, CLI partial update preservation, and the SQLite migration |
 | `tests/runs.rs` | Recorded runs (`run_actions`, `run_xctest`), evidence files and hashes, the HTTP downloads, the evidence quota and retention, and the native device tools |
+| `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations |
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
@@ -112,6 +113,18 @@ Each test starts its own server on `127.0.0.1` and a free port. Tests that need 
 | `large_finite_budget_admits_without_overflow` | A user with `monthly_minutes: i64::MAX` acquires a device without i64 overflow in the budget comparison |
 | `config_refuses_a_zero_build_limit` | `Config::parse` accepts `defaultQuota.maxBuilds: 3` and refuses `0` with `defaultQuota: monthlyMinutes must be >= 0 and the other limits >= 1` |
 | `config_accepts_os_user_isolation_on_every_platform` | `Config::parse` accepts `isolation.mode: "os_user"` on macOS and Linux |
+
+### `tests/store.rs`
+
+Each test opens a `Store` on a temporary file. No server runs, and no `Pool` lock is involved.
+
+| Test | What it checks |
+|---|---|
+| `two_admissions_for_the_last_slot_give_one_lease` | Two stores on one file (two connections) admit two users' leases for one iOS slot at the same time, 20 times. Each time exactly one lease exists and the other call fails with `host is full: 1/1 ios devices in use; try again later` |
+| `admission_refusals_say_why` | `Store::admit` refuses with today's messages: the budget (`monthly budget exhausted: 2.0 of 1 device-minutes used in 2026-11`, and a zero budget), concurrency across platforms, a disabled user, a user that no longer exists, capacity per platform, and an Android lease without a console port. An unlimited budget admits. A second active lease on a used driver port fails on the unique index. No refused lease is in the ledger |
+| `a_lease_ends_once` | Two concurrent `end_lease` calls on one lease: exactly one returns `true`. Later calls, and calls for an unknown lease, return `false` |
+| `a_user_with_an_active_lease_is_not_removed` | `remove_user` refuses with `"alice" holds 1 device(s); ...` and keeps the user. After the lease ends it removes the user and the user's leases and returns the id; a second call fails with `no user "alice"` |
+| `databases_from_before_schema_versions_open_and_migrate_once` | A database with the first release's `users` table and one with the last columns, both without `meta`, open three times each. The user survives and `schema_version` is 3. Two stores that create one database at the same time both open it |
 
 ### `tests/runs.rs`
 

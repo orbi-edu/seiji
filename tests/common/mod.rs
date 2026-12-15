@@ -382,7 +382,7 @@ pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
         config[k] = v.clone();
     }
     let config = Arc::new(Config::parse(&config.to_string(), dir.path()).unwrap());
-    let store = Arc::new(Store::open(&config.db_path()).unwrap());
+    let store = Arc::new(Store::open(&config.db_path()).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
     let fake = Arc::new(FakeDevices::default());
     let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));

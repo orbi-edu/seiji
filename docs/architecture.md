@@ -64,7 +64,7 @@ flowchart LR
 | iOS commands | Pure builders of `simctl` and AXe command lines, `parse_axe` (the AXe JSON envelope), and the shell scripts `INSTALL_SCRIPT`, `XCTEST_SCRIPT` and `CRASHES_SCRIPT`. `valid_test_id` checks XCTest filters. | `src/ios.rs` |
 | Simulator preferences table | `share` creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666`, or reports who can write it. `seiji serve` calls it at startup when iOS is configured, before any simulator; `seiji doctor` checks it for the user's account. | `src/simprefs.rs` |
 | Evidence | The run dir layout, `copy_out` (tenant files into the daemon dir), the `Manifest` (schema `seiji.run.v1`), SHA-256s, `markdown`, the `maestro_steps` and `xctest_steps` parsers, `preview_jpeg` and `zip`. | `src/evidence.rs` |
-| `Store` | SQLite in WAL mode: users, leases (the usage ledger), builds and runs. Async methods that send every statement through two internal calls, `query` and `execute` (optionally one IMMEDIATE transaction). One connection behind a mutex, used only on a blocking thread (`spawn_blocking`). A 5 s busy timeout lets the CLI write while `seiji serve` runs. | `src/store.rs` |
+| `Store` | SQLite in WAL mode: users, leases (the usage ledger), builds and runs. Async methods that send every statement through two internal calls, `query` and `execute` (optionally one IMMEDIATE transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. One connection behind a mutex, used only on a blocking thread (`spawn_blocking`). A 5 s busy timeout lets the CLI write while `seiji serve` runs. | `src/store.rs` |
 | `Runner` | Runs every host command as the right account: directly (`shared`) or through `sudo -n seiji exec-as` (`os_user`). Each command leads its own process group. Enforces timeouts and cancellation, and caps captured output at 32 MiB for each stream. `run_to_file` streams a command's stdout into a daemon file up to a byte cap. `interrupt` stops a group with SIGINT (for `recordVideo`). | `src/exec.rs` |
 | `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, screenshots (JPEG through `src/jpeg.rs`), app install (returns `InstalledApp`), orphan cleanup. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
 | `Maestro` | Builds `maestro --device <id> --driver-host-port <port> test` and `hierarchy` calls. Optional: only with `maestro` in the config. | `src/maestro.rs` |
@@ -136,7 +136,7 @@ flowchart TB
 
 `GET /v1/leases/{lease_id}/forward` takes steps 1 and 2, then upgrades to a WebSocket that stays open as a tunnel for `seiji forward`. It takes no op lock. [apps.md](apps.md#how-the-tunnel-works) shows how the tunnel carries a connection, and [security.md](security.md#tunnels-seiji-forward) what it can reach.
 
-The admin endpoints (`GET /v1/admin/users`, `PUT /v1/admin/users/{id}/limits`, `GET /v1/admin/leases`, `POST /v1/admin/leases/{lease_id}/viewer`, `GET` and `PUT /v1/admin/viewer`, `GET /v1/admin/viewer/trace`) take steps 1 and 2, then check that the caller's name is in `adminUsers` (from the config, not the database). A non-admin caller gets `403`. The limits PUT also holds the admission lock so a concurrent `acquire_device` sees the new limits. The admin viewer link is the one lease lookup that skips the owner check (`Pool::admin_lease`). The viewer settings live in memory (`Viewers::settings`), start from `seiji.json` and go back to it at a restart. [mcp.md](mcp.md#get-v1adminusers) gives the interface.
+The admin endpoints (`GET /v1/admin/users`, `PUT /v1/admin/users/{id}/limits`, `GET /v1/admin/leases`, `POST /v1/admin/leases/{lease_id}/viewer`, `GET` and `PUT /v1/admin/viewer`, `GET /v1/admin/viewer/trace`) take steps 1 and 2, then check that the caller's name is in `adminUsers` (from the config, not the database). A non-admin caller gets `403`. Admission reads the limits in its own store request, so an `acquire_device` that starts after the limits PUT sees the new limits. The admin viewer link is the one lease lookup that skips the owner check (`Pool::admin_lease`). The viewer settings live in memory (`Viewers::settings`), start from `seiji.json` and go back to it at a restart. [mcp.md](mcp.md#get-v1adminusers) gives the interface.
 
 ## Acquire sequence
 
@@ -151,12 +151,11 @@ sequenceDiagram
 
   A->>M: tools/call acquire_device(platform, model)
   M->>P: acquire(user, platform, model)
-  P->>P: resolve model
+  P->>P: resolve model, resolve the user's account
   P->>P: lock admission
-  P->>S: user_by_id, used_seconds, active_leases
-  P->>P: check budget, concurrency, capacity, pick ports
-  P->>P: resolve the user's account
-  P->>S: insert_lease(status booting)
+  P->>S: active_leases
+  P->>P: pick ports
+  P->>S: admit(lease): assert user, budget, concurrency, capacity, console port, then insert (status booting)
   P->>P: take op lock, register lease runtime
   P->>P: unlock admission
   P->>D: create(ctx)
@@ -181,7 +180,7 @@ sequenceDiagram
   end
 ```
 
-- Admission holds the admission lock for the checks, the account lookup and the insert. Create and boot run under the lease's op lock, so a slow boot blocks no other user.
+- `Store::admit` is one store request in one transaction. Named `CHECK` assertions on a temporary table check the user, the budget, the concurrency and the capacity, then the request inserts the lease; a failed assertion rolls back the request, and the store turns its name into the error message. The admission lock covers only port selection, the request and the runtime insert, so two admissions in one process never pick the same port; partial unique indexes on the active leases' ports guard the rest. Create and boot run under the lease's op lock, so a slow boot blocks no other user.
 - The op lock is taken before the lease is visible to `release`. A release during the boot records its reason in the lease runtime, cancels the boot, and waits for the op lock. `acquire` then ends the lease with that reason and deletes the device.
 - `set_device_id` runs before the boot, so a crash during the boot still leaves the device id for [recovery](#startup-recovery).
 - `mark_ready` changes only a `booting` lease. It sets `last_activity_at`, so the idle clock starts at ready.
@@ -202,8 +201,9 @@ sequenceDiagram
 
   A->>P: run_actions(lease_id, actions, options)
   P->>P: validate every action, redact secret text for the manifest
-  P->>S: evidence_bytes(user) plus reserved budgets below evidence.maxBytesPerUser
-  P->>P: reserve the run byte budget in evidence_reserved
+  P->>P: lock evidence_gate, read the budgets reserved in evidence_reserved
+  P->>S: evidence_bytes(user): kept plus reserved below evidence.maxBytesPerUser
+  P->>P: reserve the run byte budget in evidence_reserved, unlock evidence_gate
   P->>P: resolve own ready lease, lock op lock, touch_lease
   P->>P: mkdir dataDir/runs/USER/RUN/steps (daemon account)
   P->>R: mkdir -p RUN/steps, create RUN/.started (tenant dir, as tenant)
@@ -243,7 +243,7 @@ sequenceDiagram
   P-->>A: summary, manifest_sha256, JPEG if failed or error, or the recording error
 ```
 
-- The validation and the quota check run before the op lock. A refused call creates no run. The check counts the bytes of the user's finished runs plus the budgets that the user's running runs reserved (`Pool.evidence_reserved`), so parallel runs cannot overshoot the quota together. The reservation is returned when the run ends, however it ends.
+- The validation and the quota check run before the op lock. A refused call creates no run. The check counts the bytes of the user's finished runs plus the budgets that the user's running runs reserved (`Pool.evidence_reserved`), so parallel runs cannot overshoot the quota together. Reservations happen one at a time under `Pool.evidence_gate`, which reads the reservations before the stored bytes: a run writes its bytes before it returns its reservation, so a run that ends during the check counts once or twice, never zero times. The reservation is returned when the run ends, however it ends.
 - A failure while recording the evidence closes the run with `close_run_with_error`: an `error` manifest with the warning "recording the run failed" and `finish_run`. The tool fails with `run <run id> failed while recording its evidence: ...`. No run stays `running`.
 - Every step of the run, from the tenant dir to `finish_run`, happens under the op lock. No other operation reaches the device in between.
 - Each AXe command has the timeout `axe.stepTimeoutSeconds`. A `type` step writes its text to a daemon-owned file in `<dataDir>/run/` and passes it as stdin to `axe type --stdin`. The file is deleted after the step.
@@ -429,7 +429,7 @@ The sudo process cannot be the handle in `os_user` mode: `exec-drop` calls `sets
 
 ## Data model
 
-`Store` keeps one SQLite file, `<dataDir>/seiji.db`, in WAL mode with foreign keys on. All times are Unix seconds.
+`Store` keeps one SQLite file, `<dataDir>/seiji.db`, in WAL mode with foreign keys on. All times are Unix seconds. Every logical change is one store request: a condition is part of the SQL (`WHERE`, `RETURNING`, or a named `CHECK` assertion on a temporary table that aborts the request), never a read in Rust followed by a write.
 
 ### `users`
 
@@ -465,7 +465,7 @@ The sudo process cannot be the handle in `os_user` mode: `exec-drop` calls `sets
 | `end_reason` | TEXT | One of the end reasons in [concepts.md](concepts.md#leases). |
 | `billable` | INTEGER NOT NULL DEFAULT 1 | 0 for `boot_failed`. |
 
-Indexes: `leases_user (user_id, started_at)` and the partial index `leases_active (status) WHERE status != 'ended'`.
+Indexes: `leases_user (user_id, started_at)`, the partial index `leases_active (status) WHERE status != 'ended'`, and the partial unique indexes `leases_driver_port (driver_port)` and `leases_console_port (console_port)`, both `WHERE status != 'ended'`: two active leases never share a port.
 
 ### `apps`
 
@@ -499,6 +499,15 @@ The `leases` table is the only source of usage. `seiji usage`, `budget_status`, 
 | `summary` | TEXT | The verdict. |
 
 Index: `runs_user (user_id, started_at)`. The files of a run are in `<dataDir>/runs/<user id>/<run id>/`. The row is the index of the files: `get_run` and the downloads find a run by id and owner together, and the reaper deletes the row (`take_runs_before`) and then the directory. `seiji user remove` deletes the user's rows and both `<dataDir>/apps/<user id>` and `<dataDir>/runs/<user id>`.
+
+### `meta`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `key` | TEXT PRIMARY KEY | `schema_version`. |
+| `value` | INTEGER NOT NULL | The number of migrations applied. |
+
+`Store::open` creates the first release's tables when they are missing, then applies the numbered migrations that the database lacks (`MIGRATIONS` in `src/store.rs`). Each migration is one request that asserts the version it starts from and raises it, so two processes that open the database at once apply it once. A database from before `meta` gets the version that matches its columns.
 
 ### Files
 

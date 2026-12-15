@@ -1683,7 +1683,7 @@ Returns the user that the token belongs to, its quota, how long builds are kept,
 
 `is_admin` is `true` when the user's name is in `adminUsers` ([configuration.md](configuration.md#adminusers)). Clients use it to show or hide the admin UI; the server enforces permission on every admin request.
 
-`server.commit` is the full git commit the server is built from, or `null` for a build outside a git checkout. [`seiji update`](cli.md#seiji-update) brings the CLI and the Tern plugin to it.
+`server.commit` is the full git commit the server is built from, or `null` for a build outside a git checkout without `SEIJI_COMMIT`. [`seiji update`](cli.md#seiji-update) brings the CLI and the Tern plugin to it.
 
 ### `GET /v1/admin/users`
 
@@ -1720,7 +1720,7 @@ Updates a user's admin-editable limits. Authenticated admin only. The request bo
 {"monthly_minutes": 9600, "monthly_unlimited": true, "max_concurrent": 2, "max_builds": 50}
 ```
 
-Unknown fields are rejected. `monthly_minutes` must be ≥ 0, `max_concurrent` must be ≥ 1, `max_builds` must be ≥ 1 or `null`. A `max_builds` that is `null` or left out removes the user's own build limit, so the user follows `maxBuildsPerUser` again. The update is serialized with admission, so a concurrent `acquire_device` sees the new limits.
+Unknown fields are rejected. `monthly_minutes` must be ≥ 0, `max_concurrent` must be ≥ 1, `max_builds` must be ≥ 1 or `null`. A `max_builds` that is `null` or left out removes the user's own build limit, so the user follows `maxBuildsPerUser` again. Admission reads the limits in its own store request, so an `acquire_device` that starts after the update sees the new limits.
 
 | Status | Body | Cause |
 |---|---|---|

@@ -52,7 +52,7 @@
 |---|---|---|---|
 | Design | done | #44 | [cluster.md](cluster.md) |
 | C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
-| C2 | not started | | |
+| C2 | done | #49 | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
 | C3 | not started | | |
 | C4 | not started | | |
 | C5 | not started | | |
@@ -63,8 +63,8 @@
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | not started | | |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
-| L2 | done | | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
-| K1 | not started | | |
+| L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
+| K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
@@ -168,11 +168,13 @@ which check failed and both backends behave the same:
 
 ```sql
 CREATE TEMP TABLE _assert (ok INTEGER NOT NULL, CONSTRAINT budget_left CHECK (ok));
-INSERT INTO _assert SELECT …;
+INSERT INTO _assert (ok) VALUES (COALESCE((SELECT …), 0));
 DROP TABLE _assert;
 ```
 
-The store maps a failed named constraint to the user-facing error Seiji shows today.
+The `COALESCE` makes a `SELECT` without a row fail the check instead of passing it. The store
+(`assertion` and `failed_check` in `src/store.rs`, since C2) maps a failed named constraint to
+the user-facing error Seiji shows today.
 
 ### Node identity
 
@@ -407,19 +409,43 @@ Behaviour does not change.
 ### K1. Container image
 
 - **Build:** a `Dockerfile` (Linux, multi-arch): `seiji` and a pinned `rqlited` with checksums;
-  non-root user; read-only root filesystem; one data volume; first start on an empty volume runs
-  `seiji cluster init` with the CAs from secrets. The release workflow builds and pushes it.
-- **Tests:** CI builds the image, starts it, checks `/healthz`, and joins it to a test rqlite
-  cluster.
+  non-root user; read-only root filesystem; one data volume. The release workflow builds and
+  pushes it.
+- **Tests:** CI builds the image, starts it, checks `/healthz`, and starts `rqlited` in it.
 - **Done:** CI passes.
+- **Notes:**
+  - `Dockerfile` and `.dockerignore` at the root. Runtime base `gcr.io/distroless/cc-debian12`
+    (glibc, libgcc, CA certificates; no shell, no package manager). `/usr/local/bin/seiji`,
+    `/usr/local/bin/rqlited` and `rqlite` (10.10.2, SHA-256 per architecture in `ARG`s; bump the
+    version and both sums together). User `seiji`, uid/gid 10001, `HOME=/data`, `WORKDIR /data`,
+    `VOLUME /data` owned by 10001, `TMPDIR=/tmp`. Ports 4780, 4001, 4002. Default `CMD` is
+    `seiji --help`: every container names its command.
+  - The build stages run on the build platform and cross-compile (`--target`, Debian cross gcc),
+    and the last stage has no `RUN`, so arm64 builds on an amd64 runner without QEMU.
+  - The context is `Cargo.toml`, `Cargo.lock`, `build.rs` and `src/` only; a new file the build
+    reads outside `src/` must go into `.dockerignore`'s allow list. No `.git`: `build.rs` falls
+    back to the `SEIJI_COMMIT` environment variable (the `SEIJI_COMMIT` build argument) when
+    `git` does not know the commit.
+  - The Rust image is `rust:1.89-bookworm` (the `rust-version`); bump `RUST_VERSION` with it.
+  - `.github/workflows/image.yml` builds linux/amd64 and runs `.github/image-smoke.sh <image>
+    <commit>` when the Dockerfile, `.dockerignore`, `build.rs`, `Cargo.*` or the script change.
+    The script checks `seiji --version`, `rqlited -version`, `rqlited` `/readyz` and `seiji
+    serve` `/healthz`, both with `--read-only --tmpfs /tmp` and a volume on `/data`. The
+    smallest config `serve` starts with has no platform section (see the script). K2 and C3
+    extend it: `seiji serve` against the `rqlited` container.
+  - `release.yml` job `image` (the only one with `packages: write`) pushes `:<tag>` and
+    `:latest` for linux/amd64 and linux/arm64; a dry run builds both and pushes nothing.
 
 ### K2. Control node packaging
 
 - **Build:** the plain-host path (`seiji cluster init --role control`), a `compose.yaml`, and
   `deploy/k8s/` (StatefulSet of one, PersistentVolumeClaim, Service, PodDisruptionBudget,
-  NetworkPolicy, Secret references) with overlays for Tailscale, Mesh and a LAN.
-- **Tests:** CI starts a control node each way (Linux runner, Docker, kind); in kind a rescheduled
-  pod keeps its Raft identity; a node outside joins it.
+  NetworkPolicy, Secret references) with overlays for Tailscale, Mesh and a LAN. In the
+  [K1](#k1-container-image) image, the first start on an empty volume runs `seiji cluster init`
+  with the CAs from secrets (moved from K1: it needs C6).
+- **Tests:** CI starts a control node each way (Linux runner, Docker, kind); the image's `seiji`
+  joins a test rqlite cluster (moved from K1: it needs C3); in kind a rescheduled pod keeps its
+  Raft identity; a node outside joins it.
 - **Done:** CI passes; [install.md](../install.md) has the three ways.
 
 ### K3. Backups
