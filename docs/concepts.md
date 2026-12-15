@@ -61,7 +61,7 @@ stateDiagram-v2
   booting --> ready: device booted
   booting --> ended: boot_failed (not billed)
   booting --> ended: released, user_disabled, budget_exhausted, max_lease_duration, server_shutdown (boot cancelled)
-  booting --> ended: server_restart
+  booting --> ended: server_restart, worker_lost
   ready --> ended: released
   ready --> ended: idle
   ready --> ended: max_lease_duration
@@ -69,6 +69,7 @@ stateDiagram-v2
   ready --> ended: user_disabled
   ready --> ended: server_restart
   ready --> ended: server_shutdown
+  ready --> ended: worker_lost
   ended --> [*]
 ```
 
@@ -79,13 +80,14 @@ stateDiagram-v2
 | `max_lease_duration` | the reaper: the lease is older than `maxLeaseMinutes` | yes |
 | `budget_exhausted` | the reaper: the user used all `monthlyMinutes` of the month | yes |
 | `user_disabled` | the reaper: an admin disabled the user | yes |
-| `boot_failed` | `acquire_device`: create or boot failed | no |
+| `boot_failed` | `acquire_device`: create or boot failed; or the reaper: the lease stayed `booting` with no boot on its home node | no |
 | `server_restart` | `seiji serve` at start: the lease was active when the previous process stopped | yes |
 | `server_shutdown` | `seiji serve` at SIGTERM or Ctrl-C | yes |
+| `worker_lost` | any node of a cluster: the lease's home node had no heartbeat for `cluster.workerLostSeconds` ([Lost nodes](#lost-nodes)) | yes |
 
 A release of a `booting` lease (by `release_device`, the reaper or the shutdown) cancels the boot. The lease ends with the reason of the release and is billed, so an acquire followed by a release during the boot is not free. `acquire_device` then returns "the lease was released while the device booted". Only a real failure of create or boot gives `boot_failed`.
 
-A `server_restart` lease ends at its last recorded activity (`last_activity_at`, or `started_at` if that is later), because the time of the crash is unknown. The time while `seiji serve` was down is not billed.
+A `server_restart` or `worker_lost` lease ends at its last written activity (`last_activity_at`, or `started_at` if that is later), because the time of the crash or the loss is unknown. The time while `seiji serve` was down or cut off is not billed. The home node writes activity at most every 30 s (see [The reaper](#the-reaper)), so this end can be up to 30 s earlier than the true last activity: the user is billed less, never more.
 
 The lease result of `acquire_device` and `budget_status` has `ends_at_latest` (`started_at + maxLeaseMinutes × 60`) and `idle_release_minutes`. [mcp.md](mcp.md) gives the fields.
 
@@ -121,7 +123,22 @@ A **model** is a name that agents pass as `model`, with what it means on its pla
 
 Each `seiji serve` is a **node**: `cluster.nodeId`, or `local` on a single host. Every lease belongs to the node that runs its device (`leases.node_id`). The node writes its row in the `nodes` table at start and at every heartbeat: its addresses, the platforms with capacity and offered models, host facts, labels, its commit, and the time ([architecture.md](architecture.md#nodes-and-the-heartbeat)). `seiji cluster nodes` lists them.
 
-A node's **state** is `active` or `draining`. `seiji cluster drain <node>` stops new leases on the node: its admission refuses them with `this host (node "<node>") is draining and takes no new leases; try again later`. Its leases run to their end. `seiji cluster undrain <node>` makes it `active` again.
+A node's **state** is `active`, `draining`, `pending` (enrolled, waiting for `seiji cluster approve`), `removed` or `lost`. `seiji cluster drain <node>` stops new leases on the node: its admission refuses them with `this host (node "<node>") is draining and takes no new leases; try again later`. Its leases run to their end. `seiji cluster undrain <node>` makes it `active` again. The lost-node job never marks a `pending` or `removed` node.
+
+### Lost nodes
+
+Every node of a cluster runs the **lost-node job** every 15 s. No node leads it; each step is a conditional write, so when several nodes run it at once, each change happens once.
+
+1. It marks `lost` every `active` or `draining` node whose last heartbeat is older than `cluster.workerLostSeconds` (default 60), by the database clock.
+2. It ends every active lease of a `lost` node as `worker_lost`, billed up to the lease's last written activity.
+
+Placement skips a `lost` node, and its admission refuses new leases. The agents get `lease … was released` or `no active lease` on their next call and acquire again.
+
+A node that cannot write to the store (its heartbeats fail or hang) **fences** itself one heartbeat before the others can count it lost: `cluster.workerLostSeconds − cluster.heartbeatSeconds` after it sent the last heartbeat the store took. It cancels what runs on its leases, deletes their devices and refuses new leases, without the store; its reaper ends none of its leases until it has rejoined, so the time it was cut off is not billed. A majority of the store that is lost looks the same to every node, so then every node stops its leases.
+
+When a `lost` or fenced node can write again, it gives up its leases that are still active (`worker_lost`, at their last written activity), deletes every device whose lease another node ended, and becomes `active` again. A node that an operator moved to another state keeps that state. A drain does not survive the loss: drain the node again.
+
+The home node also deletes, every 15 s, the device of any lease that another node ended: only it reaches the device.
 
 ## Placement and the home node
 
@@ -211,7 +228,7 @@ Admission does not reserve budget. A user with one minute left can start a lease
 
 The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
 
-1. Deletes the builds that are older than `appRetentionHours` (see [Builds and retention](#builds-and-retention)), then the runs that ended more than `evidence.retentionHours` ago (see [Retention](#retention)).
+1. Runs [retention](#builds-and-retention) when it is due: in every pass on a single host, and once an hour (plus up to 10 minutes at random) on each node of a cluster.
 2. For each active lease of this node, picks the first end reason that applies, in this order, and releases the lease:
 
 | Order | End reason | Condition | Applies to |
@@ -219,13 +236,15 @@ The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
 | 1 | `user_disabled` | the user is disabled | `booting` and `ready` |
 | 2 | `budget_exhausted` | `monthlyUnlimited` is false and the user's used seconds of the month ≥ `monthlyMinutes × 60` | `booting` and `ready` |
 | 3 | `max_lease_duration` | now − `started_at` ≥ `maxLeaseMinutes × 60` | `booting` and `ready` |
-| 4 | `idle` | now − `last_activity_at` ≥ `idleMinutes × 60`, and no operation runs on the lease | `ready` only |
+| 4 | `idle` | now − the last activity ≥ `idleMinutes × 60`, and no operation runs on the lease | `ready` only |
 
 - When the budget is used up, every active lease of the user ends in the same pass.
 - A `booting` lease that the reaper releases ends with the reaper's reason and is billed (see [Leases](#leases)).
+- A `booting` lease for which no boot runs on its home node (an admission whose undo could not reach the store) ends `boot_failed`, not billed, once it is older than the platform's boot timeout plus 5 minutes.
 - A release cancels the operation that runs on the lease. A running Maestro flow or `xcodebuild` is killed. A run then stops its steps, but still collects its evidence before the release deletes the device (see [Runs and evidence](#runs-and-evidence)).
-- A running operation is never idle. The reaper skips the idle check while the lease's [op lock](#one-maestro-process-per-device) is held.
-- Activity means a lease operation (see the `ready` state in [Leases](#leases)). Each one sets `last_activity_at` before it starts and after it ends. `budget_status`, `list_device_models`, `list_runs`, `get_run`, `get_run_artifact`, `export_evidence` and `cheat_sheet` do not count.
+- A running operation is never idle. The reaper skips the idle check while the lease's [op lock](#one-maestro-process-per-device) is held, and records activity for the operation, so a restart or a loss during a long operation bills up to within 30 s of it.
+- Activity means a lease operation (see the `ready` state in [Leases](#leases)). Each one records activity before it starts and after it ends. `budget_status`, `list_device_models`, `list_runs`, `get_run`, `get_run_artifact`, `export_evidence` and `cheat_sheet` do not count.
+- The lease's home node keeps its activity in memory, and the idle check reads it there. The node writes it to `last_activity_at` at most every 30 s and when the lease ends, so a burst of operations costs one store write. The idle check takes the later of the two.
 - The idle clock starts when the device is ready: the boot sets `last_activity_at` when it ends.
 
 ## Builds and retention
@@ -243,7 +262,7 @@ A **build** is an app file that a user gives Seiji to install. Its id is `a_` pl
 | Count | At most the user's `maxBuilds`, or `maxBuildsPerUser` (default 10) when its quota has none, builds at a time. A service user, one account that many agents share, can get a higher `maxBuilds` than a person. Above it, an upload gets HTTP `429` and a download fails with "you already keep N builds, the limit is M; they expire Hh after upload". Free room with `DELETE /v1/apps/{id}`: it deletes one of the caller's builds at once. |
 | Formats | iOS: a `.zip`, `.tar.gz` or `.tgz` that holds a simulator `.app` bundle. Android: an `.apk`. |
 | Reuse | One build can be installed on any number of the user's leases. Each install copies it into the lease dir. |
-| Retention | The reaper deletes a build `appRetentionHours` (default 72) after it arrived, then `install_app` fails with "no uploaded app ...". `DELETE /v1/apps/{id}` deletes it earlier, the same way. A device that has the app installed keeps it. |
+| Retention | Retention deletes a build `appRetentionHours` (default 72) after it arrived, then `install_app` fails with "no uploaded app ...". In a cluster it runs hourly, so a build can stay up to about 70 minutes longer, and counts against the limit until then. `DELETE /v1/apps/{id}` deletes it earlier, the same way. A device that has the app installed keeps it. Only the node that holds the build's file deletes it: it claims the build in the store first (`deleting_by`, `deleting_at`), so two passes never delete one build twice, and a claim older than 10 minutes, of a pass that stopped, is taken over. |
 
 [mcp.md](mcp.md#http-api) gives the upload interface.
 
@@ -383,7 +402,7 @@ The tool result and `export_evidence` give the SHA-256 of `manifest.json` itself
 
 ### Retention
 
-The reaper deletes a run and its files `evidence.retentionHours` (default 168) after the run ended. A run outlives its lease: the evidence stays after the release. After the deletion, `get_run` fails with `no run "r_..." for you`.
+Retention deletes a run and its files `evidence.retentionHours` (default 168) after the run ended. A run outlives its lease: the evidence stays after the release. After the deletion, `get_run` fails with `no run "r_..." for you`. As for builds, only the node that holds the files deletes a run: the home node of its lease, after a claim in the store. In a cluster retention runs hourly, so a run can stay up to about 70 minutes longer. The builds and runs of a node that is gone stay until it comes back; they move to S3 in a later release.
 
 ### The installed app
 
@@ -404,7 +423,7 @@ A lease remembers the app that `install_app` installed last on it: its file name
 
 Runs do not change billing. A run happens inside a lease, and the lease is what is billed, by the minute, whether a run executes or not. Evidence counts against the evidence quota only, never against the budget.
 
-- A run is a lease operation: it sets `last_activity_at` before and after, and the reaper never releases a lease for `idle` while a run holds the op lock.
+- A run is a lease operation: it records activity before and after, and the reaper never releases a lease for `idle` while a run holds the op lock.
 - A run does not extend the lease. `maxLeaseMinutes`, the budget and a disabled user still release the lease during a run, and the run ends `cancelled`.
 - Evidence stays after the lease ends and costs no device-minutes.
 

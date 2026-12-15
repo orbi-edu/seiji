@@ -991,7 +991,6 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, rt: Arc<LeaseRuntime>, user: S
     let lease_id = ctx.lease_id.clone();
     let ticker = {
         let (pool, ctx, rt, hub, lease_id) = (pool.clone(), ctx.clone(), rt.clone(), hub.clone(), lease_id.clone());
-        let store = pool.store.clone();
         tokio::spawn(async move {
             let mut touch = tokio::time::interval(TOUCH_EVERY);
             let mut log = tokio::time::interval(STATS_LOG_EVERY);
@@ -1001,11 +1000,11 @@ async fn run_hub(pool: Arc<Pool>, ctx: DeviceCtx, rt: Arc<LeaseRuntime>, user: S
             loop {
                 tokio::select! {
                     _ = hub.cancel.cancelled() => {
-                        let _ = store.touch_lease(&lease_id, now()).await;
+                        pool.touch(&lease_id).await;
                         break;
                     }
                     // The first tick is at once: the start of watching counts too.
-                    _ = touch.tick() => { let _ = store.touch_lease(&lease_id, now()).await; }
+                    _ = touch.tick() => pool.touch(&lease_id).await,
                     _ = rate.tick() => {
                         hub.recover();
                         sync_recording(&pool, &ctx, &rt, &user, &hub);
@@ -1852,7 +1851,7 @@ impl Input {
         };
         if self.touched.is_none_or(|t| t.elapsed() >= INPUT_TOUCH_EVERY) {
             self.touched = Some(Instant::now());
-            let _ = self.pool.store.touch_lease(&self.ctx.lease_id, now()).await;
+            self.pool.touch(&self.ctx.lease_id).await;
         }
         reply
     }

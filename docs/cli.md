@@ -61,9 +61,9 @@ Runs the MCP server. In order, it:
 
 1. Loads the config and opens `<dataDir>/seiji.db`.
 2. Sets `<dataDir>` and `<dataDir>/run` to mode `0711` and `<dataDir>/run/pids` to mode `1733`.
-3. Recovers this node: closes every run of this node's leases still recorded as `running` with the status `error`, the verdict `server restarted during the run` and a manifest that lists the files written before the restart, whose bytes count against the user's evidence quota. Then it ends every lease of this node still recorded as active with the end reason `server_restart`, billed up to its last recorded activity (not the downtime), and deletes its device: `simctl shutdown` and `simctl delete` for a simulator, `adb -s emulator-<port> emu kill` for an emulator, run as the lease's account. Then it deletes every simulator named `seiji-*` in each user's device set (one pass for all users in shared mode), which covers a crash between `simctl create` and the database write. See [troubleshooting.md](troubleshooting.md#leftover-devices-after-a-crash).
+3. Recovers this node: closes every run of this node's leases still recorded as `running` with the status `error`, the verdict `server restarted during the run` and a manifest that lists the files written before the restart, whose bytes count against the user's evidence quota. Then it ends every lease of this node still recorded as active with the end reason `server_restart`, billed up to its last written activity (not the downtime; see [concepts.md](concepts.md#leases)), and deletes its device: `simctl shutdown` and `simctl delete` for a simulator, `adb -s emulator-<port> emu kill` for an emulator, run as the lease's account. Then it deletes every simulator named `seiji-*` in each user's device set (one pass for all users in shared mode), which covers a crash between `simctl create` and the database write. See [troubleshooting.md](troubleshooting.md#leftover-devices-after-a-crash).
 4. Joins the cluster as its node (`cluster.nodeId`, or `local` without a `cluster` section): puts the config's `ios.models` and `android.models` into the model catalog (on a single host at every start; in a cluster only into an empty catalog, see [concepts.md](concepts.md#the-model-catalog)), asks the host which catalog models it runs (`xcrun simctl list -j devicetypes` and `runtimes`, run as the daemon account; for Android the AVD under `android.avdHome`, and `/dev/kvm` on Linux), reads the host facts (`sw_vers` or `/etc/os-release`, `xcodebuild -version`, `axe --version`), and writes the node's first heartbeat. Then it writes the heartbeat every `cluster.heartbeatSeconds` (5 s by default) and reads the catalog again each time. See [architecture.md](architecture.md#nodes-and-the-heartbeat). With `cluster.nodeApi` it starts the node API (`node API listening on https://<addr>/node/v1/`) and checks every hour whether the node's certificate expires within 10 days, and then renews it ([security.md](security.md#joining-a-cluster)); with `cluster.enrollment` it also starts the enrollment endpoint (`enrollment endpoint listening on https://<addr>/node/v1/enroll`).
-5. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago.
+5. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago (in a cluster once an hour, and only those on this node's disk). In a cluster it also starts the lost-node job and the sweep of devices whose lease another node ended (every 15 s), and the heartbeat fences the node when none of its heartbeats reached the store for `cluster.workerLostSeconds − cluster.heartbeatSeconds` ([concepts.md](concepts.md#lost-nodes)).
 6. Binds `listen.host:listen.port` and logs `seiji listening on http://<host>:<port>/mcp`.
 
 Routes: `/mcp` (Streamable HTTP MCP, bearer token), `POST /v1/apps` (build upload, bearer token), `DELETE /v1/apps/{app_id}` (deletes one of the token's own builds, bearer token), `GET /v1/runs/{run_id}/files/{*path}`, `GET /v1/runs/{run_id}/evidence.zip` and `GET /v1/runs/{run_id}/report.md` (run evidence, bearer token, only the token's own runs), `GET /v1/me`, the admin endpoints under `/v1/admin/` (bearer token, admin users only; the [remote mode](#remote-mode) calls them), `POST /v1/leases/{lease_id}/viewer`, `GET /v1/leases/{lease_id}/screenshot.jpg` and the `seiji forward` WebSocket `GET /v1/leases/{lease_id}/forward` (bearer token, only the token's own leases), the viewer routes under `/view/` (viewer session cookie), and `GET /healthz` (no token, answers `ok`). [mcp.md](mcp.md) documents them.
@@ -175,8 +175,8 @@ The store, its schema version, the nodes by state with how many have a heartbeat
 
 ```text
 store           sqlite /usr/local/var/seiji/seiji.db
-schema version  6
-nodes           2: 1 active, 1 draining, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
+schema version  7
+nodes           2: 1 active, 1 draining, 0 lost, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
 
@@ -185,8 +185,8 @@ store           rqlite https://127.0.0.1:4001
 raft leader     control-1
 raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
 raft replicas   -
-schema version  6
-nodes           3: 3 active, 0 draining, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
+schema version  7
+nodes           3: 2 active, 0 draining, 1 lost, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
 
@@ -441,7 +441,7 @@ Checks this node in its cluster, from its store and over the node API with its c
 
 | Check | `FAIL` when | `warn` when |
 |---|---|---|
-| this node | it is not in the store, has no heartbeat since it enrolled, or its last heartbeat is older than `workerLostSeconds` | |
+| this node | it is not in the store, has no heartbeat since it enrolled, is `lost` (the other nodes ended its leases as `worker_lost`) or `removed`, or its last heartbeat is older than `workerLostSeconds` | |
 | quorum | no Raft leader, or half the voters or fewer reachable (rqlite's `/nodes`) | a Raft node is unreachable |
 | clock | | the store's clock (`unixepoch()` on the node that answers) is more than 5 s from this node's |
 | peers | a node that is not `removed` answers on none of its addresses | one address does not answer the mutual-TLS ping, or the peer's clock is more than 5 s off |
@@ -479,7 +479,7 @@ When a step after the enrollment fails, it prints `node <id> is enrolled but did
 
 `seiji node leave` undoes the join:
 
-1. Runs `seiji cluster remove <this node>` as the daemon account. While the node holds leases, that drains it; `node leave` asks again every 5 s for up to `--timeout` (600 s). Then it fails with `node <id> still holds leases after <n>s: wait for them to end, or run again with --force to end them`; with `--force` it stops the daemon, which releases them (`server_shutdown`), and asks again. The removal puts the node's certificates on the deny list and takes it out of Raft; it refuses the store's last Raft voter.
+1. Runs `seiji cluster remove <this node>` as the daemon account. While the node holds leases, that drains it; `node leave` asks again every 5 s for up to `--timeout` (600 s). Then it fails with `node <id> still holds leases after <n>s: wait for them to end, or run again with --force to end them`; with `--force` it stops the daemon, which releases them (`server_shutdown`), and asks again. A `lost` node's leases end as `worker_lost` on the other nodes within 15 s, so its removal goes on without `--force`. The removal puts the node's certificates on the deny list and takes it out of Raft; it refuses the store's last Raft voter.
 2. Stops and removes the daemon and `rqlited` services.
 3. Deletes `<config dir>/cluster/`, and the node's copy of the store, `<dataDir>/rqlite`, unless `--keep-data` (only when the daemon account owns it).
 4. Takes `cluster` and `store` out of `seiji.json`. To serve as a single host again, install the daemon as in [install.md](install.md#10-run-the-daemon-with-launchd).
@@ -496,9 +496,10 @@ Moves a single host to rqlite. It loads the SQLite file `<seiji.db>` (the host's
 2. It copies the file with SQLite's `VACUUM INTO`, so the copy is consistent and holds what the WAL still holds. Stop `seiji serve` first anyway: writes after the copy stay in the file only.
 3. It refuses an rqlite that holds any table or index: `rqlite at <url> is not empty: it holds <n> tables and indexes; import only into an empty rqlite`. So a second import changes nothing. It also refuses an `rqlited` without `-fk`.
 4. It sends the copy to rqlite's `/db/load`, which replaces rqlite's empty database on every node.
+5. With a `cluster` section, the single host becomes that node: its leases and builds move from node `local` to `cluster.nodeId`, and the `local` row of `nodes` goes. So the node's recovery ends the leases that were active, and its retention deletes the builds and runs on its disk. Without a `cluster` section they stay `local`.
 
 ```text
-imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users
+imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users; its leases and builds are node mac-a's
 ```
 
 Builds and run evidence stay in `<dataDir>`; the import moves only the database. Then set the same `store` section in the config of `seiji serve` and start it.

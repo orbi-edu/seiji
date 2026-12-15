@@ -4,6 +4,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 
 | Term | Meaning |
 |---|---|
+| **Activity** | A lease operation, viewer use or an open tunnel on a lease. The home node keeps it in memory for the idle check and writes it to `last_activity_at` at most every 30 s and when the lease ends. |
 | **Admin** | A user whose name is in `adminUsers` in the config. Through the admin HTTP endpoints, which `seiji user`, `seiji usage` and `seiji cluster` call with `--remote`, admins can add, remove, disable and enable users, rotate their tokens and change their quotas, read usage, drain nodes, change the model catalog, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
 | **adb** | The Android Debug Bridge (`<android.sdkRoot>/platform-tools/adb`); all emulators on the host share one adb server on port 5037, because Maestro hardcodes that port. |
 | **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency, the node's state and the node's capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
@@ -25,10 +26,11 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Deny list** | The `revoked_certs` table: serials of node certificates that no node accepts any more. The node API checks it at every TLS handshake. |
 | **Drain** | `seiji cluster drain <node>`: the node's state becomes `draining`, its admission refuses new leases, and its leases run to their end; `undrain` makes it `active` again. |
 | **Driver port** | The host TCP port that Seiji gives each lease and passes to Maestro as `--driver-host-port`. |
-| **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart` or `server_shutdown`. |
+| **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart`, `server_shutdown` or `worker_lost`. |
 | **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the node with `cluster.enrollment`: the cluster's first node, a control node by default. |
 | **Enrollment endpoint** | `POST /node/v1/enroll` on the node with `cluster.enrollment`: its own listener with server-only TLS, where a joining host trades a join token and a certificate request for its node certificate. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
+| **Fence** | What a cluster node does when it cannot write to the store for `cluster.workerLostSeconds`: it stops its leases and deletes their devices without the store, because the cluster ends them as `worker_lost`, and refuses new leases until it writes again. |
 | **Flow** | A Maestro test in YAML: a config section (`appId: ...`), `---`, then commands; `run_flow` runs one on a lease's device. |
 | **Home node** | The node that runs a lease's device (`leases.node_id`). Every request on the lease runs there; another node that receives one forwards it over the node API, or redirects the tunnel of `seiji forward` to the home node's `publicUrl`. |
 | **Isolation mode** | `isolation.mode`: `os_user` runs each user's commands as the user's tenant account, `shared` runs them all as the daemon account. |
@@ -36,6 +38,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **launchd domain** | The per-user context of launchd that holds the user's services; `launchctl asuser <uid>` runs a command in it, so `simctl` finds that user's CoreSimulatorService. |
 | **Lease** | One user's hold on one device, with the id `l_<12 hex>` and the states `booting`, `ready` and `ended`. |
 | **Lease dir** | `<workspace>/leases/<lease id>`: the builds, the tenant run dirs of runs in progress and the screenshots of one lease, deleted at release. |
+| **Lost node** | A node in the state `lost`: its heartbeat was older than `cluster.workerLostSeconds`, so any node marked it and ended its leases as `worker_lost`. It becomes `active` again once it writes a heartbeat and has given up its leases. |
 | **Maestro** | The mobile UI test tool whose CLI (`maestro test`, `maestro hierarchy`) Seiji runs for `run_flow` and for `inspect_screen` on Android; optional, only with `maestro` in the config. |
 | **Manifest** | `manifest.json` of a run (schema `seiji.run.v1`): status, verdict, device, app, input, step records, and every file with its size and SHA-256. |
 | **Model** | A name that agents pass as `model`, with its spec in the model catalog: a simulator device type and runtime (iOS) or an AVD (Android). |
@@ -50,10 +53,11 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Placement** | The choice of a new lease's home node by the node that receives `acquire_device`: `active` nodes with a fresh heartbeat that run the model and carry the asked labels, the most free slots first, then by id; a node's refusal goes on to the next one. |
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |
-| **Reaper** | The 15 s loop in `seiji serve` that releases leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
+| **Reaper** | The 15 s loop in each node's `seiji serve` that releases the node's own leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
 | **Release key** | The ed25519 key pair in minisign format that signs release manifests. The public key is `release/signing.pub`, pinned in the binary; the secret key is only in the GitHub environment `release`. |
 | **Release manifest** | `release-manifest.json` of a release, signed with the release key: version, commit, channel, schema range, `updates_from`, host requirements, and every file with its URL, size and SHA-256. Not the run manifest. |
 | **Removed** | The state of a node after `seiji cluster remove`: its certificates are on the deny list, and it takes no lease. |
+| **Retention claim** | `deleting_by` and `deleting_at` on a build or run: the node that deletes it writes them first, in one conditional write, so each item is deleted once; a claim older than 10 minutes is taken over. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |
 | **Root updater** | `seiji updater`, a root job of launchd or systemd (not sudo) that installs a newer signed release and rolls it back when it is not healthy. It reads only its root-owned `updater.json`; the daemon only tells it when it may restart. |
 | **Run** | One recorded test on a lease's device, with the id `r_<12 hex>`, the kind `actions`, `flow` or `xctest`, and the status `running`, then `passed`, `failed`, `error` or `cancelled`. |

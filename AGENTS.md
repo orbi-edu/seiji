@@ -162,9 +162,12 @@ These rules protect the host. A change that breaks one of them is a security bug
 - A `Store` write method never reads, decides in Rust, then writes. Put the condition into the
   SQL: `WHERE`, `RETURNING`, or a named `CHECK` assertion (see `assertion` in `src/store.rs`).
 - A lease ends exactly once, through `Store::end_lease`. Only the caller whose `end_lease`
-  returns `true` destroys the device. The one exception is the boot in `Pool::admit_here`: it
-  deletes the device it made when it stops, whoever ended the lease, because only it knows the
-  device then.
+  returns `true` destroys the device, when the device is on its node. The exceptions are the
+  boot in `Pool::admit_here`, which deletes the device it made when it stops, whoever ended the
+  lease, because only it knows the device then; and the home node, which deletes the device of
+  a lease that another node ended (`worker_lost`, a lost boot answer) or that it stops when it
+  fences itself, because only it reaches the device. A device is deleted once: the runtime
+  holds it until one caller takes it (`LeaseRuntime::take_device`).
 - A failed boot is not billed (`boot_failed`, `billable = 0`). Every other end reason is billed.
 - New end reasons are part of the interface. Add them to [docs/concepts.md](docs/concepts.md)
   and [docs/glossary.md](docs/glossary.md).

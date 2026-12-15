@@ -727,3 +727,47 @@ async fn doctor_cluster_reports_a_missing_peer_and_an_expiring_certificate() {
     let err = cli(&lc.config_file, &["doctor", "--cluster"]).unwrap_err();
     assert!(err.contains("cluster check(s) failed"), "{err}");
 }
+
+/// On rqlite only: the import needs an `rqlited`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
+    if !on_rqlite() {
+        eprintln!("skipped: the import of `cluster init --role device` needs SEIJI_TEST_STORE=rqlite");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new(dir.path(), &["127.0.0.1"]);
+    let layout = layout(dir.path(), "mac-a");
+    device_host(&layout);
+    // The single host's database: a user and a build of node `local`.
+    let single = seiji::store::Store::open_sqlite(&layout.data_dir.join("seiji.db")).await.unwrap();
+    let (alice, token) = single.add_user("alice", None, QUOTA, 10).await.unwrap();
+    let app = seiji::store::App {
+        id: "a_0123456789ab".into(),
+        user_id: alice.id,
+        filename: "Demo.zip".into(),
+        path: "apps/1/Demo.zip".into(),
+        size: 4,
+    };
+    single.insert_app(&app, "local").await.unwrap();
+    drop(single);
+
+    let args = InitArgs {
+        role: Role::Device,
+        node_id: Some("mac-a".into()),
+        network: Network::Auto,
+        advertise: vec![],
+        labels: Default::default(),
+        admin: "admin".into(),
+    };
+    host::init(&*ops, &layout, &args).await.unwrap();
+    let said = ops.said();
+    assert!(said.iter().any(|l| l.contains("its leases and builds are node mac-a's")), "{said:#?}");
+    assert!(!said.iter().any(|l| l.starts_with("token (shown once)")), "no new admin: {said:#?}");
+    assert_eq!(ops.calls()[..2], ["stop Daemon", "rqlited"]);
+    let (pool, _) = ops.daemon();
+    assert_eq!(pool.store.user_by_token(&token).await.unwrap().map(|u| u.name).as_deref(), Some("alice"));
+    let builds = pool.store.claim_expired_apps("mac-a", i64::MAX).await.unwrap();
+    assert_eq!(builds.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a_0123456789ab"]);
+    assert!(Config::load(&layout.config_file).unwrap().node().enrollment.is_some(), "the device node enrolls");
+}

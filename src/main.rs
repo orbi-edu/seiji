@@ -13,7 +13,7 @@ use seiji::admin::{
     self, Done, JoinTokens, Model, Models, NewJoinToken, NewToken, Nodes, QuotaChange, TokenRequest, Usage, Users,
 };
 use seiji::client::AdminApi;
-use seiji::cluster::{self, ACTIVE, DRAINING, PENDING, REMOVED};
+use seiji::cluster::{self, ACTIVE, DRAINING, LOST, PENDING, REMOVED};
 use seiji::config::{Config, Platform, Role, StoreKind};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
@@ -744,9 +744,14 @@ async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
     if config.store.kind != StoreKind::Rqlite {
         bail!("store.kind is \"sqlite\"; set store.kind \"rqlite\" and store.url to import into rqlite");
     }
-    let store = seiji::store::import_sqlite(db, &config.store).await?;
+    let node = &config.node().node_id;
+    let store = seiji::store::import_sqlite(db, &config.store, node).await?;
     let url = config.store.url.as_deref().unwrap_or_default();
-    println!("imported {} into rqlite at {url}: {} users", db.display(), store.users().await?.len());
+    println!(
+        "imported {} into rqlite at {url}: {} users; its leases and builds are node {node}'s",
+        db.display(),
+        store.users().await?.len()
+    );
     Ok(())
 }
 
@@ -912,10 +917,11 @@ async fn cluster_status(config: &Config) -> Result<()> {
     let count = |state: &str| nodes.iter().filter(|n| n.state == state).count();
     let fresh = nodes.iter().filter(|n| n.heartbeat_age <= lost_after as i64).count();
     println!(
-        "nodes           {}: {} active, {} draining, {} pending, {} removed; {fresh} with a heartbeat in the last {lost_after}s",
+        "nodes           {}: {} active, {} draining, {} lost, {} pending, {} removed; {fresh} with a heartbeat in the last {lost_after}s",
         nodes.len(),
         count(ACTIVE),
         count(DRAINING),
+        count(LOST),
         count(PENDING),
         count(REMOVED)
     );
@@ -1099,6 +1105,7 @@ async fn serve(config: Config) -> Result<()> {
     }
     seiji::join::start_renewal(&pool, shutdown.clone());
     pool.spawn_reaper(shutdown.clone());
+    cluster::spawn_jobs(&pool, shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
     // No Nagle: a viewer's small messages (pongs, replies) and the tail of each frame go out at

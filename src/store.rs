@@ -906,8 +906,10 @@ fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
 /// `seiji cluster import`: loads the SQLite database `file` into the empty rqlite that `cfg`
 /// names, then brings its schema up to date. Refuses when rqlite holds any table or index. When
 /// rqlite cannot say whether the load applied, this is an error; running it again tells, as it
-/// refuses an rqlite that is no longer empty.
-pub async fn import_sqlite(file: &Path, cfg: &config::Store) -> Result<Store> {
+/// refuses an rqlite that is no longer empty. The single host's leases and builds then belong to
+/// node `node_id` (`cluster.nodeId`), whose disk holds their files, so its retention finds them
+/// and its recovery ends what was active.
+pub async fn import_sqlite(file: &Path, cfg: &config::Store, node_id: &str) -> Result<Store> {
     let image = sqlite_image(file)?;
     let db = Rqlite::connect(cfg)?;
     require_foreign_keys(&db).await?;
@@ -922,6 +924,12 @@ pub async fn import_sqlite(file: &Path, cfg: &config::Store) -> Result<Store> {
     db.load(image).await.with_context(|| format!("loading {} into rqlite at {}", file.display(), db.url))?;
     let store = Store { db: Backend::Rqlite(db) };
     store.migrate().await?;
+    if node_id != config::LOCAL_NODE {
+        store
+            .adopt_single_host(node_id)
+            .await
+            .with_context(|| format!("giving the imported rows to node {node_id}"))?;
+    }
     Ok(store)
 }
 
@@ -1037,6 +1045,14 @@ const MIGRATIONS: &[&[&str]] = &[
         // Whether an enrolled node joins Raft as a voter, from its join token; NULL for a node
         // that never enrolled with one.
         "ALTER TABLE nodes ADD COLUMN voter INTEGER",
+    ],
+    // Retention claims, and the node whose disk holds each build.
+    &[
+        "ALTER TABLE apps ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'",
+        "ALTER TABLE apps ADD COLUMN deleting_by TEXT",
+        "ALTER TABLE apps ADD COLUMN deleting_at INTEGER",
+        "ALTER TABLE runs ADD COLUMN deleting_by TEXT",
+        "ALTER TABLE runs ADD COLUMN deleting_at INTEGER",
     ],
 ];
 
@@ -1709,6 +1725,18 @@ impl Store {
         decode(rows.await?, lease_row)
     }
 
+    /// The active leases of every `lost` node.
+    pub async fn active_leases_of_lost_nodes(&self) -> Result<Vec<Lease>> {
+        let rows = self.query(
+            format!(
+                "SELECT {LEASE_COLS} FROM leases WHERE status != 'ended'
+                   AND node_id IN (SELECT id FROM nodes WHERE state = 'lost') ORDER BY started_at"
+            ),
+            vec![],
+        );
+        decode(rows.await?, lease_row)
+    }
+
     // ---- nodes ----
 
     /// Writes the node's row. A new row starts `active`; an existing row keeps its state, so a
@@ -1759,6 +1787,41 @@ impl Store {
             )
             .await?;
         Ok(out.rows_affected > 0)
+    }
+
+    /// Marks `lost` every `active` or `draining` node whose heartbeat is older than `lost_after`
+    /// seconds by the database clock, and returns them. When several nodes run it at once, each
+    /// node is marked by one of them. Sent again after an unknown outcome, it returns only the
+    /// nodes it marked itself.
+    pub async fn mark_lost_nodes(&self, lost_after: i64) -> Result<Vec<String>> {
+        let out = self.execute_idempotent(
+            "UPDATE nodes SET state = 'lost'
+             WHERE state IN ('active', 'draining') AND heartbeat_at < unixepoch() - ?1 RETURNING id",
+            vec![lost_after.into()],
+        );
+        decode(out.await?.returning, |r| text_at(r, 0))
+    }
+
+    /// Makes a `lost` node `active` again. Returns false when it was not `lost`: an operator's
+    /// state stays.
+    pub async fn rejoin(&self, id: &str) -> Result<bool> {
+        let out = self
+            .execute_idempotent("UPDATE nodes SET state = 'active' WHERE id = ?1 AND state = 'lost'", vec![id.into()]);
+        Ok(out.await?.rows_affected > 0)
+    }
+
+    /// Gives the single host's leases and builds (`node_id` `local`) to node `node_id`, and drops
+    /// the single host's `nodes` row, in one request. For an imported single host that becomes a
+    /// cluster node. Running it twice changes nothing more.
+    async fn adopt_single_host(&self, node_id: &str) -> Result<()> {
+        let local = config::LOCAL_NODE;
+        let stmts = vec![
+            Stmt::new("UPDATE leases SET node_id = ?1 WHERE node_id = ?2", vec![node_id.into(), local.into()]),
+            Stmt::new("UPDATE apps SET node_id = ?1 WHERE node_id = ?2", vec![node_id.into(), local.into()]),
+            Stmt::new("DELETE FROM nodes WHERE id = ?1", vec![local.into()]),
+        ];
+        self.db.execute_idempotent(stmts, true).await?;
+        Ok(())
     }
 
     /// Lets a `pending` node take leases. Returns false when there is no pending node `id`.
@@ -2089,9 +2152,10 @@ impl Store {
         i64_at(&rows.rows[0], 0)
     }
 
-    pub async fn insert_app(&self, app: &App) -> Result<()> {
+    /// Adds a build whose files are on node `node_id`'s disk.
+    pub async fn insert_app(&self, app: &App, node_id: &str) -> Result<()> {
         let inserted = self.execute_one(
-            "INSERT INTO apps (id, user_id, filename, path, size, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO apps (id, user_id, filename, path, size, created_at, node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             vec![
                 app.id.clone().into(),
                 app.user_id.into(),
@@ -2099,6 +2163,7 @@ impl Store {
                 app.path.clone().into(),
                 app.size.into(),
                 now().into(),
+                node_id.into(),
             ],
         );
         if let Err(e) = inserted.await {
@@ -2127,14 +2192,29 @@ impl Store {
         first(out.await?.returning, app_row)
     }
 
-    /// Removes and returns the apps that arrived before `before`. When rqlite cannot say whether
-    /// the delete applied, this is an error; if it did apply, those builds' files stay on disk.
-    pub async fn take_apps_before(&self, before: i64) -> Result<Vec<App>> {
-        let out = self.execute_one(
-            "DELETE FROM apps WHERE created_at < ?1 RETURNING id, user_id, filename, path, size",
-            vec![before.into()],
+    /// Claims for node `node_id` the builds on its disk that arrived before `before`, and returns
+    /// them. A build claimed by a node within the last 10 minutes is left to that claim; an older
+    /// claim is taken over. Deleting the claimed rows is [`Store::delete_claimed_apps`].
+    pub async fn claim_expired_apps(&self, node_id: &str, before: i64) -> Result<Vec<App>> {
+        let out = self.execute_idempotent(
+            "UPDATE apps SET deleting_by = ?1, deleting_at = unixepoch()
+             WHERE node_id = ?1 AND created_at < ?2 AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600)
+             RETURNING id, user_id, filename, path, size",
+            vec![node_id.into(), before.into()],
         );
         decode(out.await?.returning, app_row)
+    }
+
+    /// Deletes the builds `ids` that node `node_id` claimed.
+    pub async fn delete_claimed_apps(&self, node_id: &str, ids: &[&str]) -> Result<()> {
+        if !ids.is_empty() {
+            self.execute_idempotent(
+                "DELETE FROM apps WHERE deleting_by = ?1 AND id IN (SELECT value FROM json_each(?2))",
+                vec![node_id.into(), serde_json::to_string(ids)?.into()],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     // ---- runs ----
@@ -2198,14 +2278,32 @@ impl Store {
         i64_at(&rows.await?.rows[0], 0)
     }
 
-    /// Removes and returns the runs that ended before `before`. When rqlite cannot say whether
-    /// the delete applied, this is an error; if it did apply, those runs' files stay on disk.
-    pub async fn take_runs_before(&self, before: i64) -> Result<Vec<RunRow>> {
-        let out = self.execute_one(
-            format!("DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?1 RETURNING {RUN_COLS}"),
-            vec![before.into()],
+    /// Claims for node `node_id` the runs of its leases (their files are on its disk) that ended
+    /// before `before`, and returns them; claims as in [`Store::claim_expired_apps`].
+    pub async fn claim_expired_runs(&self, node_id: &str, before: i64) -> Result<Vec<RunRow>> {
+        let out = self.execute_idempotent(
+            format!(
+                "UPDATE runs SET deleting_by = ?1, deleting_at = unixepoch()
+                 WHERE ended_at IS NOT NULL AND ended_at < ?2
+                   AND lease_id IN (SELECT id FROM leases WHERE node_id = ?1)
+                   AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600)
+                 RETURNING {RUN_COLS}"
+            ),
+            vec![node_id.into(), before.into()],
         );
         decode(out.await?.returning, run_row)
+    }
+
+    /// Deletes the runs `ids` that node `node_id` claimed.
+    pub async fn delete_claimed_runs(&self, node_id: &str, ids: &[&str]) -> Result<()> {
+        if !ids.is_empty() {
+            self.execute_idempotent(
+                "DELETE FROM runs WHERE deleting_by = ?1 AND id IN (SELECT value FROM json_each(?2))",
+                vec![node_id.into(), serde_json::to_string(ids)?.into()],
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// After a restart no run of this node is still executing: marks them `error` and returns them.

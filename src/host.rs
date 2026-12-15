@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::ca;
-use crate::cluster::{HostFacts, REMOVED};
+use crate::cluster::{HostFacts, LOST, REMOVED};
 use crate::config::{Config, IsolationMode, NodeApi, Role, address_host, valid_address, valid_node_id};
 use crate::join::{self, Admission, Enrollment};
 use crate::node_api;
@@ -1230,7 +1230,10 @@ pub async fn doctor_cluster(config: &Config, store: &Store, wait: Duration) -> R
     };
     match row {
         Some(r) if r.started_at > 0 => {
-            let level = if r.heartbeat_age > node.worker_lost_seconds as i64 { Level::Fail } else { Level::Ok };
+            // `lost`: the others ended its leases; `removed`: it is out of the cluster.
+            let gone = r.state == LOST || r.state == REMOVED;
+            let late = r.heartbeat_age > node.worker_lost_seconds as i64;
+            let level = if gone || late { Level::Fail } else { Level::Ok };
             add(level, format!("this node {me}: {}, last heartbeat {} ago", r.state, span(r.heartbeat_age)));
         }
         Some(r) => add(
