@@ -64,7 +64,7 @@ tar -xzf seiji-tern-plugin-v0.6.0.tar.gz
 tern plugin install ./seiji --force
 ```
 
-The workflow attaches the plugin only when the release's tag matches `version` in `tern-plugin/plugin.toml` (`v0.6.0` for `0.6.0`). Otherwise it fails, and the release has no plugin: bump the version before you tag.
+The release workflow checks that the release's tag, `version` in `Cargo.toml` and `version` in `tern-plugin/plugin.toml` agree (`v0.6.0` for `0.6.0`). Otherwise it fails, and the release has no files: bump both versions before you tag. The same release carries the `seiji` and `seiji-sim` binaries ([install.md](install.md#from-a-release)).
 
 **3. Let Tern find the CLI.** The plugin checks `SEIJI_BIN`, then `$CARGO_HOME/bin/seiji` (or `~/.cargo/bin/seiji`), then `PATH`. Tern started from the Dock may not have `~/.cargo/bin` on its PATH; since Cargo installs to `~/.cargo/bin` by default, the plugin finds it there without extra setup. If it still says *The seiji CLI is missing*, set the path explicitly and start Tern again:
 
