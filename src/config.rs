@@ -91,6 +91,29 @@ pub struct Cluster {
     /// A node without a heartbeat for this long counts as lost.
     #[serde(default = "default_worker_lost")]
     pub worker_lost_seconds: u64,
+    /// The node API: its listener and this node's TLS files. Without it the node serves no
+    /// node API.
+    pub node_api: Option<NodeApi>,
+}
+
+/// The node API's listener and TLS files ([`crate::node_api`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeApi {
+    /// `host:port` the node API listens on.
+    #[serde(default = "default_node_api_listen")]
+    pub listen: String,
+    /// The cluster's root CA certificate: the only issuer the node API trusts, as server and as
+    /// client.
+    pub ca_file: PathBuf,
+    /// This node's certificate, then the enrollment CA's certificate.
+    pub cert_file: PathBuf,
+    /// This node's private key.
+    pub key_file: PathBuf,
+}
+
+fn default_node_api_listen() -> String {
+    "0.0.0.0:4781".into()
 }
 
 fn default_heartbeat() -> u64 {
@@ -111,7 +134,16 @@ static SINGLE_HOST: LazyLock<Cluster> = LazyLock::new(|| Cluster {
     labels: BTreeMap::new(),
     heartbeat_seconds: default_heartbeat(),
     worker_lost_seconds: default_worker_lost(),
+    node_api: None,
 });
+
+/// A node id: 1-63 chars of `[a-z0-9-]`, not starting with `-`.
+pub fn valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 63
+        && !id.starts_with('-')
+        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
 
 /// `host:port` with a host and a port number.
 fn valid_address(addr: &str) -> bool {
@@ -686,11 +718,7 @@ impl Config {
         }
         if let Some(c) = &config.cluster {
             let id = &c.node_id;
-            if id.is_empty()
-                || id.len() > 63
-                || id.starts_with('-')
-                || !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-            {
+            if !valid_node_id(id) {
                 bail!("cluster.nodeId {id:?} must be 1-63 chars of [a-z0-9-], not starting with -");
             }
             if let Some(addr) = c.advertise.iter().find(|a| !valid_address(a)) {
@@ -710,12 +738,25 @@ impl Config {
             if c.role == Role::Control && (config.ios.is_some() || config.android.is_some()) {
                 bail!("cluster.role \"control\" runs no devices: remove the ios and android sections");
             }
+            // Port 0 takes a free port, as the tests do.
+            if let Some(api) = &c.node_api
+                && !api
+                    .listen
+                    .rsplit_once(':')
+                    .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+            {
+                bail!("cluster.nodeApi.listen: {:?} is not host:port", api.listen);
+            }
         }
         if config.data_dir.is_relative() {
             config.data_dir = base_dir.join(&config.data_dir);
         }
-        for file in [&mut config.store.ca_file, &mut config.store.cert_file, &mut config.store.key_file] {
-            if let Some(f) = file.as_mut().filter(|f| f.is_relative()) {
+        let node_api = config.cluster.as_mut().and_then(|c| c.node_api.as_mut());
+        let node_api_files = node_api.into_iter().flat_map(|a| [&mut a.ca_file, &mut a.cert_file, &mut a.key_file]);
+        for f in node_api_files.chain(
+            [&mut config.store.ca_file, &mut config.store.cert_file, &mut config.store.key_file].into_iter().flatten(),
+        ) {
+            if f.is_relative() {
                 *f = base_dir.join(&*f);
             }
         }

@@ -55,7 +55,7 @@
 | C2 | done | #49 | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
 | C3 | done | #52 | `store` section (`kind`, `url`, TLS files); `Store::open(&Config)`; reads `level=weak`; writes retried only when provably not run; tests pick the backend with `SEIJI_TEST_STORE`; see [C3 notes](#c3-rqlite-backend) |
 | C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
-| C5 | not started | | |
+| C5 | done | | Schema 5: `revoked_certs`. `src/ca.rs` (`init`, `node_request`, `sign_node`, `peer_identity`), `src/node_api.rs` (`start`, `Client`, `Peer`, `/node/v1/ping`), config `cluster.nodeApi` (`listen`, `caFile`, `certFile`, `keyFile`); see [C5 notes](#c5-cluster-ca-and-the-node-api) |
 | C6 | not started | | |
 | C7 | not started | | |
 | C8 | not started | | |
@@ -353,6 +353,55 @@ Behaviour does not change.
 - **Tests:** a client without a certificate, with one from another CA, with a revoked one, or with
   an unknown version header is refused; a valid one gets through.
 - **Done:** the suite passes, plus the new tests; [security.md](../security.md) has the CA.
+- **Notes:**
+  - Crates: `rcgen` (features `aws_lc_rs`, `pem`, `x509-parser`; adds only `pem` to the lock),
+    `rustls` and `tokio-rustls` (already in the tree through `reqwest`), `x509-parser` (already in
+    the tree through `str0m`). No `axum-server` or `hyper-util`: `node_api::NodeListener`
+    implements `axum::serve::Listener` over `tokio-rustls`, so the node API keeps `axum::serve`
+    with its graceful shutdown. Each handshake runs on its own task (10 s limit); verified
+    connections reach axum through a channel. The listener's address type is `Peer` (node id,
+    serial, socket address), so a handler takes `ConnectInfo<Peer>`; `local_addr` is an error, and
+    `start` returns the bound address instead.
+  - TLS: 1.3 only, the `aws_lc_rs` provider given explicitly (no process default).
+    `DenyListVerifier` wraps `WebPkiClientVerifier` and refuses a serial on the deny list with
+    `CertificateError::Revoked` at the handshake; an open connection is not cut.
+    `node_api::start(pool, refresh, shutdown)` reads the list before it binds, then every
+    `refresh` (`DENY_LIST_REFRESH`, 5 s, in `seiji serve`; 200 ms in the harness). A client
+    without a certificate gets `certificate_required`; a chain from another CA with the same
+    subject names gets `decrypt_error` (the signature check fails).
+  - Certificates: ECDSA P-256. Root: CN `Seiji cluster root CA`, path length 1, 10 years.
+    Enrollment: CN `Seiji cluster enrollment CA`, path length 0, 2 years. Node: CN and a DNS name
+    are the node id, then one name per host (IP or DNS, brackets stripped, no port), EKU server
+    and client, digital signature, `NODE_DAYS` (30), not before 5 minutes ago, a random 16-byte
+    serial. The serial is lowercase hex without leading zero bytes, the same in
+    `NodeCert::serial`, `peer_identity` and `revoked_certs.serial`. The node id comes from the CN
+    (checked with `config::valid_node_id`).
+  - Files of `ca init`: `root-ca.pem`, `root-ca-key.pem`, `enrollment-ca.pem`,
+    `enrollment-ca-key.pem` (`ca::ROOT_CERT` …). The node config's `cluster.nodeApi.caFile` is
+    the root; `certFile` is `NodeCert::chain_pem` (node, then enrollment CA).
+  - Version header: `node_api::HEADER` (`seiji-node-api`), `VERSION` (`"1"`). Missing or another
+    version: `400` with the reason; every response carries it, and `Client` refuses an answer
+    without it. `/node/v1/ping` answers `{node, version, peer}`: `peer` is the caller as the
+    server read it from the certificate, which `doctor --cluster` can show.
+  - Store: `revoke_cert(serial, node_id, at) -> bool` (false when already there) and
+    `revoked_certs()`.
+  - **C6:** reuse `ca::init` for `cluster init` (the root key is for the operator to take
+    offline; the K-steps give the root certificate and the enrollment CA as secrets instead).
+    `node join` calls `ca::node_request(node_id)` on the host and keeps `key_pem` there (mode
+    `600`); the enrollment endpoint calls `ca::sign_node(enrollment cert, enrollment key, csr,
+    node_id, hosts of --advertise)` and returns `chain_pem` plus the root. Renewal reuses
+    `node_request` and `sign_node`; `NodeCert::not_after` tells when. `cluster remove` puts the
+    serial on the deny list with `Store::revoke_cert` (the node's serials need a table or a
+    column in `nodes` if every issued serial must be revocable: today only the caller knows them).
+    The enrollment endpoint is server-TLS with token auth, not the node API (a joining host has
+    no certificate yet). `doctor --cluster` can ping each peer on each address with
+    `node_api::Client::ping`. A `cluster.nodeApi` without a matching `cluster.advertise` host in
+    the certificate fails the peer's server-name check.
+  - **C7:** add routes to `node_api::router`; handlers take `State<Arc<Pool>>` and
+    `ConnectInfo<Peer>`. `node_api::Client` sends the header; add methods next to `ping`. A
+    request on behalf of a user carries the user id, and the receiving node re-reads the user
+    from the store. Peers dial `NodeRow.advertise` in order; their certificate must name the
+    dialed host.
 
 ### C6. Starting and joining
 

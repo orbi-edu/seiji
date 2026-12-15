@@ -15,15 +15,18 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Build** | An app file that a user uploaded (`POST /v1/apps`) or that Seiji downloaded (`install_app` with `url`), with the id `a_<12 hex>`, kept `appRetentionHours` or until its owner deletes it (`DELETE /v1/apps/{app_id}`), at most the user's `maxBuilds` (or `maxBuildsPerUser`) per user. |
 | **Capacity** | The limit of simultaneous devices for each platform on one node (`capacity.ios`, `capacity.android`). |
 | **Capture** | A recording that runs for the whole of an iOS run: the screen video (`simctl io recordVideo`, stopped with SIGINT) or the unified-log stream into `app.log`. |
+| **Cluster CA** | The certificate authority of a cluster, made by `seiji cluster ca init`: an offline root and, under it, the enrollment CA that signs node certificates. Every node trusts only the root. |
 | **Console port** | The even port from `android.consolePortRange` that Seiji passes to the emulator as `-port`; the emulator also uses the next port, and its serial is `emulator-<console port>`. |
 | **CoreSimulatorService** | The macOS service that owns the simulators of one account, in that account's launchd domain; each tenant account has its own, and so its own device set. |
 | **Daemon account** | The unprivileged account `seiji` that runs `seiji serve`: hidden on macOS, a system account on Linux. |
 | **Device** | An iOS simulator (named `seiji-<lease id>`) or an Android emulator (`emulator-<console port>`), created for one lease and deleted at its release. |
 | **Device address** | `host:port` at which a lease's device reaches a tunnel: `127.0.0.1:<port>` on an iOS simulator, `10.0.2.2:<port>` on an Android emulator; `seiji forward` prints it ([apps.md](apps.md)). |
 | **Device-minute** | One minute that one lease exists, from admission (boot included) to its end. |
+| **Deny list** | The `revoked_certs` table: serials of node certificates that no node accepts any more. The node API checks it at every TLS handshake. |
 | **Drain** | `seiji cluster drain <node>`: the node's state becomes `draining`, its admission refuses new leases, and its leases run to their end; `undrain` makes it `active` again. |
 | **Driver port** | The host TCP port that Seiji gives each lease and passes to Maestro as `--driver-host-port`. |
 | **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart` or `server_shutdown`. |
+| **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the control node. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
 | **Flow** | A Maestro test in YAML: a config section (`appId: ...`), `---`, then commands; `run_flow` runs one on a lease's device. |
 | **Isolation mode** | `isolation.mode`: `os_user` runs each user's commands as the user's tenant account, `shared` runs them all as the daemon account. |
@@ -36,6 +39,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Model catalog** | The `models` table: every model name and what it means, the same on every node. A single host writes its config's `ios.models` and `android.models` into it at every start; a cluster node only fills an empty catalog from them. Edited with `seiji cluster models`. |
 | **MCP** | The Model Context Protocol: the JSON-RPC protocol through which AI agents list and call Seiji's tools. |
 | **Node** | One `seiji serve` with its host, named by `cluster.nodeId` (`local` without a `cluster` section). It writes its row in the `nodes` table at every heartbeat, offers the catalog models its host runs, and owns the leases whose `node_id` is its id. |
+| **Node API** | `/node/v1/…`: the HTTPS API between nodes, on its own listener (`cluster.nodeApi`), with mutual TLS against the cluster CA and the header `Seiji-Node-Api: 1` on every request and response. |
+| **Node certificate** | A node's TLS certificate, signed by the enrollment CA for 30 days: CN and a DNS name are the node id, the other names are its hosts; it serves as client and as server. |
 | **Offered model** | A catalog model that a node's host can run (device type and runtime listed by `simctl`, or the AVD present); only offered models can be acquired on the node. |
 | **Op lock** | The lock of one lease that serializes its device operations (boot, install, device tools, screen reads, screenshots, runs, viewer input), so one device has at most one driver at a time. |
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |

@@ -633,7 +633,12 @@ them, `seiji serve` runs as today: one node, a local SQLite file.
     "advertise": ["<tailnet ip>:4781", "<lan ip>:4781"],
     "publicUrl": "https://seiji-mac-a.example.com",
     "labels": { "site": "aws" },
-    "nodeApi": { "listen": "0.0.0.0:4781" },
+    "nodeApi": {
+      "listen": "0.0.0.0:4781",
+      "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+      "certFile": "/usr/local/etc/seiji/cluster/node.pem",
+      "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+    },
     "heartbeatSeconds": 5,
     "workerLostSeconds": 60,
     "blobs": { "s3Bucket": "…", "region": "…", "prefix": "seiji/" }
