@@ -653,7 +653,7 @@ async fn a_cluster_starts_with_init_and_a_host_joins_it_after_approval() {
     // Active: it renews its store certificate over the node API.
     let renewed = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
     assert_eq!(ca::peer_identity(&ca::first_cert(&renewed.cert_pem).unwrap()).unwrap().node_id, "mac-b");
-    assert!(renewed.not_after - seiji::store::now() <= ca::STORE_HOURS * 3600);
+    assert!(renewed.not_after - seiji::store::now() <= ca::STORE_DAYS * 86400);
     if let Some(raft) = store.raft_nodes().await.unwrap() {
         let voters: Vec<&str> = raft.iter().filter(|n| n.voter).map(|n| n.id.as_str()).collect();
         assert_eq!(voters.len(), 2, "rqlited joined as a voter, with the node id: {raft:?}");
@@ -774,6 +774,45 @@ async fn doctor_cluster_reports_a_missing_peer_and_an_expiring_certificate() {
     // The CLI prints the same and fails.
     let err = cli(&lc.config_file, &["doctor", "--cluster"]).unwrap_err();
     assert!(err.contains("cluster check(s) failed"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signer_issues_store_certificates_without_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, lc) = init_control(dir.path()).await;
+    let mac = FakeOps::new(dir.path(), &[]);
+    let lm = layout(dir.path(), "mac-b");
+    device_host(&lm);
+    let args = join_args(&lc, &[], "mac-b", format!("localhost:{}", lm.node_api_port));
+    host::join(&*mac, &lm, &args).await.unwrap();
+    let b = node_files_of(&lm);
+    let control_api = Config::load(&lc.config_file).unwrap().node().advertise[0].clone();
+    let store_key = std::fs::read_to_string(lm.cluster_dir.join("store-key.pem")).unwrap();
+    let store_ca = std::fs::read_to_string(lc.cluster_dir.join("store-ca.pem")).unwrap();
+    let renew = RenewRequest { csr_pem: ca::request_for(&store_key, "mac-b").unwrap() };
+
+    // A renewal while the store answers leaves the signer its list of the nodes.
+    Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
+    assert!(lc.cluster_dir.join(join::ADMITTED).exists());
+
+    // The way out of an expired cluster: the command signs from a request, without the store.
+    let csr = dir.path().join("mac-b.csr");
+    std::fs::write(&csr, &renew.csr_pem).unwrap();
+    let printed = cli(&lc.config_file, &["cluster", "store-cert", "mac-b", "--csr", csr.to_str().unwrap()]).unwrap();
+    ca::check_store_cert(&printed, &store_ca, &store_key, "mac-b").unwrap();
+    let short =
+        cli(&lc.config_file, &["cluster", "store-cert", "mac-b", "--csr", csr.to_str().unwrap(), "--days", "2"])
+            .unwrap();
+    assert!(ca::not_after(&short).unwrap() - seiji::store::now() <= 2 * 86400);
+    let err = cli(&lc.config_file, &["cluster", "store-cert", "ghost", "--csr", csr.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("does not know node \"ghost\": give --advertise"), "{err}");
+
+    // With the store down (no Raft quorum), the signer decides from that list.
+    if on_rqlite() {
+        control.stop(Service::Rqlited).await.unwrap();
+        let renewed = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
+        ca::check_store_cert(&renewed.cert_pem, &store_ca, &store_key, "mac-b").unwrap();
+    }
 }
 
 /// On rqlite only: the import needs an `rqlited`.

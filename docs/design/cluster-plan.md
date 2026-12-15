@@ -602,22 +602,34 @@ milestone graph, C6 is done when both are.
   - Store trust (security review of #63): the store CA (`ca::STORE_CERT`, made by `ca::init`) is
     a root of its own, not under the cluster root, so a node certificate (a pending node's, a
     stolen token's) opens no `rqlited` and a store certificate opens no node API. Store
-    certificates (`ca::sign_store`, 24 h, `ca::STORE_HOURS`) are signed for the node's store key
+    certificates (`ca::sign_store`, `ca::STORE_DAYS` = 7, renewed when fewer than
+    `ca::STORE_RENEW_DAYS` = 4 are left) are signed for the node's store key
     (`store-key.pem`, made by `join::enroll`, kept across renewals; `ca::request_for`) only for
     an `active`/`draining` node: in an `active` enrollment answer, in `POST /node/v1/admission`
     (now POST, body `AdmissionRequest { store_csr_pem }`), and at `POST /node/v1/store-cert`
     (handler checks the state each time; `lost` may renew, to rejoin). `cluster.enrollment`
     gained the required `storeCaCertFile`/`storeCaKeyFile`. `join::renew_store_if_due` runs in
-    the hourly renewal (12 h margin) and in `serve` before `Store::open`, from the store's
-    enrolling peers or, when the store is unreachable, from `enrollers.json` beside
-    `store.certFile`. A removed node keeps the store for at most 24 h; `rqlited` still does not
-    read the deny list.
+    the hourly renewal and in `serve` before `Store::open`, from the store's active or draining
+    signers or, when the store is unreachable or names none, from `enrollers.json` beside
+    `store.certFile`; it refuses a certificate that does not chain to `store.caFile`, is not for
+    `store.keyFile` or names another node (`ca::check_store_cert`, also at `node join`).
+  - Re-review (no deadlock after a long outage): a signer writes every node's id, state and
+    addresses to `admitted.json` beside its store CA at each store read (hourly, and at each
+    `store-cert` request) and decides from it when the store does not answer, so a cluster whose
+    certificates expired comes back on its own. `seiji cluster store-cert <node> (--csr|--key)
+    [--days] [--advertise] [--out]` (`join::offline_store_cert`) signs one by hand, without the
+    store, on the host with the store CA (troubleshooting.md "Every store certificate
+    expired"). Removal cuts off a cooperating node; a compromised one keeps the store until its
+    certificate expires and can undo its removal: security.md says to block 4001/4002 first and
+    lists a store CA rotation as a manual runbook (Known limits). Not built: CA rotation, a
+    deny list in `rqlited`.
   - Also from that review: `node join` checks `raft_join` (`host:port`, `ca::valid_host`), the
-    users (valid names, `os_user` = this host's `os_user_for`, at most `seats`), and that the
-    store certificate names the node, before it starts anything; service files refuse control
-    characters; `as_daemon` children run in their own session (`setsid`, no terminal);
-    `join::read_token` opens the file with `O_NOFOLLOW`, checks the handle (regular, owner root,
-    this account or `SUDO_UID`, no group/other bits) and reads from it.
+    users (valid names, `os_user` = this host's `os_user_for`, at most 10000), and the store
+    certificate, before it starts anything (after the enrollment, so a refusal prints the
+    `cluster remove` + `node leave` cleanup); service files refuse control characters;
+    `as_daemon` children run in their own session (`setsid`, no terminal); `join::read_token`
+    opens the file with `O_NOFOLLOW`, checks the handle (regular, owner root, this account or
+    `SUDO_UID`, no group/other bits) and reads from it.
   - `GET /node/v1/ping` gained `time` (serde default 0) for clock skew; `doctor --cluster` also
     compares `SELECT unixepoch()`; version skew reads `nodes.commit_sha`; certificate expiry reads
     the node's own file and `Store::cert_expiries()` (newest non-revoked `node_certs` per node).

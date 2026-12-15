@@ -362,6 +362,26 @@ enum ClusterCmd {
     /// Remove a node: revoke its certificates and take it out of Raft. A node that still holds
     /// leases is drained, and the removal waits until they end.
     Remove { node: String },
+    /// Sign a store certificate for a node without the store, on a host that holds the store CA:
+    /// the way out of a cluster whose store certificates expired. Run as the daemon account.
+    StoreCert {
+        node: String,
+        /// The node's certificate request (`openssl req -new -key store-key.pem -subj /CN=<node>`).
+        #[arg(long, value_name = "FILE", conflicts_with = "key")]
+        csr: Option<PathBuf>,
+        /// The node's store key, when it is on this host (this node's own `store.keyFile`).
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
+        /// How long the certificate lasts.
+        #[arg(long, default_value_t = seiji::ca::STORE_DAYS)]
+        days: i64,
+        /// The node's `host:port` addresses; by default those this host last read from the store.
+        #[arg(long, value_name = "HOST:PORT")]
+        advertise: Vec<String>,
+        /// Write the certificate there (mode 644) instead of printing it.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
 }
 
 /// How `cluster init` and `node join` name and reach the node.
@@ -817,6 +837,28 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
         ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
         ClusterCmd::Ca { cmd: CaCmd::Init { dir } } => ca_init(&dir),
+        ClusterCmd::StoreCert { node, csr, key, days, advertise, out } => {
+            let config = Config::load(&config.config)?;
+            let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+            let csr_pem = match (csr, key) {
+                (Some(csr), _) => read(&csr)?,
+                (None, Some(key)) => seiji::ca::request_for(&read(&key)?, &node)?,
+                (None, None) => bail!("give the node's certificate request (--csr FILE) or its store key (--key FILE)"),
+            };
+            let cert = seiji::join::offline_store_cert(&config, &node, &csr_pem, days, &advertise)?;
+            match out {
+                Some(out) => {
+                    use std::os::unix::fs::PermissionsExt;
+                    let tmp = out.with_extension("new");
+                    std::fs::write(&tmp, &cert.chain_pem).with_context(|| format!("writing {}", tmp.display()))?;
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+                    std::fs::rename(&tmp, &out).with_context(|| format!("replacing {}", out.display()))?;
+                    println!("store certificate for {node} until {} in {}", utc(cert.not_after), out.display());
+                }
+                None => print!("{}", cert.chain_pem),
+            }
+            Ok(())
+        }
         ClusterCmd::Init { role, node, admin } => {
             seiji::host::require_root("cluster init")?;
             let args = seiji::host::InitArgs {

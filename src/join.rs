@@ -118,7 +118,7 @@ pub struct Admission {
     /// The users, for the tenant accounts the host provisions.
     pub users: Vec<TenantUser>,
     /// The node's store certificate (`store.certFile`, `rqlited`'s), then the store CA's; valid
-    /// [`ca::STORE_HOURS`]. Empty when the request had no store key.
+    /// [`ca::STORE_DAYS`]. Empty when the request had no store key.
     #[serde(default)]
     pub store_cert_pem: String,
     /// The store CA (`store.caFile`): the only issuer `rqlited` trusts.
@@ -442,7 +442,7 @@ fn sign_store_cert(
     let ca_pem = read(&enrollment.store_ca_cert_file).map_err(failed)?;
     let key = read(&enrollment.store_ca_key_file).map_err(failed)?;
     let hosts: Vec<String> = advertise.iter().filter_map(|a| address_host(a)).map(str::to_string).collect();
-    let cert = ca::sign_store(&ca_pem, &key, csr_pem, node_id, &hosts)
+    let cert = ca::sign_store(&ca_pem, &key, csr_pem, node_id, &hosts, ca::STORE_DAYS)
         .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("cannot sign the store certificate request: {e:#}")))?;
     Ok((cert, ca_pem))
 }
@@ -476,16 +476,13 @@ async fn admission_for(store: &Store, voter: bool) -> Result<Admission, Refusal>
     Ok(Admission { voter, raft_join, users, store_cert_pem: String::new(), store_ca_pem: String::new() })
 }
 
-/// The state of the calling node, when it may reach the store: `active` or `draining`, and with
-/// `lost` also `lost` (a node that comes back needs the store to rejoin). A `pending` node gets
-/// `409` until an admin approves it; any other gets `403`. Read at each call, so an approval or a
-/// removal counts at once. Also the voter flag; a node that never enrolled with a join token
-/// counts as a read-only replica.
-async fn store_admitted(pool: &Pool, node: &str, lost: bool) -> Result<bool, Refusal> {
+/// The state of the calling node, when it may join the store: `active` or `draining`. A
+/// `pending` node gets `409` until an admin approves it; any other gets `403`. Read at each call,
+/// so an approval or a removal counts at once. Also the voter flag; a node that never enrolled
+/// with a join token counts as a read-only replica.
+async fn store_admitted(pool: &Pool, node: &str) -> Result<bool, Refusal> {
     match pool.store.node_admission(node).await.map_err(failed)? {
-        Some((state, voter)) if state == ACTIVE || state == DRAINING || (lost && state == LOST) => {
-            Ok(voter.unwrap_or(false))
-        }
+        Some((state, voter)) if state == ACTIVE || state == DRAINING => Ok(voter.unwrap_or(false)),
         Some((state, _)) if state == PENDING => Err(refuse(
             StatusCode::CONFLICT,
             format!("node {node:?} is pending: an admin must run `seiji cluster approve {node}`"),
@@ -513,7 +510,7 @@ pub(crate) async fn admission(
     let admitted = async {
         let req: AdmissionRequest =
             serde_json::from_slice(&body).map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
-        let voter = store_admitted(&pool, &peer.node, false).await?;
+        let voter = store_admitted(&pool, &peer.node).await?;
         let mut admission = admission_for(&pool.store, voter).await?;
         let advertise = advertise_of(&pool, &peer.node).await?;
         with_store_cert(&pool, &mut admission, &peer.node, &req.store_csr_pem, &advertise)?;
@@ -523,8 +520,11 @@ pub(crate) async fn admission(
 }
 
 /// `POST /node/v1/store-cert` on the node API: a new store certificate for the calling node,
-/// only while it is `active` or `draining`, so a node that is removed or pending again loses the
-/// store within [`ca::STORE_HOURS`]. The names are the node id and the hosts of its row.
+/// while it is `active`, `draining` or `lost` (a node that comes back needs the store to
+/// rejoin), so a node that is removed or pending loses the store within [`ca::STORE_DAYS`]. The
+/// names are the node id and the hosts of its row. When the store does not answer (the
+/// certificates of a cluster that was down too long expired, so Raft has no quorum), it decides
+/// from [`ADMITTED`], the nodes as this node last read them.
 pub(crate) async fn store_cert(
     State(pool): State<Arc<Pool>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -533,13 +533,101 @@ pub(crate) async fn store_cert(
     let issued = async {
         let req: RenewRequest =
             serde_json::from_slice(&body).map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
-        store_admitted(&pool, &peer.node, true).await?;
-        let advertise = advertise_of(&pool, &peer.node).await?;
-        let (cert, _) = sign_store_cert(&pool, &peer.node, &req.csr_pem, &advertise)?;
-        tracing::info!(node = %peer.node, serial = %cert.serial, "renewed a store certificate");
+        let nodes = admitted_nodes(&pool).await?;
+        let node = &peer.node;
+        let row = nodes.into_iter().find(|n| n.id == *node);
+        let row = match row {
+            Some(r) if r.state == ACTIVE || r.state == DRAINING || r.state == LOST => r,
+            Some(r) if r.state == PENDING => {
+                return Err(refuse(
+                    StatusCode::CONFLICT,
+                    format!("node {node:?} is pending: an admin must run `seiji cluster approve {node}`"),
+                ));
+            }
+            Some(r) => return Err(refuse(StatusCode::FORBIDDEN, format!("node {node:?} is {}", r.state))),
+            None => return Err(refuse(StatusCode::FORBIDDEN, format!("node {node:?} is not in the cluster"))),
+        };
+        let (cert, _) = sign_store_cert(&pool, node, &req.csr_pem, &row.advertise)?;
+        tracing::info!(node = %node, serial = %cert.serial, "renewed a store certificate");
         Ok(Renewed { cert_pem: cert.chain_pem, not_after: cert.not_after })
     };
     answer(issued.await)
+}
+
+/// Beside the store CA's certificate, on a node that signs store certificates: every node's id,
+/// state and addresses as this node last read them from the store, for when the store does not
+/// answer.
+pub const ADMITTED: &str = "admitted.json";
+
+/// A node as [`ADMITTED`] keeps it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnownNode {
+    pub id: String,
+    pub state: String,
+    pub advertise: Vec<String>,
+}
+
+fn admitted_file(config: &Config) -> Option<std::path::PathBuf> {
+    Some(config.node().enrollment.as_ref()?.store_ca_cert_file.with_file_name(ADMITTED))
+}
+
+/// The nodes from the store, written to [`ADMITTED`] on the way; from that file when the store
+/// does not answer.
+async fn admitted_nodes(pool: &Pool) -> Result<Vec<KnownNode>, Refusal> {
+    let file = admitted_file(&pool.config);
+    match pool.store.nodes().await {
+        Ok(rows) => {
+            let nodes: Vec<KnownNode> =
+                rows.into_iter().map(|n| KnownNode { id: n.id, state: n.state, advertise: n.advertise }).collect();
+            if let Some(file) = &file
+                && let Err(e) = serde_json::to_string(&nodes)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|t| write_atomic(file, &t, 0o644))
+            {
+                tracing::warn!("writing {}: {e:#}", file.display());
+            }
+            Ok(nodes)
+        }
+        Err(e) => {
+            let cached = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+            match cached.and_then(|text| serde_json::from_str(&text).ok()) {
+                Some(nodes) => {
+                    tracing::warn!("the store does not answer ({e:#}); deciding from the nodes as last read");
+                    Ok(nodes)
+                }
+                None => Err(failed(e)),
+            }
+        }
+    }
+}
+
+/// `seiji cluster store-cert`: signs a store certificate for `node_id` with this node's store CA,
+/// without the store, for `days`, for the key of `csr_pem`. It names the hosts of `advertise`, or,
+/// without them, those of the node's addresses in [`ADMITTED`]. The way out of a cluster whose
+/// store certificates all expired.
+pub fn offline_store_cert(
+    config: &Config,
+    node_id: &str,
+    csr_pem: &str,
+    days: i64,
+    advertise: &[String],
+) -> Result<ca::NodeCert> {
+    let e = config.node().enrollment.as_ref().context("this node holds no store CA (no cluster.enrollment)")?;
+    let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+    let advertise = if advertise.is_empty() {
+        let file = admitted_file(config).context("no store CA")?;
+        let nodes: Vec<KnownNode> =
+            serde_json::from_str(&read(&file)?).with_context(|| format!("reading {}", file.display()))?;
+        let node = nodes.into_iter().find(|n| n.id == node_id);
+        node.with_context(|| format!("{} does not know node {node_id:?}: give --advertise", file.display()))?.advertise
+    } else {
+        advertise.to_vec()
+    };
+    if let Some(bad) = advertise.iter().find(|a| !valid_address(a)) {
+        bail!("--advertise {bad:?} is not host:port");
+    }
+    let hosts: Vec<String> = advertise.iter().filter_map(|a| address_host(a)).map(str::to_string).collect();
+    ca::sign_store(&read(&e.store_ca_cert_file)?, &read(&e.store_ca_key_file)?, csr_pem, node_id, &hosts, days)
 }
 
 /// Signs a node certificate with the enrollment CA, whose files are read at each call, so a
@@ -611,14 +699,13 @@ async fn issue_renewal(
 
 // ---- every node: renewing its own certificates ----
 
-/// A store certificate is renewed when less than this is left: 12 of its 24 hours.
-pub const STORE_RENEW_BEFORE: Duration = Duration::from_secs(12 * 3600);
 /// Beside `store.certFile`: the nodes that sign store certificates, as this node last saw them.
 pub const ENROLLERS: &str = "enrollers.json";
 
 /// Renews this node's certificate when less than [`RENEW_BEFORE`] is left, and its store
-/// certificate when less than [`STORE_RENEW_BEFORE`] is left, checking at start and every
-/// [`RENEW_CHECK`], until `shutdown`. Without `cluster.nodeApi` it does nothing.
+/// certificate when less than [`ca::STORE_RENEW_DAYS`] are left, checking at start and every
+/// [`RENEW_CHECK`], until `shutdown`. A node that signs store certificates also writes
+/// [`ADMITTED`] at each check. Without `cluster.nodeApi` it does nothing.
 pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
     let Some(api) = pool.config.node().node_api.clone() else { return };
     let pool = pool.clone();
@@ -641,6 +728,11 @@ pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
                 },
                 Err(e) => tracing::warn!("reading this node's certificate: {e:#}"),
             }
+            if pool.config.node().enrollment.is_some()
+                && let Err((_, e)) = admitted_nodes(&pool).await
+            {
+                tracing::warn!("reading the nodes for {ADMITTED}: {e}");
+            }
             let signers = enrolling_peers(&pool).await.ok();
             match renew_store_if_due(&pool.config, signers).await {
                 Ok(Some(not_after)) => {
@@ -656,24 +748,27 @@ pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
     });
 }
 
-/// The active nodes other than this one that sign certificates (`capabilities.enrollment`).
+/// The active and draining nodes other than this one that sign certificates
+/// (`capabilities.enrollment`).
 async fn enrolling_peers(pool: &Pool) -> Result<Vec<EnrollPeer>> {
     let me = &pool.config.node().node_id;
     let nodes = pool.store.nodes().await?;
     Ok(nodes
         .into_iter()
-        .filter(|n| n.id != *me && n.state == ACTIVE && n.capabilities.enrollment)
+        .filter(|n| n.id != *me && (n.state == ACTIVE || n.state == DRAINING) && n.capabilities.enrollment)
         .map(|n| EnrollPeer { id: n.id, role: n.capabilities.role, advertise: n.advertise })
         .collect())
 }
 
 /// Renews this node's store certificate (`store.certFile`, for the key `store.keyFile`, which
-/// stays) when less than [`STORE_RENEW_BEFORE`] is left; `None` when it did not, or when the
+/// stays) when less than [`ca::STORE_RENEW_DAYS`] are left; `None` when it did not, or when the
 /// node has no store certificate. A node that holds the store CA signs its own; any other asks
-/// `signers` over the node API, which answer only while it is `active` or `draining`. Without
-/// `signers` (at start, before the store opens, when the certificate may have expired) it reads
-/// them from [`ENROLLERS`]; with them it writes that file. The certificate is replaced through a
-/// new file and a rename; `rqlited` reloads it, and the caller reloads the store's client.
+/// `signers` over the node API, which answer only while it is `active`, `draining` or `lost`.
+/// Without `signers`, or with none (at start, before the store opens, when the certificate may
+/// have expired), it reads them from [`ENROLLERS`]; with some it writes that file. The new
+/// certificate must chain to `store.caFile`, be for `store.keyFile` and name this node, or it is
+/// refused and the old one stays. It is put in place through a new file and a rename; `rqlited`
+/// reloads it, and the caller reloads the store's client.
 pub async fn renew_store_if_due(config: &Config, signers: Option<Vec<EnrollPeer>>) -> Result<Option<i64>> {
     let node = config.node();
     let (Some(api), StoreKind::Rqlite, Some(cert_file), Some(key_file)) =
@@ -682,10 +777,7 @@ pub async fn renew_store_if_due(config: &Config, signers: Option<Vec<EnrollPeer>
         return Ok(None);
     };
     let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
-    if read(cert_file)
-        .and_then(|pem| ca::not_after(&pem))
-        .is_ok_and(|t| t - now() >= STORE_RENEW_BEFORE.as_secs() as i64)
-    {
+    if read(cert_file).and_then(|pem| ca::not_after(&pem)).is_ok_and(|t| t - now() >= ca::STORE_RENEW_DAYS * 86400) {
         return Ok(None);
     }
     let csr_pem = ca::request_for(&read(key_file)?, &node.node_id)?;
@@ -698,13 +790,14 @@ pub async fn renew_store_if_due(config: &Config, signers: Option<Vec<EnrollPeer>
             &csr_pem,
             &node.node_id,
             &hosts,
+            ca::STORE_DAYS,
         )?;
         Renewed { cert_pem: cert.chain_pem, not_after: cert.not_after }
     } else {
-        let from_store = signers.is_some();
+        let from_store = signers.as_ref().is_some_and(|s| !s.is_empty());
         let signers = match signers {
-            Some(s) => s,
-            None => {
+            Some(s) if !s.is_empty() => s,
+            _ => {
                 serde_json::from_str(&read(&enrollers)?).with_context(|| format!("reading {}", enrollers.display()))?
             }
         };
@@ -731,10 +824,9 @@ pub async fn renew_store_if_due(config: &Config, signers: Option<Vec<EnrollPeer>
         }
         renewed
     };
-    let leaf = CertificateDer::from(pem_first(&renewed.cert_pem)?);
-    if ca::peer_identity(&leaf)?.node_id != node.node_id {
-        bail!("the store certificate names another node");
-    }
+    let store_ca = config.store.ca_file.as_ref().context("store.caFile is not set")?;
+    ca::check_store_cert(&renewed.cert_pem, &read(store_ca)?, &read(key_file)?, &node.node_id)
+        .context("refused the renewed store certificate; the old one stays")?;
     write_atomic(cert_file, &renewed.cert_pem, 0o644)?;
     Ok(Some(renewed.not_after))
 }

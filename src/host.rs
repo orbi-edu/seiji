@@ -324,7 +324,8 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
     let request = ca::node_request(&node_id)?;
     let cert = ca::sign_node(&enrollment_cert, &enrollment_key, &request.csr_pem, &node_id, &hosts)?;
     let store_request = ca::node_request(&node_id)?;
-    let store_cert = ca::sign_store(&store_ca, &store_ca_key, &store_request.csr_pem, &node_id, &hosts)?;
+    let store_cert =
+        ca::sign_store(&store_ca, &store_ca_key, &store_request.csr_pem, &node_id, &hosts, ca::STORE_DAYS)?;
     let owner = ops.daemon_owner()?;
     let files = ClusterFiles::new(&layout.cluster_dir);
     make_private_dir(&layout.cluster_dir)?;
@@ -504,9 +505,8 @@ async fn finish_join(
     if admission.store_cert_pem.is_empty() || admission.store_ca_pem.is_empty() {
         bail!("the control node sent no store certificate with the admission");
     }
-    if ca::peer_identity(&ca::first_cert(&admission.store_cert_pem)?)?.node_id != e.node_id {
-        bail!("the control node sent a store certificate for another node");
-    }
+    ca::check_store_cert(&admission.store_cert_pem, &admission.store_ca_pem, &e.store_key_pem, &e.node_id)
+        .context("the control node sent a store certificate this node cannot use")?;
     write_new(&files.store_ca, &admission.store_ca_pem, 0o644, owner)?;
     write_new(&files.store_cert, &admission.store_cert_pem, 0o644, owner)?;
     let signers: Vec<_> = e.peers.iter().filter(|p| p.id == args.control).collect();
@@ -589,13 +589,17 @@ fn check_raft_join(raft_join: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The most users a join takes from the control node: a sanity bound, not a seat count (the
+/// cluster's `seats` may differ from this host's).
+const MAX_JOIN_USERS: usize = 10_000;
+
 /// The tenant accounts of `users` under this host's `isolation.userPrefix`. Each name must be a
 /// valid user name, and its account the one this host would give it (`admin::os_user_for`), or
-/// the join stops: the names come from the network and become accounts made as root. At most
-/// `seats` of this host's config.
+/// the join stops (after the enrollment, which [`join`] then tells how to undo): the names come
+/// from the network and become accounts made as root. At most [`MAX_JOIN_USERS`].
 fn tenant_accounts(config: &Config, users: &[join::TenantUser]) -> Result<Vec<String>> {
-    if users.len() as i64 > config.seats {
-        bail!("the cluster has {} users, more than the {} seats of this host's seiji.json", users.len(), config.seats);
+    if users.len() > MAX_JOIN_USERS {
+        bail!("the control node sent {} users, more than {MAX_JOIN_USERS}", users.len());
     }
     let mut accounts = Vec::new();
     for u in users {
@@ -1507,9 +1511,12 @@ mod tests {
         for bad in [user("alice", Some("root")), user("alice", Some("seiji-bob")), user("Alice", Some("seiji-Alice"))] {
             assert!(tenant_accounts(&c, std::slice::from_ref(&bad)).is_err(), "{bad:?}");
         }
+        // More users than this host's seats is fine; only an absurd count is refused.
         let crowd: Vec<_> = (0..4).map(|i| user(&format!("u{i}"), None)).collect();
-        let err = tenant_accounts(&c, &crowd).unwrap_err().to_string();
-        assert!(err.contains("more than the 3 seats"), "{err}");
+        assert!(tenant_accounts(&c, &crowd).unwrap().is_empty());
+        let flood: Vec<_> = (0..=MAX_JOIN_USERS).map(|i| user(&format!("u{i}"), None)).collect();
+        let err = tenant_accounts(&c, &flood).unwrap_err().to_string();
+        assert!(err.contains("more than 10000"), "{err}");
     }
 
     #[test]

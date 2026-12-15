@@ -35,9 +35,13 @@ const ROOT_DAYS: i64 = 3650;
 const ENROLLMENT_DAYS: i64 = 730;
 /// How long a node certificate is valid. The node renews it before it expires.
 pub const NODE_DAYS: i64 = 30;
-/// How long a store certificate is valid: a node that is no longer `active` or `draining` loses
-/// the store within this time, since only such a node gets a new one.
-pub const STORE_HOURS: i64 = 24;
+/// How long a store certificate is valid, and how many days before its end a node renews it.
+/// Only an `active`, `draining` or `lost` node gets a new one, so a removed node loses the store
+/// within [`STORE_DAYS`]; the margin lets a cluster that was down for a few days, or a signer
+/// that was away, come back before the certificates end.
+pub const STORE_DAYS: i64 = 7;
+pub const STORE_RENEW_DAYS: i64 = 4;
+const _: () = assert!(STORE_RENEW_DAYS < STORE_DAYS, "renew a store certificate before it ends");
 
 /// The files `seiji cluster ca init` wrote.
 #[derive(Debug)]
@@ -191,17 +195,50 @@ pub fn sign_node(
     sign_leaf(enrollment_cert_pem, enrollment_key_pem, csr_pem, node_id, hosts, Duration::days(NODE_DAYS))
 }
 
-/// Signs a store certificate for `node_id` with the store CA: as [`sign_node`], for
-/// [`STORE_HOURS`]. `rqlited` and the store's client trust only the store CA, so only a node that
-/// holds a store certificate reaches the store.
+/// Signs a store certificate for `node_id` with the store CA: as [`sign_node`], for `days`
+/// ([`STORE_DAYS`] unless an operator asks otherwise). `rqlited` and the store's client trust
+/// only the store CA, so only a node that holds a store certificate reaches the store.
 pub fn sign_store(
     store_cert_pem: &str,
     store_key_pem: &str,
     csr_pem: &str,
     node_id: &str,
     hosts: &[String],
+    days: i64,
 ) -> Result<NodeCert> {
-    sign_leaf(store_cert_pem, store_key_pem, csr_pem, node_id, hosts, Duration::hours(STORE_HOURS))
+    if !(1..=NODE_DAYS).contains(&days) {
+        bail!("a store certificate lasts 1 to {NODE_DAYS} days");
+    }
+    sign_leaf(store_cert_pem, store_key_pem, csr_pem, node_id, hosts, Duration::days(days))
+}
+
+/// Checks a store certificate before a node puts it in place: its chain leads to the store CA
+/// `store_ca_pem` (for client authentication, now), its key is the one in `key_pem`, and it names
+/// `node_id`. A certificate that fails any of these is refused, and the old one stays.
+pub fn check_store_cert(chain_pem: &str, store_ca_pem: &str, key_pem: &str, node_id: &str) -> Result<()> {
+    use rustls::pki_types::pem::PemObject;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .context("reading the store certificate")?;
+    let leaf = certs.first().context("no certificate in the store certificate")?;
+    if peer_identity(leaf)?.node_id != node_id {
+        bail!("the store certificate names another node than {node_id:?}");
+    }
+    let (_, x) = x509_parser::parse_x509_certificate(leaf).context("parsing the store certificate")?;
+    let key = KeyPair::from_pem(key_pem).context("reading the store key")?;
+    if x.public_key().subject_public_key.data.as_ref() != key.public_key_raw() {
+        bail!("the store certificate is not for this node's store key");
+    }
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(first_cert(store_ca_pem).context("reading the store CA")?)?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.into(), provider)
+        .build()
+        .context("the store CA")?;
+    verifier
+        .verify_client_cert(leaf, &certs[1..], rustls::pki_types::UnixTime::now())
+        .map_err(|e| anyhow::anyhow!("the store certificate does not chain to the store CA: {e}"))?;
+    Ok(())
 }
 
 fn sign_leaf(
@@ -388,20 +425,32 @@ mod tests {
     }
 
     #[test]
-    fn store_certificates_last_a_day_and_keep_the_nodes_key() {
+    fn store_certificates_last_a_week_and_are_checked_before_use() {
         let dir = tempfile::tempdir().unwrap();
         let files = init(dir.path()).unwrap();
+        let (ca, ca_key) = (read(&files.store_cert), read(&files.store_key));
         let key = node_request("mac-a").unwrap().key_pem;
         let csr = request_for(&key, "mac-a").unwrap();
-        let cert =
-            sign_store(&read(&files.store_cert), &read(&files.store_key), &csr, "mac-a", &["10.0.0.7".into()]).unwrap();
+        let cert = sign_store(&ca, &ca_key, &csr, "mac-a", &["10.0.0.7".into()], STORE_DAYS).unwrap();
         let leaf = first_cert(&cert.chain_pem).unwrap();
         assert_eq!(peer_identity(&leaf).unwrap().node_id, "mac-a");
         let (_, x) = x509_parser::parse_x509_certificate(&leaf).unwrap();
-        let hours = (x.validity().not_after.timestamp() - x.validity().not_before.timestamp()) / 3600;
-        assert_eq!(hours, STORE_HOURS, "24 h, plus the 5 minutes of clock slack");
-        let public = KeyPair::from_pem(&key).unwrap();
-        assert_eq!(x.public_key().subject_public_key.data.as_ref(), public.public_key_raw());
+        let days = (x.validity().not_after.timestamp() - x.validity().not_before.timestamp()) / 86400;
+        assert_eq!(days, STORE_DAYS, "7 days, plus the 5 minutes of clock slack");
+        assert!(sign_store(&ca, &ca_key, &csr, "mac-a", &[], 0).is_err());
+
+        check_store_cert(&cert.chain_pem, &ca, &key, "mac-a").unwrap();
+        let err = check_store_cert(&cert.chain_pem, &ca, &key, "mac-b").unwrap_err().to_string();
+        assert!(err.contains("another node"), "{err}");
+        let other_key = node_request("mac-a").unwrap().key_pem;
+        let err = check_store_cert(&cert.chain_pem, &ca, &other_key, "mac-a").unwrap_err().to_string();
+        assert!(err.contains("store key"), "{err}");
+        // A certificate of another store CA, or of the enrollment CA, does not chain.
+        let other = init(&dir.path().join("other")).unwrap();
+        let foreign = sign_store(&read(&other.store_cert), &read(&other.store_key), &csr, "mac-a", &[], 7).unwrap();
+        assert!(check_store_cert(&foreign.chain_pem, &ca, &key, "mac-a").is_err());
+        let node = sign_node(&read(&files.enrollment_cert), &read(&files.enrollment_key), &csr, "mac-a", &[]).unwrap();
+        assert!(check_store_cert(&node.chain_pem, &ca, &key, "mac-a").is_err());
     }
 
     #[test]

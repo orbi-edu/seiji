@@ -282,7 +282,7 @@ Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`
 | `enrollment-ca.pem` | The enrollment CA, signed by the root: valid 2 years, path length 0. It goes into every node's certificate chain. |
 | `enrollment-ca-key.pem` | The enrollment CA's key: it signs node certificates, on the node that enrolls the others. |
 | `store-ca.pem` | The [store CA](security.md#the-store-ca): a root of its own, valid 10 years, path length 0. `rqlited` and the store's client trust only it (`store.caFile`). |
-| `store-ca-key.pem` | The store CA's key: it signs the 24-hour store certificates of admitted nodes, next to the enrollment CA's key. |
+| `store-ca-key.pem` | The store CA's key: it signs the 7-day store certificates of admitted nodes, next to the enrollment CA's key. |
 
 It refuses to start when any of the six files exists, with `<path> exists; seiji cluster ca init never overwrites a CA`, and writes nothing then. Every file is created only if it does not exist, so two runs at once cannot overwrite each other either.
 
@@ -301,6 +301,21 @@ rqlited trusts only /usr/local/etc/seiji/cluster-ca/store-ca.pem: it signs the s
 
 Node certificates come from the enrollment CA. A joining host makes its key pair and a certificate request, and the control node's [enrollment endpoint](security.md#joining-a-cluster) signs it for 30 days; every node renews its certificate 10 days before it expires.
 
+### `seiji cluster store-cert`
+
+```sh
+sudo -u seiji seiji cluster store-cert [-c PATH] <node> (--csr <file> | --key <file>) [--days N] [--advertise <host:port>]… [--out <file>]
+```
+
+Signs a [store certificate](security.md#the-store-ca) for `<node>` with this node's store CA (`cluster.enrollment.storeCaCertFile` and `storeCaKeyFile`), without the store and without checking the node's state: the way out of a cluster whose store certificates all expired ([troubleshooting.md](troubleshooting.md#every-store-certificate-expired)). Run it as the daemon account on the node that holds the store CA. Only an admin who may let a node into the store should run it.
+
+- `--csr` takes the node's certificate request for its store key, made on that node: `openssl req -new -key /usr/local/etc/seiji/cluster/store-key.pem -subj /CN=<node> -out <node>.csr`. `--key` takes a store key on this host (this node's own `store-key.pem`). The key never needs to leave its node.
+- `--days` (default 7, at most 30) is how long it lasts.
+- The certificate names the node id and the hosts of `--advertise`; without it, the node's addresses in `admitted.json` (the nodes as this node last read them). It fails with `<file> does not know node "<node>": give --advertise` otherwise.
+- It prints the chain (the certificate, then the store CA) on stdout, or writes it to `--out` with mode `644` through a new file and a rename. Put it in the node's `store.certFile`; `rqlited` and the daemon take it without a restart.
+
+`--remote` does not take it.
+
 ### `seiji cluster init`
 
 ```sh
@@ -311,7 +326,7 @@ Starts a cluster on this host, as its first node. Run it as root. The daemon acc
 
 1. Picks the node id (`--node-id`, else the first label of the host name) and the addresses: `--advertise` (repeat it for more), else what `--network` finds (see [`seiji node join`](#seiji-node-join-and-seiji-node-leave)), with port 4781. It refuses an address this host cannot listen on now.
 2. Makes the cluster CA in `<config dir>/ca/`, root's alone, as [`seiji cluster ca init`](#seiji-cluster-ca-init) does. The root CA's key stays there: move it off the host.
-3. Makes this node's key and certificate, a store key and a store certificate (24 h), and writes them, the root CA, the enrollment CA and the store CA (their keys moved out of `ca/`) into `<config dir>/cluster/`, which it then gives to the daemon account (mode `700`; keys `600`).
+3. Makes this node's key and certificate, a store key and a store certificate (7 days), and writes them, the root CA, the enrollment CA and the store CA (their keys moved out of `ca/`) into `<config dir>/cluster/`, which it then gives to the daemon account (mode `700`; keys `600`).
 4. Installs and starts `rqlited` as a service, as the daemon account: the only voter of a new Raft cluster, node id = the node id, mutual TLS with the store certificate between nodes and on its HTTP API, trusting only the store CA, `-fk`, data in `<dataDir>/rqlite`, HTTP on port 4001 and Raft on 4002.
 5. Writes `cluster` (with `enrollment`: this node enrolls the next ones, on port 4782) and `store` (the local `rqlited` over HTTPS) into `seiji.json`, and adds `--admin` (default `admin`) to `adminUsers`.
 6. As the daemon account: `seiji user add <admin>`, which prints the admin's token once. On a `device` host that has `<dataDir>/seiji.db`, it stops the daemon first (its leases end) and runs [`seiji cluster import`](#seiji-cluster-import) instead: the users keep their tokens.

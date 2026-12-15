@@ -765,3 +765,28 @@ In shared mode on a laptop, the sweep runs as you: it deletes your own simulator
 | `warn clock: …` or `clock ahead by`/`behind by` | A clock is more than 5 s off. | Turn on time sync (`timed` on macOS, `chrony` on Linux). |
 | `warn version skew: …` | The nodes run different commits. | Fine during an update; else update the nodes that lag. |
 | `FAIL this node <id> … has no heartbeat since it enrolled` | `seiji serve` does not run, or cannot open the store. | Read the daemon's log ([Read the logs](#read-the-logs)). |
+
+### Every store certificate expired
+
+**Sign:** after a long outage, `rqlited` refuses its peers and the daemon's log says `renewing this node's store certificate: …` at start, or `seiji serve` cannot open the store (a TLS error from `https://<host>:4001`); `seiji doctor --cluster` finds no quorum. Each node's store certificate lasts 7 days and is renewed from 4 days before its end, so this needs a cluster, or the node that holds the store CA, down for more than about 3 to 7 days.
+
+**Cause:** a store certificate is renewed only by the node that holds the store CA. Without a store it decides from `admitted.json`, its last read of the nodes, so most clusters come back on their own once that node runs again: start it first, then the others. When that node lost the file, or cannot run, sign by hand.
+
+**Fix:** on the node that holds the store CA, as the daemon account:
+
+1. Its own store certificate, from its own store key:
+   ```sh
+   sudo -u seiji seiji cluster store-cert <its node id> --key /usr/local/etc/seiji/cluster/store-key.pem --out /usr/local/etc/seiji/cluster/store.pem
+   ```
+2. For every other voter, make a certificate request on that node, from its store key (the key stays there):
+   ```sh
+   sudo -u seiji openssl req -new -key /usr/local/etc/seiji/cluster/store-key.pem -subj /CN=<node id> -out /tmp/<node id>.csr
+   ```
+   Copy the `.csr` to the node with the store CA and sign it, with the node's addresses when `admitted.json` does not know them:
+   ```sh
+   sudo -u seiji seiji cluster store-cert <node id> --csr /tmp/<node id>.csr --advertise <host>:4781 --out /tmp/<node id>.pem
+   ```
+   Copy the `.pem` back to the node's `/usr/local/etc/seiji/cluster/store.pem`, owned by `seiji`, mode `644`.
+3. `rqlited` and the daemon take the files without a restart; once a majority of voters has one, the store answers, and the hourly renewal takes over. Check with `sudo -u seiji seiji doctor --cluster`.
+
+Sign only for nodes you trust: the command does not check a node's state.
