@@ -304,7 +304,7 @@ The viewer shows a lease's screen live in a browser or in Tern, and can send inp
 
 1. The lease's owner asks for a viewer link with the bearer token: `share_screen` (view-only by default) or `POST /v1/leases/{lease_id}/viewer` (control by default). The lease must be the caller's, `ready`, and iOS. An admin (a name in `adminUsers`) can also ask for a link to any user's lease with `POST /v1/admin/leases/{lease_id}/viewer` (view-only by default). That lease must be `ready` and iOS, and its user must exist and not be disabled. Seiji logs every admin link with the admin, the user, the lease and `control`.
 2. Seiji returns `/view/open/<ticket>`. The ticket is 64 random hex characters, lives 60 s and works once.
-3. `GET /view/open/{ticket}` removes the ticket and makes a viewer session: a session id (32 hex) and a secret (64 hex). Seiji keeps only the SHA-256 of the secret, in memory. It answers `303` to `/view/s/{sid}/` and sets `seiji_view=<secret>; Path=/view/s/<sid>; Max-Age=<sessionHours × 3600>; HttpOnly; SameSite=Strict`, plus `Secure` when `listen.publicUrl` starts with `https://`. A used or expired ticket gets a `401` HTML page.
+3. `GET /view/open/{ticket}` removes the ticket and makes a viewer session: a session id (32 hex) and a secret (64 hex). Seiji keeps only the SHA-256 of the secret, in memory. It answers `303` to `/view/s/{sid}/` and sets `seiji_view=<secret>; Path=/view/s/<sid>; Max-Age=<sessionHours × 3600>; HttpOnly; SameSite=Strict`, plus `Secure` when the node's `publicUrl` (`cluster.publicUrl`, else `listen.publicUrl`) starts with `https://`. A used or expired ticket gets a `401` HTML page. In a cluster the lease's home node makes the ticket and the link on its own `publicUrl`, so the session lives on the node that runs the device.
 
 A viewer link is a credential for 60 s: the first person who opens it gets the session. Send it only to the person who should watch. The cookie is scoped to one session path, so it reaches no other session and no `/v1` route.
 
@@ -372,7 +372,7 @@ The diagnosis (a developer tool) adds two messages to a session with control. `d
 
 ### What the viewer does not give
 
-- **No `Secure` cookie over plain HTTP.** Without an `https://` `listen.publicUrl`, the cookie lacks `Secure`, and the browser sends it over plain HTTP too.
+- **No `Secure` cookie over plain HTTP.** Without an `https://` `publicUrl` of the node (`cluster.publicUrl`, else `listen.publicUrl`), the cookie lacks `Secure`, and the browser sends it over plain HTTP too.
 - **A person with control acts as the user.** Taps and typing reach the user's device and app like the agent's own steps. They are not recorded as a run. Share view-only links unless the person must drive.
 - **An admin sees every device.** An admin can watch any user's screen, and with `control: true` drive it as that user. The user is not told. Only the log line records it. Keep `adminUsers` short.
 - **The stream is the screen.** Whatever the simulator shows, passwords in plain fields included, reaches every viewer, and a session recording while recordings are on.
@@ -389,6 +389,7 @@ The diagnosis (a developer tool) adds two messages to a session with control. `d
 | Seiji host | A port on `127.0.0.1` that the OS picks. Nothing is bound on another interface. On macOS, the loopback is shared by every account on the host, so any local process can connect to the port. |
 | Admission | The bearer token of the lease's owner. The lease must be the caller's and `ready`. At most `forward.maxPerLease` tunnels per lease (default 4). Each tunnel has its own port and its own WebSocket; a tunnel belongs to one lease, and a lease to one user. |
 | Lifetime | Until the client closes, the WebSocket breaks, the lease ends or the server stops. The tunnel's cancellation is a child of the lease's, so a release closes its port. |
+| Cluster | A lease of another node gets `307` to `<home node publicUrl>/v1/leases/<lease id>/forward`, after the owner check. `seiji forward` follows it with the same bearer token, at most 3 times, and refuses to go from `wss` to `ws`, so the token never leaves TLS. The home node's `publicUrl` comes from its row in the replicated store, which only nodes write. |
 
 ### The shared loopback
 
@@ -426,6 +427,15 @@ What the node API checks:
 4. **The peer's node id** comes from the CN of its verified certificate. Handlers see it; nothing in a request can claim another node id.
 
 The client end trusts only the root: it checks the peer node's certificate against it and the address it dialed, and shows the node's own certificate.
+
+What a node asks another for, and what the other checks:
+
+| Route | The asking node | The home node |
+|---|---|---|
+| `POST /node/v1/leases/{id}/boot` | Checked the bearer token and placed the lease; sends the user id, the platform and the model | Reads the user again; runs today's admission (the user's checks, budget, concurrency, its own state and capacity, in one store request), its own tenant account lookup and its own ports |
+| `POST /node/v1/leases/{id}/call` | Checked the bearer token and resolved the lease with the owner check (`Pool::resolve`); sends the user id and the request (a lease tool and its arguments, a viewer link, a screenshot) | Refuses a removed or disabled user and a lease of another node; runs today's code, which resolves the lease with the owner check again. An admin viewer link checks `adminUsers` again |
+
+A request's arguments cross the node network inside the node API's TLS, the text of a `type` step with `secret: true` included; they reach the evidence only through the home node's usual redaction. A path id that is not `l_<12 hex>` gets `400`.
 
 What a compromised node can do: every node is trusted with every user. A node checks a user's bearer token and then asks other nodes to act for that user, so whoever controls a node (its daemon account, or its `keyFile`) can act as any user on any node, as a compromised daemon can on one host today. It cannot make certificates for other nodes: that takes the enrollment CA's key. Revoke its certificate (put its serial on the deny list) and the other nodes refuse its next handshakes. The root helpers do not change: they never read the config, the store or the node's key.
 

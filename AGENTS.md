@@ -44,7 +44,8 @@ document in the same commit.
 | `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes, the model catalog and the deny list of node certificates, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
 | `src/ca.rs` | The cluster CA: `seiji cluster ca init` (offline root, enrollment CA), node key pairs and certificate requests, node certificates, the node id and serial of a peer certificate. Security-critical. |
-| `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header), `/node/v1/ping`, and the client. Security-critical. |
+| `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header), `/node/v1/ping`, the boot and call routes of a lease's home node, and the client with the address choice. Security-critical. |
+| `src/routing.rs` | Placement of a new lease on a node, and routing of every request on a lease to its home node over the node API. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
 | `src/actions.rs` | The `run_actions` step model: `Action`, `Selector`, validation, execution, `render_tree`, redaction. |
@@ -72,7 +73,7 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `tests/release.rs`, `tests/fixtures/release/` | `seiji release verify` against a manifest signed with throwaway test keys. |
 | `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`, answers a follower lost, the foreign-key check. |
-| `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, with several nodes in one process. |
+| `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, placement and routing between nodes, with several nodes in one process. |
 | `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist, systemd unit. |
@@ -89,7 +90,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs` (needs `rqlited` on `PATH`) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs --test cluster --test node_api` (needs `rqlited` on `PATH`) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |

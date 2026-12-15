@@ -15,7 +15,7 @@ use rmcp::{
     service::RequestContext,
     tool, tool_handler, tool_router,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::OnceCell;
 
@@ -24,7 +24,9 @@ use crate::config::Platform;
 use crate::devices::{Appearance, DeviceOp, PrivacyAction, PrivacyService, StatusBar, XctestOptions};
 use crate::evidence;
 use crate::exec::{head, tail};
+use crate::node_api::LeaseOp;
 use crate::pool::{AppSource, Pool};
+use crate::routing::Home;
 use crate::runs::{RunOptions, RunResult};
 use crate::store::User;
 
@@ -59,17 +61,20 @@ Workflow:
 pub struct AcquireArgs {
     /// `ios` or `android`.
     pub platform: Platform,
-    /// Device model from `list_device_models`; the host default when omitted.
+    /// Device model from `list_device_models`; the default model when omitted.
     pub model: Option<String>,
+    /// Node labels the device's node must carry, e.g. `{"site": "office"}`.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct LeaseArgs {
     /// Lease from `acquire_device`; optional when you hold exactly one device.
     pub lease_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct InstallArgs {
     /// Lease from `acquire_device`; optional when you hold exactly one device.
     pub lease_id: Option<String>,
@@ -79,14 +84,14 @@ pub struct InstallArgs {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct AppArgs {
     pub lease_id: Option<String>,
     /// Defaults to the app installed last on this lease.
     pub bundle_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct LaunchArgs {
     pub lease_id: Option<String>,
     /// Defaults to the app installed last on this lease.
@@ -98,20 +103,20 @@ pub struct LaunchArgs {
     pub restart: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct UrlArgs {
     pub lease_id: Option<String>,
     /// Deep link or web URL.
     pub url: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Location {
     pub latitude: f64,
     pub longitude: f64,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Permission {
     pub action: PrivacyAction,
     pub service: PrivacyService,
@@ -119,7 +124,7 @@ pub struct Permission {
     pub bundle_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Bundler {
     /// Defaults to the app installed last on this lease.
     pub bundle_id: Option<String>,
@@ -128,7 +133,7 @@ pub struct Bundler {
     pub location: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ConfigureArgs {
     pub lease_id: Option<String>,
     /// Fixed status bar values; `clear_status_bar` removes them.
@@ -151,7 +156,7 @@ pub struct ConfigureArgs {
     pub pasteboard: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PushArgs {
     pub lease_id: Option<String>,
     /// Defaults to the app installed last on this lease.
@@ -160,7 +165,7 @@ pub struct PushArgs {
     pub payload: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct LogsArgs {
     pub lease_id: Option<String>,
     /// How far back (default 300, max 3600).
@@ -170,7 +175,7 @@ pub struct LogsArgs {
 }
 
 /// Options every recorded run takes.
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunCommon {
     /// Lease from `acquire_device`; optional when you hold exactly one device.
     pub lease_id: Option<String>,
@@ -199,7 +204,7 @@ impl RunCommon {
     }
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunActionsArgs {
     #[serde(flatten)]
     pub common: RunCommon,
@@ -214,7 +219,7 @@ pub struct RunActionsArgs {
     pub continue_on_error: bool,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunFlowArgs {
     #[serde(flatten)]
     pub common: RunCommon,
@@ -224,7 +229,7 @@ pub struct RunFlowArgs {
     pub env: Option<BTreeMap<String, String>>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RunXctestArgs {
     #[serde(flatten)]
     pub common: RunCommon,
@@ -256,7 +261,7 @@ pub struct RunArgs {
     pub run_id: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ShareArgs {
     pub lease_id: Option<String>,
     /// Let the person tap and type too (default false: watch only).
@@ -351,143 +356,148 @@ fn run_result(pool: &Pool, r: RunResult) -> CallToolResult {
     if m.status == "passed" { CallToolResult::success(content) } else { CallToolResult::error(content) }
 }
 
-#[tool_router]
+/// An MCP tool call on one lease. It runs on the lease's home node: here, or there over the node
+/// API ([`LeaseOp::Tool`]) when the lease runs on another node.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
+pub enum LeaseTool {
+    ReleaseDevice(LeaseArgs),
+    InstallApp(InstallArgs),
+    UninstallApp(AppArgs),
+    LaunchApp(LaunchArgs),
+    TerminateApp(AppArgs),
+    OpenUrl(UrlArgs),
+    ConfigureDevice(ConfigureArgs),
+    PushNotification(PushArgs),
+    GetLogs(LogsArgs),
+    InspectScreen(LeaseArgs),
+    TakeScreenshot(LeaseArgs),
+    ShareScreen(ShareArgs),
+    RunActions(RunActionsArgs),
+    RunXctest(RunXctestArgs),
+    RunFlow(RunFlowArgs),
+}
+
+impl LeaseTool {
+    /// The call's `lease_id` argument.
+    pub fn lease_id(&mut self) -> &mut Option<String> {
+        match self {
+            LeaseTool::ReleaseDevice(a) | LeaseTool::InspectScreen(a) | LeaseTool::TakeScreenshot(a) => &mut a.lease_id,
+            LeaseTool::InstallApp(a) => &mut a.lease_id,
+            LeaseTool::UninstallApp(a) | LeaseTool::TerminateApp(a) => &mut a.lease_id,
+            LeaseTool::LaunchApp(a) => &mut a.lease_id,
+            LeaseTool::OpenUrl(a) => &mut a.lease_id,
+            LeaseTool::ConfigureDevice(a) => &mut a.lease_id,
+            LeaseTool::PushNotification(a) => &mut a.lease_id,
+            LeaseTool::GetLogs(a) => &mut a.lease_id,
+            LeaseTool::ShareScreen(a) => &mut a.lease_id,
+            LeaseTool::RunActions(a) => &mut a.common.lease_id,
+            LeaseTool::RunXctest(a) => &mut a.common.lease_id,
+            LeaseTool::RunFlow(a) => &mut a.common.lease_id,
+        }
+    }
+}
+
 impl SeijiMcp {
-    pub fn new(pool: Arc<Pool>, cheat_sheet: Arc<OnceCell<String>>) -> Self {
-        Self { pool, cheat_sheet, tool_router: Self::tool_router() }
+    /// Runs a lease tool on the lease's home node. The lease is resolved here, with the owner
+    /// check; another node's lease goes to that node with its id and the caller's user id. The
+    /// agent's SSE keepalives go on while this node waits.
+    async fn on_lease(&self, user: User, mut call: LeaseTool) -> CallToolResult {
+        let lease_id = call.lease_id().clone();
+        match self.pool.home_of(&user, lease_id.as_deref()).await {
+            Ok(Home::Here) => self.run_here(&user, call).await,
+            Ok(Home::Peer { lease, node }) => {
+                *call.lease_id() = Some(lease.id.clone());
+                self.pool
+                    .on_peer(&node, &lease, &user, LeaseOp::Tool { call: Box::new(call) })
+                    .await
+                    .unwrap_or_else(fail)
+            }
+            Err(e) => fail(e),
+        }
     }
 
-    #[tool(description = "Your device-minute budget for this month, limits, and the devices you hold.")]
-    async fn budget_status(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        Ok(self.pool.budget(&user).await.map_or_else(fail, |b| json(&b)))
+    /// Runs a lease tool on this node, as the lease's home node.
+    pub(crate) async fn run_here(&self, user: &User, call: LeaseTool) -> CallToolResult {
+        match call {
+            LeaseTool::ReleaseDevice(a) => self.release_device_here(user, a).await,
+            LeaseTool::InstallApp(a) => self.install_app_here(user, a).await,
+            LeaseTool::UninstallApp(a) => self.uninstall_app_here(user, a).await,
+            LeaseTool::LaunchApp(a) => self.launch_app_here(user, a).await,
+            LeaseTool::TerminateApp(a) => self.terminate_app_here(user, a).await,
+            LeaseTool::OpenUrl(a) => self.open_url_here(user, a).await,
+            LeaseTool::ConfigureDevice(a) => self.configure_device_here(user, a).await,
+            LeaseTool::PushNotification(a) => self.push_notification_here(user, a).await,
+            LeaseTool::GetLogs(a) => self.get_logs_here(user, a).await,
+            LeaseTool::InspectScreen(a) => self.inspect_screen_here(user, a).await,
+            LeaseTool::TakeScreenshot(a) => self.take_screenshot_here(user, a).await,
+            LeaseTool::ShareScreen(a) => self.share_screen_here(user, a).await,
+            LeaseTool::RunActions(a) => self.run_actions_here(user, a).await,
+            LeaseTool::RunXctest(a) => self.run_xctest_here(user, a).await,
+            LeaseTool::RunFlow(a) => self.run_flow_here(user, a).await,
+        }
     }
 
-    #[tool(description = "Platforms and device models this host offers, with current occupancy.")]
-    async fn list_device_models(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
-        caller(&ctx)?;
-        Ok(self.pool.models().await.map_or_else(fail, |m| json(&m)))
-    }
-
-    #[tool(
-        description = "Boot a fresh iOS simulator or Android emulator reserved for you. Takes 30-90 s. Metered until released."
-    )]
-    async fn acquire_device(
-        &self,
-        Parameters(args): Parameters<AcquireArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        Ok(self.pool.acquire(&user, args.platform, args.model).await.map_or_else(fail, |l| json(&l)))
-    }
-
-    #[tool(description = "Release a device you hold; it is deleted and stops counting against your budget.")]
-    async fn release_device(
-        &self,
-        Parameters(args): Parameters<LeaseArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        Ok(self
-            .pool
-            .release_for(&user, args.lease_id.as_deref())
+    async fn release_device_here(&self, user: &User, args: LeaseArgs) -> CallToolResult {
+        self.pool
+            .release_for(user, args.lease_id.as_deref())
             .await
-            .map_or_else(fail, |id| text(format!("released {id}"))))
+            .map_or_else(fail, |id| text(format!("released {id}")))
     }
 
-    #[tool(
-        description = "Install an app on your device from an uploaded `app_id` (POST /v1/apps) or an https `url`. Returns its bundle id, executable and version."
-    )]
-    async fn install_app(
-        &self,
-        Parameters(args): Parameters<InstallArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn install_app_here(&self, user: &User, args: InstallArgs) -> CallToolResult {
         let source = match (args.app_id, args.url) {
             (Some(id), None) => AppSource::Uploaded(id),
             (None, Some(url)) => AppSource::Url(url),
-            _ => return Ok(fail(anyhow::anyhow!("pass exactly one of app_id or url"))),
+            _ => return fail(anyhow::anyhow!("pass exactly one of app_id or url")),
         };
-        Ok(self.pool.install(&user, args.lease_id.as_deref(), source).await.map_or_else(fail, |a| json(&a)))
+        self.pool.install(user, args.lease_id.as_deref(), source).await.map_or_else(fail, |a| json(&a))
     }
 
-    #[tool(description = "iOS: remove an app from your simulator.")]
-    async fn uninstall_app(
-        &self,
-        Parameters(args): Parameters<AppArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn uninstall_app_here(&self, user: &User, args: AppArgs) -> CallToolResult {
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
-            self.pool.device_op(&user, lease, DeviceOp::Uninstall { bundle_id: bundle_id.clone() }).await?;
+            let bundle_id = self.pool.app_or_default(user, lease, args.bundle_id).await?;
+            self.pool.device_op(user, lease, DeviceOp::Uninstall { bundle_id: bundle_id.clone() }).await?;
             anyhow::Ok(format!("uninstalled {bundle_id}"))
         }
         .await;
-        Ok(r.map_or_else(fail, text))
+        r.map_or_else(fail, text)
     }
 
-    #[tool(description = "iOS: launch an app (restarts it by default).")]
-    async fn launch_app(
-        &self,
-        Parameters(args): Parameters<LaunchArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn launch_app_here(&self, user: &User, args: LaunchArgs) -> CallToolResult {
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
+            let bundle_id = self.pool.app_or_default(user, lease, args.bundle_id).await?;
             let op = DeviceOp::Launch { bundle_id, arguments: args.arguments, restart: args.restart.unwrap_or(true) };
-            self.pool.device_op(&user, lease, op).await
+            self.pool.device_op(user, lease, op).await
         }
         .await;
-        Ok(r.map_or_else(fail, |out| text(if out.is_empty() { "launched".into() } else { out })))
+        r.map_or_else(fail, |out| text(if out.is_empty() { "launched".into() } else { out }))
     }
 
-    #[tool(description = "iOS: terminate a running app.")]
-    async fn terminate_app(
-        &self,
-        Parameters(args): Parameters<AppArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn terminate_app_here(&self, user: &User, args: AppArgs) -> CallToolResult {
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
-            self.pool.device_op(&user, lease, DeviceOp::Terminate { bundle_id: bundle_id.clone() }).await?;
+            let bundle_id = self.pool.app_or_default(user, lease, args.bundle_id).await?;
+            self.pool.device_op(user, lease, DeviceOp::Terminate { bundle_id: bundle_id.clone() }).await?;
             anyhow::Ok(format!("terminated {bundle_id}"))
         }
         .await;
-        Ok(r.map_or_else(fail, text))
+        r.map_or_else(fail, text)
     }
 
-    #[tool(description = "iOS: open a deep link or web URL on your simulator.")]
-    async fn open_url(
-        &self,
-        Parameters(args): Parameters<UrlArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn open_url_here(&self, user: &User, args: UrlArgs) -> CallToolResult {
         let r = async {
             valid_url(&args.url)?;
-            self.pool.device_op(&user, args.lease_id.as_deref(), DeviceOp::OpenUrl(args.url.clone())).await?;
+            self.pool.device_op(user, args.lease_id.as_deref(), DeviceOp::OpenUrl(args.url.clone())).await?;
             anyhow::Ok(format!("opened {}", args.url))
         }
         .await;
-        Ok(r.map_or_else(fail, text))
+        r.map_or_else(fail, text)
     }
 
-    #[tool(
-        description = "iOS: prepare the simulator natively (simctl): fixed status bar, light/dark appearance, simulated location, privacy permissions, the React Native bundler location (RCT_jsLocation; relaunch the app after). Applied in that order."
-    )]
-    async fn configure_device(
-        &self,
-        Parameters(args): Parameters<ConfigureArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn configure_device_here(&self, user: &User, args: ConfigureArgs) -> CallToolResult {
         let lease = args.lease_id.as_deref();
         let r = async {
             let mut ops = Vec::new();
@@ -517,7 +527,7 @@ impl SeijiMcp {
                 ops.push(DeviceOp::Location(Some((l.latitude, l.longitude))));
             }
             for p in args.permissions {
-                let bundle_id = self.pool.app_or_default(&user, lease, p.bundle_id).await?;
+                let bundle_id = self.pool.app_or_default(user, lease, p.bundle_id).await?;
                 ops.push(DeviceOp::Privacy { action: p.action, service: p.service, bundle_id });
             }
             if let Some(b) = args.react_native_bundler {
@@ -526,7 +536,7 @@ impl SeijiMcp {
                 {
                     anyhow::bail!("react_native_bundler.location must be host:port, e.g. 127.0.0.1:52314");
                 }
-                let bundle_id = self.pool.app_or_default(&user, lease, b.bundle_id).await?;
+                let bundle_id = self.pool.app_or_default(user, lease, b.bundle_id).await?;
                 ops.push(DeviceOp::Bundler { bundle_id, location: b.location });
             }
             let mut scratch = None;
@@ -545,7 +555,7 @@ impl SeijiMcp {
             let mut done = Vec::new();
             for op in ops {
                 let name = op.name();
-                let result = self.pool.device_op(&user, lease, op).await.context(name);
+                let result = self.pool.device_op(user, lease, op).await.context(name);
                 if let Some(f) = &scratch {
                     let _ = std::fs::remove_file(f);
                     scratch = None;
@@ -559,19 +569,13 @@ impl SeijiMcp {
             anyhow::Ok(format!("applied: {}", done.join(", ")))
         }
         .await;
-        Ok(r.map_or_else(fail, text))
+        r.map_or_else(fail, text)
     }
 
-    #[tool(description = "iOS: deliver a push notification payload to an app on your simulator.")]
-    async fn push_notification(
-        &self,
-        Parameters(args): Parameters<PushArgs>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
+    async fn push_notification_here(&self, user: &User, args: PushArgs) -> CallToolResult {
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
+            let bundle_id = self.pool.app_or_default(user, lease, args.bundle_id).await?;
             let payload = serde_json::to_vec(&args.payload)?;
             if payload.len() > MAX_PUSH_PAYLOAD {
                 anyhow::bail!("payload is {} bytes; APNs allows {MAX_PUSH_PAYLOAD}", payload.len());
@@ -580,14 +584,190 @@ impl SeijiMcp {
             std::fs::write(&file, payload)?;
             let sent = self
                 .pool
-                .device_op(&user, lease, DeviceOp::Push { bundle_id: bundle_id.clone(), payload_file: file.clone() })
+                .device_op(user, lease, DeviceOp::Push { bundle_id: bundle_id.clone(), payload_file: file.clone() })
                 .await;
             let _ = std::fs::remove_file(&file);
             sent?;
             anyhow::Ok(format!("pushed to {bundle_id}"))
         }
         .await;
-        Ok(r.map_or_else(fail, text))
+        r.map_or_else(fail, text)
+    }
+
+    async fn get_logs_here(&self, user: &User, args: LogsArgs) -> CallToolResult {
+        let r = self.pool.logs(user, args.lease_id.as_deref(), args.last_seconds.unwrap_or(300), args.predicate).await;
+        r.map_or_else(fail, |t| text(if t.trim().is_empty() { "no matching log lines".into() } else { t }))
+    }
+
+    async fn inspect_screen_here(&self, user: &User, args: LeaseArgs) -> CallToolResult {
+        self.pool.hierarchy(user, args.lease_id.as_deref()).await.map_or_else(fail, |t| text(head(&t, MAX_TEXT)))
+    }
+
+    async fn take_screenshot_here(&self, user: &User, args: LeaseArgs) -> CallToolResult {
+        match self.pool.screenshot(user, args.lease_id.as_deref()).await {
+            Ok(bytes) => CallToolResult::success(vec![jpeg(&bytes)]),
+            Err(e) => fail(e),
+        }
+    }
+
+    async fn share_screen_here(&self, user: &User, args: ShareArgs) -> CallToolResult {
+        self.pool
+            .create_viewer(user, args.lease_id.as_deref(), args.control)
+            .await
+            .map_or_else(fail, |link| json(&link))
+    }
+
+    async fn run_actions_here(&self, user: &User, args: RunActionsArgs) -> CallToolResult {
+        let r = self
+            .pool
+            .run_actions(
+                user,
+                args.common.lease_id.as_deref(),
+                args.common.options(),
+                args.actions,
+                args.screenshot_each_step.unwrap_or(true),
+                args.continue_on_error,
+            )
+            .await;
+        r.map_or_else(fail, |r| run_result(&self.pool, r))
+    }
+
+    async fn run_xctest_here(&self, user: &User, args: RunXctestArgs) -> CallToolResult {
+        let opts = XctestOptions {
+            xctestrun: args.xctestrun,
+            only_testing: args.only_testing,
+            skip_testing: args.skip_testing,
+            test_configuration: args.test_configuration,
+        };
+        let r = self
+            .pool
+            .run_xctest(user, args.common.lease_id.as_deref(), args.common.options(), &args.app_id, opts)
+            .await;
+        r.map_or_else(fail, |r| run_result(&self.pool, r))
+    }
+
+    async fn run_flow_here(&self, user: &User, args: RunFlowArgs) -> CallToolResult {
+        let r = self
+            .pool
+            .run_flow(
+                user,
+                args.common.lease_id.as_deref(),
+                args.common.options(),
+                &args.yaml,
+                args.env.unwrap_or_default(),
+            )
+            .await;
+        r.map_or_else(fail, |r| run_result(&self.pool, r))
+    }
+}
+
+#[tool_router]
+impl SeijiMcp {
+    pub fn new(pool: Arc<Pool>, cheat_sheet: Arc<OnceCell<String>>) -> Self {
+        Self { pool, cheat_sheet, tool_router: Self::tool_router() }
+    }
+
+    #[tool(description = "Your device-minute budget for this month, limits, and the devices you hold.")]
+    async fn budget_status(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
+        let user = caller(&ctx)?;
+        Ok(self.pool.budget(&user).await.map_or_else(fail, |b| json(&b)))
+    }
+
+    #[tool(
+        description = "Platforms and device models the cluster offers now, with capacity, occupancy and free slots per model."
+    )]
+    async fn list_device_models(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
+        caller(&ctx)?;
+        Ok(self.pool.models().await.map_or_else(fail, |m| json(&m)))
+    }
+
+    #[tool(
+        description = "Boot a fresh iOS simulator or Android emulator reserved for you. Takes 30-90 s. Metered until released."
+    )]
+    async fn acquire_device(
+        &self,
+        Parameters(args): Parameters<AcquireArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let user = caller(&ctx)?;
+        let lease = self.pool.acquire(&user, args.platform, args.model, &args.labels).await;
+        Ok(lease.map_or_else(fail, |l| json(&l)))
+    }
+
+    #[tool(description = "Release a device you hold; it is deleted and stops counting against your budget.")]
+    async fn release_device(
+        &self,
+        Parameters(args): Parameters<LeaseArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::ReleaseDevice(args)).await)
+    }
+
+    #[tool(
+        description = "Install an app on your device from an uploaded `app_id` (POST /v1/apps) or an https `url`. Returns its bundle id, executable and version."
+    )]
+    async fn install_app(
+        &self,
+        Parameters(args): Parameters<InstallArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::InstallApp(args)).await)
+    }
+
+    #[tool(description = "iOS: remove an app from your simulator.")]
+    async fn uninstall_app(
+        &self,
+        Parameters(args): Parameters<AppArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::UninstallApp(args)).await)
+    }
+
+    #[tool(description = "iOS: launch an app (restarts it by default).")]
+    async fn launch_app(
+        &self,
+        Parameters(args): Parameters<LaunchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::LaunchApp(args)).await)
+    }
+
+    #[tool(description = "iOS: terminate a running app.")]
+    async fn terminate_app(
+        &self,
+        Parameters(args): Parameters<AppArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::TerminateApp(args)).await)
+    }
+
+    #[tool(description = "iOS: open a deep link or web URL on your simulator.")]
+    async fn open_url(
+        &self,
+        Parameters(args): Parameters<UrlArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::OpenUrl(args)).await)
+    }
+
+    #[tool(
+        description = "iOS: prepare the simulator natively (simctl): fixed status bar, light/dark appearance, simulated location, privacy permissions, the React Native bundler location (RCT_jsLocation; relaunch the app after). Applied in that order."
+    )]
+    async fn configure_device(
+        &self,
+        Parameters(args): Parameters<ConfigureArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::ConfigureDevice(args)).await)
+    }
+
+    #[tool(description = "iOS: deliver a push notification payload to an app on your simulator.")]
+    async fn push_notification(
+        &self,
+        Parameters(args): Parameters<PushArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::PushNotification(args)).await)
     }
 
     #[tool(description = "iOS: recent unified-log lines from your simulator, by default the installed app's.")]
@@ -596,9 +776,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<LogsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        let r = self.pool.logs(&user, args.lease_id.as_deref(), args.last_seconds.unwrap_or(300), args.predicate).await;
-        Ok(r.map_or_else(fail, |t| text(if t.trim().is_empty() { "no matching log lines".into() } else { t })))
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::GetLogs(args)).await)
     }
 
     #[tool(
@@ -609,8 +787,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<LeaseArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        Ok(self.pool.hierarchy(&user, args.lease_id.as_deref()).await.map_or_else(fail, |t| text(head(&t, MAX_TEXT))))
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::InspectScreen(args)).await)
     }
 
     #[tool(description = "Screenshot of your device (JPEG, longest side <= 2000 px).")]
@@ -619,11 +796,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<LeaseArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        Ok(match self.pool.screenshot(&user, args.lease_id.as_deref()).await {
-            Ok(bytes) => CallToolResult::success(vec![jpeg(&bytes)]),
-            Err(e) => fail(e),
-        })
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::TakeScreenshot(args)).await)
     }
 
     #[tool(
@@ -634,9 +807,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<ShareArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        let r = self.pool.create_viewer(&user, args.lease_id.as_deref(), args.control).await;
-        Ok(r.map_or_else(fail, |link| json(&link)))
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::ShareScreen(args)).await)
     }
 
     #[tool(
@@ -647,19 +818,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<RunActionsArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        let r = self
-            .pool
-            .run_actions(
-                &user,
-                args.common.lease_id.as_deref(),
-                args.common.options(),
-                args.actions,
-                args.screenshot_each_step.unwrap_or(true),
-                args.continue_on_error,
-            )
-            .await;
-        Ok(r.map_or_else(fail, |r| run_result(&self.pool, r)))
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::RunActions(args)).await)
     }
 
     #[tool(
@@ -670,18 +829,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<RunXctestArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        let opts = XctestOptions {
-            xctestrun: args.xctestrun,
-            only_testing: args.only_testing,
-            skip_testing: args.skip_testing,
-            test_configuration: args.test_configuration,
-        };
-        let r = self
-            .pool
-            .run_xctest(&user, args.common.lease_id.as_deref(), args.common.options(), &args.app_id, opts)
-            .await;
-        Ok(r.map_or_else(fail, |r| run_result(&self.pool, r)))
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::RunXctest(args)).await)
     }
 
     #[tool(
@@ -692,18 +840,7 @@ impl SeijiMcp {
         Parameters(args): Parameters<RunFlowArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let user = caller(&ctx)?;
-        let r = self
-            .pool
-            .run_flow(
-                &user,
-                args.common.lease_id.as_deref(),
-                args.common.options(),
-                &args.yaml,
-                args.env.unwrap_or_default(),
-            )
-            .await;
-        Ok(r.map_or_else(fail, |r| run_result(&self.pool, r)))
+        Ok(self.on_lease(caller(&ctx)?, LeaseTool::RunFlow(args)).await)
     }
 
     #[tool(description = "Your recorded runs, newest first.")]

@@ -399,7 +399,7 @@ async fn viewer_link(
     body: axum::body::Bytes,
 ) -> Response {
     match viewer_control(&body, true) {
-        Ok(control) => viewer_response(pool.create_viewer(&user, Some(&lease_id), control).await),
+        Ok(control) => viewer_response(pool.viewer_link(&user, &lease_id, control).await),
         Err(e) => bad(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -427,7 +427,7 @@ async fn admin_viewer_link(
         return bad(StatusCode::FORBIDDEN, "admin access required");
     }
     match viewer_control(&body, false) {
-        Ok(control) => viewer_response(pool.create_admin_viewer(&caller, &lease_id, control).await),
+        Ok(control) => viewer_response(pool.admin_viewer_link(&caller, &lease_id, control).await),
         Err(e) => bad(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -621,13 +621,14 @@ async fn admin_viewer_trace(
     resp
 }
 
-/// `GET /v1/leases/{lease_id}/screenshot.jpg`: the screen now, as a JPEG.
+/// `GET /v1/leases/{lease_id}/screenshot.jpg`: the screen now, as a JPEG, taken on the lease's
+/// home node.
 async fn lease_screenshot(
     State(pool): State<Arc<Pool>>,
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath(lease_id): UrlPath<String>,
 ) -> Response {
-    match pool.screenshot(&user, Some(&lease_id)).await {
+    match pool.lease_screenshot(&user, &lease_id).await {
         Ok(jpeg) => {
             let mut resp = jpeg.into_response();
             let h = resp.headers_mut();
@@ -639,7 +640,8 @@ async fn lease_screenshot(
     }
 }
 
-/// `GET /v1/leases/{lease_id}/forward` (WebSocket): the server end of `seiji forward`.
+/// `GET /v1/leases/{lease_id}/forward` (WebSocket): the server end of `seiji forward`. A lease of
+/// another node gets `307 Temporary Redirect` to the same path on that node's `publicUrl`.
 async fn forward(
     State(pool): State<Arc<Pool>>,
     Extension(AuthedUser(user)): Extension<AuthedUser>,
@@ -648,6 +650,11 @@ async fn forward(
 ) -> Response {
     use crate::forward::{ForwardError, Wire};
     use axum::extract::ws::Message;
+    match pool.forward_elsewhere(&user, &lease_id).await {
+        Ok(None) => {}
+        Ok(Some(url)) => return axum::response::Redirect::temporary(&url).into_response(),
+        Err(e) => return bad(StatusCode::NOT_FOUND, format!("{e:#}")),
+    }
     let tunnel = match pool.open_forward(&user, &lease_id).await {
         Ok(t) => t,
         Err(ForwardError::Disabled) => return bad(StatusCode::FORBIDDEN, "forwarding is off on this server"),

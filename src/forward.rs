@@ -270,10 +270,13 @@ where
 
 // ---- client ----
 
+/// Redirects the client follows to reach the lease's home node.
+const MAX_REDIRECTS: usize = 3;
+
 /// The client end: connects to `ws_url` with `token`, then dials `127.0.0.1:local_port`
-/// (falling back to `[::1]`) for every connection the server announces. `on_hello` runs once
-/// the server says where the device reaches the tunnel. Returns when the tunnel closes or
-/// `stop` fires.
+/// (falling back to `[::1]`) for every connection the server announces. A redirect to the
+/// lease's home node is followed, never from `wss` to `ws`. `on_hello` runs once the server says
+/// where the device reaches the tunnel. Returns when the tunnel closes or `stop` fires.
 pub async fn connect(
     ws_url: &str,
     token: &str,
@@ -284,20 +287,32 @@ pub async fn connect(
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::HeaderValue};
 
-    let mut request = ws_url.into_client_request().context("invalid server URL")?;
-    request.headers_mut().insert("authorization", HeaderValue::from_str(&format!("Bearer {token}")).context("token")?);
-    request.headers_mut().insert("user-agent", HeaderValue::from_static(crate::USER_AGENT));
-    let (ws, _) = match tokio_tungstenite::connect_async(request).await {
-        Ok(ok) => ok,
-        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
-            let body = resp.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-            let message = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v["error"].as_str().map(String::from))
-                .unwrap_or_else(|| body.trim().to_string());
-            bail!("the server refused the tunnel ({}): {message}", resp.status());
+    let mut url = ws_url.to_string();
+    let mut redirects = 0;
+    let ws = loop {
+        let mut request = url.as_str().into_client_request().context("invalid server URL")?;
+        let auth = HeaderValue::from_str(&format!("Bearer {token}")).context("token")?;
+        request.headers_mut().insert("authorization", auth);
+        request.headers_mut().insert("user-agent", HeaderValue::from_static(crate::USER_AGENT));
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((ws, _)) => break ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+                if resp.status().is_redirection() && redirects < MAX_REDIRECTS =>
+            {
+                let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                url = redirected(&url, location)?;
+                redirects += 1;
+            }
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                let body = resp.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+                let message = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(String::from))
+                    .unwrap_or_else(|| body.trim().to_string());
+                bail!("the server refused the tunnel ({}): {message}", resp.status());
+            }
+            Err(e) => return Err(e).context("connecting to the server"),
         }
-        Err(e) => return Err(e).context("connecting to the server"),
     };
     let (mut sink, mut stream) = ws.split();
     let hello: Hello = loop {
@@ -349,9 +364,38 @@ pub async fn connect(
     Ok(())
 }
 
+/// The WebSocket URL a redirect from `from` to `location` (an absolute http(s) URL) points to.
+/// A tunnel that started on `wss` stays on it.
+fn redirected(from: &str, location: &str) -> Result<String> {
+    let ws = match location.split_once("://") {
+        Some(("https", rest)) => format!("wss://{rest}"),
+        Some(("http", rest)) if !from.starts_with("wss://") => format!("ws://{rest}"),
+        Some(("http", _)) => bail!("the server redirected the tunnel from wss to an http URL ({location})"),
+        _ => bail!("the server redirected the tunnel to {location:?}, not an http(s) URL"),
+    };
+    Ok(ws)
+}
+
 async fn dial(port: u16) -> std::io::Result<TcpStream> {
     match TcpStream::connect(("127.0.0.1", port)).await {
         Ok(s) => Ok(s),
         Err(_) => TcpStream::connect(("::1", port)).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redirected;
+
+    #[test]
+    fn a_redirect_keeps_the_tunnel_on_tls() {
+        let home = "https://seiji-mac-b.example.com/v1/leases/l_1/forward";
+        assert_eq!(
+            redirected("wss://seiji.example.com/x", home).unwrap(),
+            "wss://seiji-mac-b.example.com/v1/leases/l_1/forward"
+        );
+        assert_eq!(redirected("ws://127.0.0.1:1/x", "http://127.0.0.1:2/y").unwrap(), "ws://127.0.0.1:2/y");
+        assert!(redirected("wss://seiji.example.com/x", "http://127.0.0.1:2/y").is_err());
+        assert!(redirected("wss://seiji.example.com/x", "/v1/leases/l_1/forward").is_err());
     }
 }

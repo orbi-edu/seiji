@@ -325,32 +325,41 @@ sequenceDiagram
   participant H as Home node
   Ag->>R: acquire_device {platform, model, labels?}
   R->>DB: read candidates (active nodes, model, labels, fresh heartbeat, load)
-  R->>DB: one transaction: assert user enabled, budget, maxConcurrent,<br/>node active and below capacity; INSERT lease (booting, node_id)
+  R->>H: POST /node/v1/leases/{id}/boot {user, platform, model} (node network, mTLS)
+  H->>H: pick its ports, register the lease runtime (op lock held)
+  H->>DB: one transaction: assert user enabled, budget, maxConcurrent,<br/>node active and below capacity; INSERT lease (booting, node_id)
   alt assertion fails
-    DB-->>R: error (which check)
-    R-->>Ag: the same errors as today ("host is full" becomes "no node has room")
+    DB-->>H: error (which check)
+    H-->>R: refused (by the node or by the user)
+    R->>R: a node refusal: next candidate; a user refusal: the error
+    R-->>Ag: the same errors as today (or "no node has room")
   else inserted
-    DB-->>R: lease row
-    R->>H: POST /node/v1/leases/{id}/boot (node network, mTLS)
-    H->>H: pick ports, create, boot (op lock)
+    H->>H: create, boot (op lock)
     H->>DB: UPDATE lease SET status='ready', device_id
-    H-->>R: ready
+    H-->>R: lease
     R-->>Ag: lease (same fields, plus node)
   end
 ```
 
 1. **Candidates.** The receiving node reads the active nodes whose heartbeat is fresh, that run
    the model and carry the asked labels, ordered by free slots (most first), then by id.
-2. **One request.** For the first candidate, the receiving node sends one `?transaction` request:
-   temporary-table assertions for the user (exists, enabled, budget, `maxConcurrent`) and for the
-   node (`state = 'active'`, active leases below its capacity), then the `INSERT` of the `booting`
-   lease with `node_id`. Raft orders it against every other write, so two calls cannot both take
-   the last slot of a node, on any node.
-3. **Next candidate.** If only the node assertion fails (another admission took the slot), try the
-   next candidate. A user assertion ends the call with today's error.
-4. **Boot on the home node.** The receiving node asks the home node to boot over the node API. The
-   home node takes the op lock, picks its local ports, creates and boots the device, and writes
-   `ready`. A failed boot ends the lease `boot_failed`, unbilled, as today.
+2. **Admission on the home node.** The receiving node asks the first candidate to admit and boot
+   the lease over the node API (or does it itself when it is the candidate). The home node picks
+   its local ports and registers the lease's runtime with the op lock held, then sends one
+   `?transaction` request: temporary-table assertions for the user (exists, enabled, budget,
+   `maxConcurrent`) and for the node (`state = 'active'`, active leases below its capacity), then
+   the `INSERT` of the `booting` lease with `node_id`. Raft orders it against every other write,
+   so two calls cannot both take the last slot of a node, on any node. The home node runs the
+   admission, not the receiving node, so the ports, the tenant account and the runtime are the
+   home node's from the start: no other node can see the lease before its runtime exists, and a
+   release during the boot always finds it.
+3. **Next candidate.** If the node refuses (its assertion fails because another admission took
+   the slot, or it lacks the model, the tenant account or a console port, or it takes no
+   connection), try the next candidate. A user assertion ends the call with today's error.
+4. **Boot.** The home node creates and boots the device and writes `ready`. A failed boot ends the
+   lease `boot_failed`, unbilled, as today. When the receiving node sent the boot but got no
+   answer, it ends the lease `boot_failed`; the home node's boot finds the lease ended after
+   `ready` and deletes the device.
 
 `acquire_device` gains an optional `labels` argument, and its result a `node` field. Both are
 additions; no field changes.

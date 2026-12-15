@@ -3,32 +3,16 @@
 
 mod common;
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use serde_json::json;
 
 use common::*;
-use seiji::ca::{self, CaFiles};
+use seiji::ca;
 use seiji::config::NodeApi;
 use seiji::node_api::{Client, HEADER, VERSION};
 use seiji::store::now;
-
-/// Signs a certificate for `node` with `ca`'s enrollment CA and writes its key and chain into
-/// `dir`. The node trusts `root` (a root CA certificate file). Returns its files and its serial.
-fn issue(ca: &CaFiles, root: &Path, dir: &Path, node: &str, hosts: &[&str]) -> (NodeApi, String) {
-    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
-    let req = ca::node_request(node).unwrap();
-    let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
-    let cert =
-        ca::sign_node(&read(&ca.enrollment_cert), &read(&ca.enrollment_key), &req.csr_pem, node, &hosts).unwrap();
-    let (cert_file, key_file) = (dir.join(format!("{node}.pem")), dir.join(format!("{node}-key.pem")));
-    std::fs::write(&cert_file, cert.chain_pem).unwrap();
-    std::fs::write(&key_file, req.key_pem).unwrap();
-    let api = NodeApi { listen: "127.0.0.1:0".into(), ca_file: root.to_path_buf(), cert_file, key_file };
-    (api, cert.serial)
-}
 
 /// A client with `api`'s identity but no version header of its own.
 fn bare_client(api: &NodeApi) -> reqwest::Client {
@@ -47,16 +31,16 @@ async fn only_nodes_of_the_cluster_ca_that_are_not_revoked_get_through() {
     let cluster = ca::init(&dir.path().join("ca")).unwrap();
     let other = ca::init(&dir.path().join("other-ca")).unwrap();
     let root = &cluster.root_cert;
-    let (server, _) = issue(&cluster, root, dir.path(), "mac-a", &["127.0.0.1"]);
-    let (peer, _) = issue(&cluster, root, dir.path(), "linux-a", &[]);
-    let (revoked, revoked_serial) = issue(&cluster, root, dir.path(), "old-mac", &[]);
-    let (stranger, _) = issue(&other, root, &dir.path().join("other-ca"), "linux-a", &[]);
+    let (server, _) = node_cert(&cluster, root, dir.path(), "mac-a", &["127.0.0.1"]);
+    let (peer, _) = node_cert(&cluster, root, dir.path(), "linux-a", &[]);
+    let (revoked, revoked_serial) = node_cert(&cluster, root, dir.path(), "old-mac", &[]);
+    let (stranger, _) = node_cert(&other, root, &dir.path().join("other-ca"), "linux-a", &[]);
 
     let api =
         json!({ "listen": "127.0.0.1:0", "caFile": root, "certFile": server.cert_file, "keyFile": server.key_file });
     let nodes = start_nodes(vec![
         (json!({ "cluster": { "nodeId": "mac-a", "nodeApi": api } }), FakeDevices::default()),
-        (json!({ "cluster": { "nodeId": "mac-b" } }), FakeDevices::default()),
+        (json!({ "cluster": { "nodeId": "mac-b", "nodeApi": null } }), FakeDevices::default()),
     ])
     .await;
     assert!(nodes.nodes[1].node_api.is_none(), "without cluster.nodeApi a node serves no node API");

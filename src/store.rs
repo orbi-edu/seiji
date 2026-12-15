@@ -275,6 +275,24 @@ fn failed_check(err: &anyhow::Error) -> Option<&str> {
     err.downcast_ref::<CheckFailed>().map(|c| c.0.as_str())
 }
 
+/// An admission that the node refused, not the user: the node is not active, is full, or has no
+/// free console port. Placement tries the next node after it. Shows as its message.
+#[derive(Debug)]
+pub struct NodeRefused(pub String);
+
+impl std::fmt::Display for NodeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NodeRefused {}
+
+/// Whether the node, not the user, refused the admission `err` reports.
+pub fn node_refused(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<NodeRefused>().is_some()
+}
+
 /// The constraint in the error text of a failed named `CHECK`; both backends report it so.
 fn check_name(msg: &str) -> Option<&str> {
     msg.strip_prefix("CHECK constraint failed: ")
@@ -1382,12 +1400,34 @@ impl Store {
     }
 
     /// The message for an admission that `err` refused. Reads the store again only for the
-    /// numbers in the message.
+    /// numbers in the message. A refusal by the node is a [`NodeRefused`].
     async fn admission_refused(&self, err: anyhow::Error, lease: &Lease, capacity: i64) -> anyhow::Error {
         let Some(check) = failed_check(&err).map(str::to_owned) else { return err };
+        let node = |message: String| anyhow!(NodeRefused(message));
         match check.as_str() {
             "user_exists" => return anyhow!("user no longer exists"),
-            "console_port_found" => return anyhow!("no free emulator console port in android.consolePortRange"),
+            "console_port_found" => return node("no free emulator console port in android.consolePortRange".into()),
+            "node_active" => {
+                let rows = self.query("SELECT state FROM nodes WHERE id = ?1", vec![lease.node_id.clone().into()]);
+                let state = match rows.await.and_then(|rows| first(rows, |r| text_at(r, 0))) {
+                    Ok(state) => state.unwrap_or_default(),
+                    Err(e) => return e,
+                };
+                return node(format!(
+                    "this host (node {:?}) is {state} and takes no new leases; try again later",
+                    lease.node_id
+                ));
+            }
+            "capacity_left" => {
+                let platform = lease.platform.as_str();
+                let sql = "SELECT COUNT(*) FROM leases WHERE platform = ?1 AND node_id = ?2 AND status != 'ended'";
+                return match self.count(sql, vec![platform.into(), lease.node_id.clone().into()]).await {
+                    Ok(in_use) => {
+                        node(format!("host is full: {in_use}/{capacity} {platform} devices in use; try again later"))
+                    }
+                    Err(e) => e,
+                };
+            }
             _ => {}
         }
         let message = async {
@@ -1412,17 +1452,6 @@ impl Store {
                         "you already hold {mine} device(s), your limit is {}; release one first",
                         user.quota.max_concurrent
                     )
-                }
-                "node_active" => {
-                    let rows = self.query("SELECT state FROM nodes WHERE id = ?1", vec![lease.node_id.clone().into()]);
-                    let state = first(rows.await?, |r| text_at(r, 0))?.unwrap_or_default();
-                    anyhow!("this host (node {:?}) is {state} and takes no new leases; try again later", lease.node_id)
-                }
-                "capacity_left" => {
-                    let platform = lease.platform.as_str();
-                    let sql = "SELECT COUNT(*) FROM leases WHERE platform = ?1 AND node_id = ?2 AND status != 'ended'";
-                    let in_use = self.count(sql, vec![platform.into(), lease.node_id.clone().into()]).await?;
-                    anyhow!("host is full: {in_use}/{capacity} {platform} devices in use; try again later")
                 }
                 _ => err,
             })

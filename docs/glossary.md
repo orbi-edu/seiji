@@ -29,6 +29,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the control node. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
 | **Flow** | A Maestro test in YAML: a config section (`appId: ...`), `---`, then commands; `run_flow` runs one on a lease's device. |
+| **Home node** | The node that runs a lease's device (`leases.node_id`). Every request on the lease runs there; another node that receives one forwards it over the node API, or redirects the tunnel of `seiji forward` to the home node's `publicUrl`. |
 | **Isolation mode** | `isolation.mode`: `os_user` runs each user's commands as the user's tenant account, `shared` runs them all as the daemon account. |
 | **launchd domain** | The per-user context of launchd that holds the user's services; `launchctl asuser <uid>` runs a command in it, so `simctl` finds that user's CoreSimulatorService. |
 | **Lease** | One user's hold on one device, with the id `l_<12 hex>` and the states `booting`, `ready` and `ended`. |
@@ -43,6 +44,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Node certificate** | A node's TLS certificate, signed by the enrollment CA for 30 days: CN and a DNS name are the node id, the other names are its hosts; it serves as client and as server. |
 | **Offered model** | A catalog model that a node's host can run (device type and runtime listed by `simctl`, or the AVD present); only offered models can be acquired on the node. |
 | **Op lock** | The lock of one lease that serializes its device operations (boot, install, device tools, screen reads, screenshots, runs, viewer input), so one device has at most one driver at a time. |
+| **Placement** | The choice of a new lease's home node by the node that receives `acquire_device`: `active` nodes with a fresh heartbeat that run the model and carry the asked labels, the most free slots first, then by id; a node's refusal goes on to the next one. |
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |
 | **Reaper** | The 15 s loop in `seiji serve` that releases leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
