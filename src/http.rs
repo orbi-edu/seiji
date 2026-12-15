@@ -474,6 +474,29 @@ async fn admin_remove_model(
     admin_op(&pool, &caller, admin::remove_model(&pool.store, &name)).await
 }
 
+/// `GET /v1/admin/rollouts`: every rollout, the newest first.
+async fn admin_rollouts(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+) -> Response {
+    admin_op(&pool, &caller, admin::rollouts(&pool.store)).await
+}
+
+/// `POST /v1/admin/rollouts/{version}/{change}`: `approve`, `pause`, `resume` or `abort`.
+async fn admin_change_rollout(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath((version, change)): UrlPath<(String, String)>,
+) -> Response {
+    let op = async {
+        let Some(change) = admin::RolloutChange::parse(&change) else {
+            return Err(AdminError::NotFound(format!("no rollout change {change:?}: approve, pause, resume or abort")));
+        };
+        admin::change_rollout(&pool.store, &version, change, &caller.name).await
+    };
+    admin_op(&pool, &caller, op).await
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdminLimitsBody {
@@ -912,6 +935,8 @@ pub fn router(pool: Arc<Pool>, shutdown: CancellationToken) -> Router {
         .route("/v1/admin/join-tokens/{id}", delete(admin_revoke_join_token))
         .route("/v1/admin/models", get(admin_models))
         .route("/v1/admin/models/{name}", put(admin_set_model).delete(admin_remove_model))
+        .route("/v1/admin/rollouts", get(admin_rollouts))
+        .route("/v1/admin/rollouts/{version}/{change}", post(admin_change_rollout))
         .route("/v1/admin/leases", get(admin_leases))
         .route("/v1/admin/leases/{lease_id}/viewer", post(admin_viewer_link))
         .route("/v1/admin/viewer", get(admin_viewer).put(admin_set_viewer))

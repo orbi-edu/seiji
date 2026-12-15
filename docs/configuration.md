@@ -77,7 +77,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `cluster.heartbeatSeconds` is above 0 and `cluster.workerLostSeconds` is at least twice it | `cluster.heartbeatSeconds must be > 0 and cluster.workerLostSeconds at least twice it` |
 | A node with `cluster.role` `"control"` has no `ios` and no `android` section | `cluster.role "control" runs no devices: remove the ios and android sections` |
 | `cluster.nodeApi.listen` is `host:port` (port 0 takes a free port) | `cluster.nodeApi.listen: "<value>" is not host:port` |
-| `cluster.enrollment` is only on a node with `cluster.role` `"control"` and `cluster.nodeApi` | `cluster.enrollment is only for a node with cluster.role "control" and cluster.nodeApi` |
+| `cluster.enrollment` comes with `cluster.nodeApi` | `cluster.enrollment needs cluster.nodeApi` |
 | `cluster.enrollment.listen` is `host:port` (port 0 takes a free port) | `cluster.enrollment.listen: "<value>" is not host:port` |
 | `cluster.enrollment.url`, when set, is `https://` with the node id or a host of `cluster.advertise` | `cluster.enrollment.url must be https:// with a host that the node's certificate names: cluster.nodeId or a host of cluster.advertise` |
 | Without `cluster.enrollment.url`, `cluster.advertise` is not empty | `cluster.enrollment needs cluster.advertise or cluster.enrollment.url` |
@@ -94,7 +94,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | The bucket has a URL: a virtual-hosted bucket (`pathStyle` false) needs an endpoint with a host name, not an IP address | `storage: <reason>` |
 | With `storage`, `maxUploadBytes` and `evidence.maxRunBytes` are at most 5 GiB, the largest object one S3 upload takes | `with storage, maxUploadBytes and evidence.maxRunBytes must be at most 5368709120 (5 GiB)` |
 
-Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile` or `cluster.enrollment.caKeyFile` becomes absolute (see [`dataDir`](#datadir)).
+Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile`, `cluster.enrollment.caKeyFile`, `cluster.enrollment.storeCaCertFile` or `cluster.enrollment.storeCaKeyFile` becomes absolute (see [`dataDir`](#datadir)).
 
 Seiji does **not** check these at load time:
 
@@ -142,12 +142,14 @@ A relative path is resolved against the directory of the config file, like `data
 ```json
 "store": {
   "kind": "rqlite",
-  "url": "https://127.0.0.1:4001",
-  "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
-  "certFile": "/usr/local/etc/seiji/cluster/node.pem",
-  "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+  "url": "https://100.101.102.103:4001",
+  "caFile": "/usr/local/etc/seiji/cluster/store-ca.pem",
+  "certFile": "/usr/local/etc/seiji/cluster/store.pem",
+  "keyFile": "/usr/local/etc/seiji/cluster/store-key.pem"
 }
 ```
+
+[`seiji cluster init`](cli.md#seiji-cluster-init) and [`seiji node join`](cli.md#seiji-node-join-and-seiji-node-leave) write this section for the node's own `rqlited`: `https://<first advertise host>:4001`, which the store certificate names, with the [store CA](security.md#the-store-ca) as `caFile` and the node's store certificate (7 days, only for an `active`, `draining` or `lost` node) as the client certificate (`rqlited` runs with `-http-verify-client` and trusts only the store CA). `seiji serve` checks the store certificate every hour and renews it once fewer than 4 days are left, also at start before it opens the store. The new certificate must chain to `caFile`, be for `keyFile` and name the node, or it is refused and the old one stays; the client then reads `certFile` again at once, and `rqlited` 10.10 reloads its own copy when the file changes. `keyFile` stays the same. To renew, a node that does not hold the store CA asks the nodes in `enrollers.json` beside `certFile` (written by `node join`, updated at each renewal). A node that holds it signs its own, and writes `admitted.json` beside the store CA for when the store does not answer.
 
 ## `storage`
 
@@ -459,11 +461,19 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 | `cluster.nodeApi.caFile` | path | required in `nodeApi` | The cluster's root CA certificate (`root-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). The only issuer the node API trusts, for peers that call it and for peers it calls. |
 | `cluster.nodeApi.certFile` | path | required in `nodeApi` | This node's certificate, then the enrollment CA's certificate (PEM). |
 | `cluster.nodeApi.keyFile` | path | required in `nodeApi` | This node's private key (PEM). Readable only by the daemon account. |
-| `cluster.enrollment` | object | absent | Only on a `control` node with `nodeApi`: this node holds the enrollment CA. It serves the [enrollment endpoint](security.md#joining-a-cluster), where new hosts join with a join token, signs renewed certificates on its node API (`POST /node/v1/renew`), and makes the join commands of [`seiji cluster token create`](cli.md#seiji-cluster-token). |
+| `cluster.enrollment` | object | absent | Only with `nodeApi`, on a node of either role: this node holds the enrollment CA. It serves the [enrollment endpoint](security.md#joining-a-cluster), where new hosts join with a join token, signs renewed certificates on its node API (`POST /node/v1/renew`), and makes the join commands of [`seiji cluster token create`](cli.md#seiji-cluster-token). [`seiji cluster init`](cli.md#seiji-cluster-init) sets it on the cluster's first node; a cluster that starts on a device node enrolls the others there ([security.md](security.md#which-nodes-hold-the-enrollment-ca)). At start, the node records its own certificate in `node_certs`, so that `seiji cluster remove` revokes it too. |
 | `cluster.enrollment.listen` | `host:port` | `"0.0.0.0:4782"` | Where the enrollment endpoint listens: HTTPS with this node's certificate (`nodeApi.certFile`) and the root CA after it, and no client certificate. Its own listener, not the node API's. Allow the port from the networks new hosts join from. |
 | `cluster.enrollment.caCertFile` | path | required in `enrollment` | The enrollment CA's certificate (`enrollment-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). Read at each signing, so a replaced file takes effect without a restart. |
 | `cluster.enrollment.caKeyFile` | path | required in `enrollment` | The enrollment CA's private key (`enrollment-ca-key.pem`). Readable only by the daemon account: whoever reads it can add nodes. |
+| `cluster.enrollment.storeCaCertFile` | path | required in `enrollment` | The store CA's certificate (`store-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)), sent with each store certificate. Read at each signing. |
+| `cluster.enrollment.storeCaKeyFile` | path | required in `enrollment` | The store CA's private key (`store-ca-key.pem`): it signs the store certificates of `active` and `draining` nodes. Readable only by the daemon account: whoever reads it can reach the store. |
 | `cluster.enrollment.url` | string | `https://<first advertise host>:<listen port>` | The enrollment URL that join commands name. Its host must be one of this node's certificate names: `cluster.nodeId` or a host of `cluster.advertise`. Set it when hosts reach the endpoint through another port, for example a Kubernetes Service. |
+| `cluster.updates` | object | the defaults below | How a new release [rolls out](concepts.md#rollouts) over the cluster. The node whose updater finds a release first writes these values into its rollout, and every node follows the rollout's values: set the same ones on every node. |
+| `cluster.updates.mode` | `"approve"` or `"auto"` | `"approve"` | `approve`: a new rollout waits for [`seiji cluster update approve`](cli.md#seiji-cluster-update). `auto`: it starts at once. |
+| `cluster.updates.canary` | list of node ids | `[]` | The nodes that update first, in this order; ids not in the cluster are left out. Empty: the `active` node with the fewest active leases goes first and is the one canary (a drained node would soak without leases). The other nodes follow by fewest active leases, then id. |
+| `cluster.updates.soakMinutes` | integer | `30` | How long a canary runs the new release, healthy, `active` and taking leases, before the next node's turn; a restart of its daemon starts the soak again. `0` for no soak. |
+| `cluster.updates.drainMaxMinutes` | integer | `60` | With `healthSeconds`: how long the node in turn may go without its updater asking before any node pauses the rollout and takes the turn back (its updater stopped, or the node is gone), and how long the next node may go without taking its turn before any node pauses the rollout. An update never ends a lease: while its updater asks (outside `windowHours` too), a node keeps its turn and drains until its last lease ends, however long that takes. Above 0. |
+| `cluster.updates.healthSeconds` | integer | `300` | How long a node has, from the moment it was last told it may restart (right before the updater's restart), to heartbeat with the release's commit; after that any node pauses the rollout, and the node keeps the turn and its drain until it heartbeats again. A healthy node also stays drained this long, and passes the turn on only after it: its updater's own health check may still put the old version back. Set it longer than the updater's `healthTimeoutSeconds` plus the time a restart takes. Above 0. |
 
 ```json
 "cluster": {
@@ -474,14 +484,14 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
   "labels": { "site": "lab" },
   "nodeApi": {
     "listen": "0.0.0.0:4781",
-    "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+    "caFile": "/usr/local/etc/seiji/cluster/root-ca.pem",
     "certFile": "/usr/local/etc/seiji/cluster/node.pem",
     "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
   }
 }
 ```
 
-A node writes its own certificate and key: every hour `seiji serve` reads the expiry of `nodeApi.certFile`, and when less than 10 days are left it makes a new key and gets a new certificate (from itself with `cluster.enrollment`, else from an active node that holds the enrollment CA, over the node API). It writes the key to `<keyFile>.next` (mode `600`), then `certFile` (mode `644`), each through a new file and a rename in the same directory, then renames the key over `keyFile`; the daemon account must be able to write that directory. When a crash stops it in between, the next start puts the key that matches `certFile` in place. The node API and the enrollment endpoint take the new files within 5 s, without a restart. `seiji node join` (a later step) writes the first ones; until then they come from the library functions in `src/ca.rs` ([cli.md](cli.md#seiji-cluster-ca-init)). A `store` section that names the same files reads them only at start: restart `seiji serve` within 10 days of a renewal so that rqlite sees the new certificate.
+A node writes its own certificate and key: every hour `seiji serve` reads the expiry of `nodeApi.certFile`, and when less than 10 days are left it makes a new key and gets a new certificate (from itself with `cluster.enrollment`, else from an active node that holds the enrollment CA, over the node API). It writes the key to `<keyFile>.next` (mode `600`), then `certFile` (mode `644`), each through a new file and a rename in the same directory, then renames the key over `keyFile`; the daemon account must be able to write that directory. When a crash stops it in between, the next start puts the key that matches `certFile` in place. The node API and the enrollment endpoint take the new files within 5 s, without a restart. [`seiji cluster init`](cli.md#seiji-cluster-init) and [`seiji node join`](cli.md#seiji-node-join-and-seiji-node-leave) write the first files into `<config dir>/cluster/` (`root-ca.pem`, `node.pem`, `node-key.pem`, the store's files, and the enrollment and store CAs on the first node), a directory the daemon account owns; on Linux, the unit they install lets the daemon write it and `dataDir`.
 
 ```json
 "cluster": {
@@ -489,14 +499,16 @@ A node writes its own certificate and key: every hour `seiji serve` reads the ex
   "role": "control",
   "advertise": ["control-1.example.internal:4781"],
   "nodeApi": {
-    "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+    "caFile": "/usr/local/etc/seiji/cluster/root-ca.pem",
     "certFile": "/usr/local/etc/seiji/cluster/node.pem",
     "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
   },
   "enrollment": {
     "listen": "0.0.0.0:4782",
     "caCertFile": "/usr/local/etc/seiji/cluster/enrollment-ca.pem",
-    "caKeyFile": "/usr/local/etc/seiji/cluster/enrollment-ca-key.pem"
+    "caKeyFile": "/usr/local/etc/seiji/cluster/enrollment-ca-key.pem",
+    "storeCaCertFile": "/usr/local/etc/seiji/cluster/store-ca.pem",
+    "storeCaKeyFile": "/usr/local/etc/seiji/cluster/store-ca-key.pem"
   }
 }
 ```
@@ -699,9 +711,9 @@ sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seij
 | `simBin` | absolute path or `null` | `"/usr/local/bin/seiji-sim"` on macOS, `null` on Linux | Where `seiji-sim` is installed; `null` installs no `seiji-sim`. It must match `viewer.simBin` of `seiji.json`. |
 | `keepVersions` | integer, at least 2 | `3` | How many versions stay in `installDir`, the installed one included. The updater removes the older ones after an install. |
 | `healthTimeoutSeconds` | integer > 0 | `300` | How long a new release has to pass the health check after the restart. |
-| `windowHours` | list of integers, 0 to 23 | every hour | The UTC hours in which the updater may restart the daemon, for example `[2, 3, 4]`. |
+| `windowHours` | list of integers, 0 to 23 | every hour | The UTC hours in which the updater may restart the daemon, for example `[2, 3, 4]`. In a cluster a node takes its [rollout](concepts.md#rollouts) turn only in them; outside them the updater still asks the daemon, saying so, and never restarts, so a node keeps its turn until the next window. |
 | `allowDowngrade` | boolean | `false` | Take a signed release older than the running version. A rollback never needs it. |
-| `questionSocket` | absolute path | `"/usr/local/var/seiji/run/update.sock"` | The daemon's question socket, `<dataDir>/run/update.sock` of `seiji.json`. |
+| `questionSocket` | absolute path | `"/usr/local/var/seiji/run/update.sock"` | The daemon's question socket, `<dataDir>/run/update.sock` of `seiji.json`. The updater asks it about the verified release; in a cluster the daemon answers from the release's rollout. |
 | `healthUrl` | `http://` URL on loopback | `"http://127.0.0.1:4780/healthz"` | The daemon's `/healthz`, on `127.0.0.1`, `[::1]` or `localhost`. Match `listen.port`. |
 | `restartCommand` | list of strings | `["/bin/launchctl", "kickstart", "-k", "system/dev.seiji.daemon"]` on macOS, `["/usr/bin/systemctl", "restart", "seiji"]` on Linux | Restarts the daemon: the program, by absolute path, and its arguments. No shell runs it. |
 | `axeBin` | absolute path | `"/opt/homebrew/bin/axe"` | AXe, for the `axe` host requirement on macOS. Match `axe.bin` of `seiji.json`. |

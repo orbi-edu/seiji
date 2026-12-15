@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cluster::{Beat, CatalogModel, HostFacts, ModelSpec, NodeRow};
 use crate::config::{self, Config, Platform, Quota, Role, StoreKind};
+use crate::rollout::{NewRollout, Rollout};
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock before 1970").as_secs() as i64
@@ -472,7 +473,10 @@ impl Sqlite {
 /// After a write whose outcome is unknown ([`OutcomeUnknown`]), a `level=strong` read tells
 /// whether it applied.
 struct Rqlite {
-    http: reqwest::Client,
+    /// Made again by [`Rqlite::reload`] after the node's certificate was renewed.
+    http: std::sync::RwLock<reqwest::Client>,
+    /// Where the client's TLS files are, to read them again.
+    cfg: config::Store,
     /// The base URL, without a trailing `/`.
     url: String,
 }
@@ -660,6 +664,15 @@ fn from_json(v: serde_json::Value, real: bool) -> Result<Value> {
 impl Rqlite {
     fn connect(cfg: &config::Store) -> Result<Self> {
         let url = cfg.url.as_deref().context("store.url is required when store.kind is \"rqlite\"")?;
+        Ok(Self {
+            http: std::sync::RwLock::new(Self::client(cfg)?),
+            cfg: cfg.clone(),
+            url: url.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// An HTTP client with the TLS files of `cfg`, read now.
+    fn client(cfg: &config::Store) -> Result<reqwest::Client> {
         let read = |p: &Path| std::fs::read(p).with_context(|| format!("reading {}", p.display()));
         let mut http =
             reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(30));
@@ -675,10 +688,19 @@ impl Rqlite {
             let identity = reqwest::Identity::from_pem(&pem).context("loading store.certFile and store.keyFile")?;
             http = http.identity(identity);
         }
-        Ok(Self {
-            http: http.build().context("building the rqlite client")?,
-            url: url.trim_end_matches('/').to_owned(),
-        })
+        http.build().context("building the rqlite client")
+    }
+
+    /// The current HTTP client.
+    fn http(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads the TLS files again, for the requests from now on. On an error the old client stays.
+    fn reload(&self) -> Result<()> {
+        let client = Self::client(&self.cfg)?;
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = client;
+        Ok(())
     }
 
     async fn query(&self, stmt: Stmt, level: Level) -> Result<Rows> {
@@ -743,7 +765,7 @@ impl Rqlite {
         let mut in_doubt = false;
         loop {
             let sent =
-                self.http.post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
+                self.http().post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
             let reaching = |e: reqwest::Error| format!("reaching rqlite at {}: {:#}", self.url, anyhow!(e));
             let attempt = match sent.await {
                 Ok(res) => {
@@ -778,7 +800,7 @@ impl Rqlite {
     async fn remove(&self, id: &str) -> Result<()> {
         let url = format!("{}/remove", self.url);
         let body = serde_json::to_vec(&serde_json::json!({ "id": id }))?;
-        let sent = self.http.delete(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
+        let sent = self.http().delete(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
         let res = sent.await.with_context(|| format!("asking rqlite at {} to remove node {id:?}", self.url))?;
         let status = res.status();
         if !status.is_success() {
@@ -795,7 +817,7 @@ impl Rqlite {
             nodes: Vec<RaftNode>,
         }
         let url = format!("{}/nodes?nonvoters&ver=2", self.url);
-        let answer = self.http.get(&url).send().await.and_then(|r| r.error_for_status());
+        let answer = self.http().get(&url).send().await.and_then(|r| r.error_for_status());
         let answer = answer.with_context(|| format!("asking rqlite at {} for its nodes", self.url))?;
         let body = answer.bytes().await.context("reading rqlite's nodes")?;
         Ok(serde_json::from_slice::<Nodes>(&body).context("reading rqlite's nodes")?.nodes)
@@ -1038,6 +1060,26 @@ const MIGRATIONS: &[&[&str]] = &[
         "ALTER TABLE runs ADD COLUMN deleting_by TEXT",
         "ALTER TABLE runs ADD COLUMN deleting_at INTEGER",
     ],
+    // The rollout of a release over the nodes: whose turn it is.
+    &["CREATE TABLE rollout (
+  version TEXT PRIMARY KEY,
+  commit_sha TEXT NOT NULL,
+  state TEXT NOT NULL,
+  node_order TEXT NOT NULL,
+  canaries INTEGER NOT NULL,
+  soak_seconds INTEGER NOT NULL,
+  drain_seconds INTEGER NOT NULL,
+  health_seconds INTEGER NOT NULL,
+  position INTEGER NOT NULL DEFAULT 0,
+  current TEXT,
+  drained INTEGER NOT NULL DEFAULT 0,
+  asked_at INTEGER,
+  restart_at INTEGER,
+  healthy_at INTEGER,
+  created_at INTEGER NOT NULL,
+  since INTEGER NOT NULL,
+  reason TEXT
+)"],
     // The place of builds and run files in the bucket (`storage`).
     &["ALTER TABLE apps ADD COLUMN object_key TEXT", "ALTER TABLE runs ADD COLUMN object_key TEXT"],
 ];
@@ -1165,6 +1207,48 @@ fn node_row(r: &Row) -> Result<NodeRow> {
         id,
     })
 }
+
+const ROLLOUT_COLS: &str = "version, commit_sha, state, node_order, canaries, soak_seconds, drain_seconds, health_seconds, position, current, asked_at, restart_at, healthy_at, created_at, since, reason";
+
+fn rollout_row(r: &Row) -> Result<Rollout> {
+    let version = text_at(r, 0)?;
+    Ok(Rollout {
+        commit: text_at(r, 1)?,
+        state: text_at(r, 2)?,
+        order: serde_json::from_str(&text_at(r, 3)?).with_context(|| format!("rollout {version}: node_order"))?,
+        canaries: i64_at(r, 4)?,
+        soak_seconds: i64_at(r, 5)?,
+        drain_seconds: i64_at(r, 6)?,
+        health_seconds: i64_at(r, 7)?,
+        position: i64_at(r, 8)?,
+        current: opt_text_at(r, 9)?,
+        asked_at: opt_i64_at(r, 10)?,
+        restart_at: opt_i64_at(r, 11)?,
+        healthy_at: opt_i64_at(r, 12)?,
+        created_at: i64_at(r, 13)?,
+        since: i64_at(r, 14)?,
+        reason: opt_text_at(r, 15)?,
+        version,
+    })
+}
+
+/// The node id at a rollout's position in its order.
+const AT_POSITION: &str = "json_extract(rollout.node_order, '$[' || rollout.position || ']')";
+/// The state after the turn at `position` passes on: `done` after the last node.
+const NEXT_STATE: &str = "CASE WHEN position + 1 >= json_array_length(node_order) THEN 'done' ELSE state END";
+/// Clears the turn's columns.
+const NO_TURN: &str = "current = NULL, drained = 0, asked_at = NULL, restart_at = NULL, healthy_at = NULL";
+/// The soak time of the turn at `position`: a canary's `soak_seconds`, else none.
+const SOAK: &str = "CASE WHEN position < canaries THEN soak_seconds ELSE 0 END";
+/// A turn that any node ends at `?1`, clearing it: no word from the node's updater for
+/// `drain_seconds` + `health_seconds` before it was told it may restart; not passed on long
+/// after it was healthy (twice `health_seconds` plus the soak); or the node in turn is removed.
+/// A turn whose restart is under way is never cleared: only the node's next heartbeat ends it.
+const HELD_TOO_LONG: &str = "current IS NOT NULL AND (
+    (restart_at IS NULL AND healthy_at IS NULL AND asked_at < ?1 - drain_seconds - health_seconds)
+    OR (healthy_at IS NOT NULL AND healthy_at < ?1 - 2 * health_seconds
+        - CASE WHEN position < canaries THEN soak_seconds ELSE 0 END)
+    OR NOT EXISTS (SELECT 1 FROM nodes WHERE id = rollout.current AND state != 'removed'))";
 
 fn model_row(r: &Row) -> Result<CatalogModel> {
     let name = text_at(r, 0)?;
@@ -2003,6 +2087,44 @@ impl Store {
         }
     }
 
+    /// Records a certificate of `node_id` that no enrollment or renewal recorded: the first
+    /// certificate of a node that signs its own (`seiji cluster init`), so that `cluster remove`
+    /// revokes it too. A serial already recorded is left as it is.
+    pub async fn record_cert(&self, node_id: &str, serial: &str, not_after: i64, at: i64) -> Result<()> {
+        self.execute_idempotent(
+            "INSERT INTO node_certs (serial, node_id, not_after, issued_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (serial) DO NOTHING",
+            vec![serial.into(), node_id.into(), not_after.into(), at.into()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The newest expiry among the certificates issued to each node that are not on the deny
+    /// list: `(node id, not_after)`, by node id.
+    pub async fn cert_expiries(&self) -> Result<Vec<(String, i64)>> {
+        let rows = self.query(
+            "SELECT node_id, MAX(not_after) FROM node_certs
+             WHERE serial NOT IN (SELECT serial FROM revoked_certs) GROUP BY node_id ORDER BY node_id",
+            vec![],
+        );
+        decode(rows.await?, |r| Ok((text_at(r, 0)?, i64_at(r, 1)?)))
+    }
+
+    /// The database clock, `unixepoch()`, as the node that answers the read sees it.
+    pub async fn clock(&self) -> Result<i64> {
+        first(self.query("SELECT unixepoch()", vec![]).await?, |r| i64_at(r, 0))?.context("no time")
+    }
+
+    /// Reads `store.certFile` and `keyFile` again, for the requests from now on: after the node's
+    /// certificate was renewed. Nothing to do on the SQLite file.
+    pub fn reload_identity(&self) -> Result<()> {
+        match &self.db {
+            Backend::Sqlite(_) => Ok(()),
+            Backend::Rqlite(db) => db.reload(),
+        }
+    }
+
     pub async fn schema_version(&self) -> Result<i64> {
         let rows = self.query("SELECT value FROM meta WHERE key = 'schema_version'", vec![]).await?;
         first(rows, |r| i64_at(r, 0))?.context("schema_version missing")
@@ -2343,6 +2465,344 @@ impl Store {
     pub async fn set_run_bytes(&self, id: &str, bytes: i64) -> Result<()> {
         self.execute_idempotent("UPDATE runs SET bytes = ?2 WHERE id = ?1", vec![id.into(), bytes.into()]).await?;
         Ok(())
+    }
+
+    // ---- rollouts ----
+
+    /// Every rollout, the newest first.
+    pub async fn rollouts(&self) -> Result<Vec<Rollout>> {
+        let sql = format!("SELECT {ROLLOUT_COLS} FROM rollout ORDER BY created_at DESC, version DESC");
+        decode(self.query(sql, vec![]).await?, rollout_row)
+    }
+
+    /// Inserts a release's rollout unless it exists, only when the store's schema is within the
+    /// release's range and no other rollout is unfinished (`waiting_approval`, `running`,
+    /// `paused`): a newer release waits until the older rollout is done or aborted, so that at
+    /// most two versions run at once. Returns true when this call inserted the row.
+    pub async fn insert_rollout(&self, r: &NewRollout<'_>) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "INSERT INTO rollout (version, commit_sha, state, node_order, canaries, soak_seconds, drain_seconds,
+               health_seconds, created_at, since)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9
+             WHERE (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema_version') BETWEEN ?10 AND ?11
+               AND NOT EXISTS (SELECT 1 FROM rollout WHERE state IN ('waiting_approval', 'running', 'paused'))
+             ON CONFLICT (version) DO NOTHING RETURNING version",
+            vec![
+                r.version.into(),
+                r.commit.into(),
+                r.state.into(),
+                serde_json::to_string(r.order)?.into(),
+                r.canaries.into(),
+                r.soak_seconds.into(),
+                r.drain_seconds.into(),
+                r.health_seconds.into(),
+                r.at.into(),
+                r.schema.requires_at_least.into(),
+                r.schema.expands_to.into(),
+            ],
+        );
+        Ok(!out.await?.returning.rows.is_empty())
+    }
+
+    /// Appends `node`, `active` or `draining`, to the order of rollout `version` when it is not
+    /// in it (it joined the cluster later) and does not run the release's commit; a `done`
+    /// rollout runs again for it.
+    pub async fn join_rollout(&self, version: &str, node: &str, commit: &str, at: i64) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE rollout SET node_order = json_insert(node_order, '$[#]', ?2),
+               since = CASE state WHEN 'done' THEN ?4 ELSE since END,
+               state = CASE state WHEN 'done' THEN 'running' ELSE state END
+             WHERE version = ?1 AND commit_sha != ?3 AND state IN ('waiting_approval', 'running', 'paused', 'done')
+               AND NOT EXISTS (SELECT 1 FROM json_each(rollout.node_order) WHERE value = ?2)
+               AND EXISTS (SELECT 1 FROM nodes WHERE id = ?2 AND state IN ('active', 'draining'))",
+            vec![version.into(), node.into(), commit.into(), at.into()],
+        );
+        Ok(out.await?.rows_affected > 0)
+    }
+
+    /// `node` takes the turn of the running rollout `version`, or keeps it, and drains, in one
+    /// request. It takes it only at its position, when it does not run the release's commit,
+    /// and while no rollout has a node in turn: two nodes never update at once. Returns true
+    /// while it holds the turn. `drained` records that the turn drained an `active` node, so
+    /// that only the turn undrains it.
+    pub async fn take_turn(&self, version: &str, node: &str, commit: &str, at: i64) -> Result<bool> {
+        let p = || -> Vec<Value> { vec![version.into(), node.into()] };
+        let stmts = vec![
+            Stmt::new(
+                "UPDATE rollout SET asked_at = ?3 WHERE version = ?1 AND current = ?2 AND state = 'running'",
+                vec![version.into(), node.into(), at.into()],
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE rollout SET current = ?2, asked_at = ?3, since = ?3, drained = 0, restart_at = NULL,
+                       healthy_at = NULL
+                     WHERE version = ?1 AND state = 'running' AND current IS NULL AND commit_sha != ?4
+                       AND {AT_POSITION} = ?2 AND NOT EXISTS (SELECT 1 FROM rollout r WHERE r.current IS NOT NULL)"
+                ),
+                vec![version.into(), node.into(), at.into(), commit.into()],
+            ),
+            Stmt::new(
+                "UPDATE rollout SET drained = 1 WHERE version = ?1 AND current = ?2 AND state = 'running'
+                   AND EXISTS (SELECT 1 FROM nodes WHERE id = ?2 AND state = 'active')",
+                p(),
+            ),
+            Stmt::new(
+                "UPDATE nodes SET state = 'draining' WHERE id = ?2 AND state = 'active'
+                   AND EXISTS (SELECT 1 FROM rollout WHERE version = ?1 AND current = ?2 AND state = 'running')",
+                p(),
+            ),
+        ];
+        let out = self.db.execute_idempotent(stmts, true).await?;
+        Ok(out[0].rows_affected + out[1].rows_affected > 0)
+    }
+
+    /// Whether `node`, in turn on the running rollout `version`, may restart now: it holds no
+    /// active lease. Records when it was last told so: the updater asks again right before its
+    /// restart, so `healthSeconds` counts from there.
+    pub async fn restart_turn(&self, version: &str, node: &str, at: i64) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE rollout SET restart_at = ?3
+             WHERE version = ?1 AND current = ?2 AND state = 'running'
+               AND NOT EXISTS (SELECT 1 FROM leases WHERE node_id = ?2 AND status != 'ended')",
+            vec![version.into(), node.into(), at.into()],
+        );
+        Ok(out.await?.rows_affected > 0)
+    }
+
+    /// Records that the updater of `node` asked about rollout `version` while it may not restart
+    /// (outside its window), when the node holds the turn or is next: the rollout does not count
+    /// it as gone.
+    pub async fn keep_turn(&self, version: &str, node: &str, at: i64) -> Result<bool> {
+        let out = self.execute_idempotent(
+            format!(
+                "UPDATE rollout SET asked_at = ?3
+                 WHERE version = ?1 AND state = 'running' AND (current = ?2 OR (current IS NULL AND {AT_POSITION} = ?2))"
+            ),
+            vec![version.into(), node.into(), at.into()],
+        );
+        Ok(out.await?.rows_affected > 0)
+    }
+
+    /// Pauses the running rollout `version` with `reason` when it is `node`'s turn and nobody
+    /// holds it: the node's updater skips the release.
+    pub async fn skip_turn(&self, version: &str, node: &str, reason: &str, at: i64) -> Result<bool> {
+        let out = self.execute_idempotent(
+            format!(
+                "UPDATE rollout SET state = 'paused', reason = ?3, since = ?4
+                 WHERE version = ?1 AND state = 'running' AND current IS NULL AND {AT_POSITION} = ?2"
+            ),
+            vec![version.into(), node.into(), reason.into(), at.into()],
+        );
+        Ok(out.await?.rows_affected > 0)
+    }
+
+    /// `node`, in turn on rollout `version`, is healthy once its heartbeat within `lost_after`
+    /// seconds reports the release's commit. `again`: the node's daemon started since it was
+    /// found healthy (a new process), so it is healthy from now. Once it has stayed healthy for
+    /// `health_seconds` (its updater's own health check and rollback are over) the turn undrains
+    /// it, if the turn drained it. Returns true when this call found it healthy.
+    pub async fn turn_healthy(&self, version: &str, node: &str, again: bool, lost_after: i64, at: i64) -> Result<bool> {
+        let settled = "version = ?1 AND current = ?2 AND healthy_at IS NOT NULL AND healthy_at <= ?3 - health_seconds";
+        let stmts = vec![
+            Stmt::new(
+                "UPDATE rollout SET healthy_at = ?3 WHERE version = ?1 AND current = ?2 AND (healthy_at IS NULL OR ?5)
+                   AND EXISTS (SELECT 1 FROM nodes WHERE id = ?2 AND commit_sha = rollout.commit_sha
+                     AND heartbeat_at >= unixepoch() - ?4)",
+                vec![version.into(), node.into(), at.into(), lost_after.into(), again.into()],
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE nodes SET state = 'active' WHERE id = ?2 AND state = 'draining'
+                       AND EXISTS (SELECT 1 FROM rollout WHERE {settled} AND drained = 1)"
+                ),
+                vec![version.into(), node.into(), at.into()],
+            ),
+            Stmt::new(
+                format!("UPDATE rollout SET drained = 0 WHERE {settled}"),
+                vec![version.into(), node.into(), at.into()],
+            ),
+        ];
+        let out = self.db.execute_idempotent(stmts, true).await?;
+        Ok(out[0].rows_affected > 0)
+    }
+
+    /// `node`, healthy in turn on the running rollout `version`, passes the turn to the next
+    /// node once it has stayed healthy for `health_seconds`, plus the soak time for a canary;
+    /// after the last node the rollout is `done`. It must still heartbeat (within `lost_after`)
+    /// on the release's commit, and a canary must be `active`, so that it soaks with leases.
+    /// Returns the rollout's state when the turn passed.
+    pub async fn pass_turn(&self, version: &str, node: &str, lost_after: i64, at: i64) -> Result<Option<String>> {
+        let out = self.execute_idempotent(
+            format!(
+                "UPDATE rollout SET {NO_TURN}, position = position + 1, since = ?3, state = {NEXT_STATE}
+                 WHERE version = ?1 AND current = ?2 AND state = 'running' AND healthy_at IS NOT NULL
+                   AND healthy_at <= ?3 - health_seconds - {SOAK}
+                   AND EXISTS (SELECT 1 FROM nodes WHERE id = ?2 AND commit_sha = rollout.commit_sha
+                     AND heartbeat_at >= unixepoch() - ?4
+                     AND (rollout.position >= rollout.canaries OR state = 'active'))
+                 RETURNING state"
+            ),
+            vec![version.into(), node.into(), at.into(), lost_after.into()],
+        );
+        first(out.await?.returning, |r| text_at(r, 0))
+    }
+
+    /// `node` lets go of its turn on rollout `version` when the rollout is paused or aborted,
+    /// unless it was told it may restart and has not stayed healthy for `health_seconds`: then
+    /// its restart, or its updater's rollback, may be under way. The position stays, so a
+    /// resumed rollout gives the node its turn again.
+    pub async fn release_turn(&self, version: &str, node: &str, at: i64) -> Result<bool> {
+        let when = "version = ?1 AND current = ?2 AND state IN ('paused', 'aborted')
+                    AND (restart_at IS NULL OR healthy_at <= ?3 - health_seconds)";
+        self.end_turn(when, version, node, None, at).await
+    }
+
+    /// `node`, told it may restart in turn on rollout `version`, runs another commit in a
+    /// process that did not take the turn: its updater put the previous version back, before
+    /// or after the node was healthy. It lets go of the turn and the rollout, running or
+    /// paused, pauses with `reason`.
+    pub async fn fail_turn(&self, version: &str, node: &str, reason: &str, at: i64) -> Result<bool> {
+        let when = "version = ?1 AND current = ?2 AND restart_at <= ?3";
+        self.end_turn(when, version, node, Some(reason), at).await
+    }
+
+    /// Ends the turn of `node` on rollout `version` where `when` holds (over `?1` the version,
+    /// `?2` the node and `?3` the time), undraining the node if the turn drained it, and pauses a
+    /// running or paused rollout with a `reason`.
+    async fn end_turn(&self, when: &str, version: &str, node: &str, reason: Option<&str>, at: i64) -> Result<bool> {
+        let stmts = vec![
+            Stmt::new(
+                format!(
+                    "UPDATE nodes SET state = 'active' WHERE id = ?2 AND state = 'draining'
+                       AND EXISTS (SELECT 1 FROM rollout WHERE {when} AND drained = 1)"
+                ),
+                vec![version.into(), node.into(), at.into()],
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE rollout SET {NO_TURN}, since = ?3,
+                       reason = CASE WHEN ?4 IS NOT NULL AND state IN ('running', 'paused') THEN ?4 ELSE reason END,
+                       state = CASE WHEN ?4 IS NOT NULL AND state IN ('running', 'paused') THEN 'paused' ELSE state END
+                     WHERE {when}"
+                ),
+                vec![version.into(), node.into(), at.into(), reason.into()],
+            ),
+        ];
+        let out = self.db.execute_idempotent(stmts, true).await?;
+        Ok(out[1].rows_affected > 0)
+    }
+
+    /// Passes `node`'s place in every running rollout whose release it runs already (commit
+    /// `commit`) while nobody holds the turn. Returns the versions.
+    pub async fn pass_position(&self, node: &str, commit: &str, at: i64) -> Result<Vec<String>> {
+        let out = self.execute_idempotent(
+            format!(
+                "UPDATE rollout SET position = position + 1, asked_at = NULL, since = ?3, state = {NEXT_STATE}
+                 WHERE state = 'running' AND current IS NULL AND commit_sha = ?2 AND {AT_POSITION} = ?1
+                 RETURNING version"
+            ),
+            vec![node.into(), commit.into(), at.into()],
+        );
+        decode(out.await?.returning, |r| text_at(r, 0))
+    }
+
+    /// Passes the place of a node that is `removed` or has no row, in every running rollout
+    /// where it is next and nobody holds the turn. Returns the versions.
+    pub async fn skip_removed(&self, at: i64) -> Result<Vec<String>> {
+        let out = self.execute_idempotent(
+            format!(
+                "UPDATE rollout SET position = position + 1, asked_at = NULL, since = ?1, state = {NEXT_STATE}
+                 WHERE state = 'running' AND current IS NULL AND position < json_array_length(node_order)
+                   AND NOT EXISTS (SELECT 1 FROM nodes WHERE id = {AT_POSITION} AND state != 'removed')
+                 RETURNING version"
+            ),
+            vec![at.into()],
+        );
+        decode(out.await?.returning, |r| text_at(r, 0))
+    }
+
+    /// Pauses every running rollout that waits too long at `at`, with the reason, and returns
+    /// each version and its reason:
+    /// - a restart under way with no healthy heartbeat within `health_seconds`: the node keeps
+    ///   the turn and its drain, so nothing else updates and no lease lands on a build that may
+    ///   be rolled back; its next heartbeat, on either commit, ends the turn;
+    /// - a turn held too long ([`HELD_TOO_LONG`]): the turn is cleared and the node undrained if
+    ///   the turn drained it (also in a paused or aborted rollout);
+    /// - a next node that has not taken its turn for `drain_seconds` + `health_seconds` (its
+    ///   updater does not ask: lost, stopped, or the node runs the version from another commit).
+    ///
+    /// The position stays.
+    pub async fn pause_held_turns(&self, at: i64) -> Result<Vec<(String, String)>> {
+        let stmts = vec![
+            Stmt::new(
+                "UPDATE rollout SET state = 'paused', since = ?1,
+                   reason = 'node ' || current || ' did not come back healthy within ' || health_seconds
+                     || ' s of its restart; it keeps the turn until it heartbeats again'
+                 WHERE state = 'running' AND current IS NOT NULL AND restart_at IS NOT NULL AND healthy_at IS NULL
+                   AND restart_at < ?1 - health_seconds
+                 RETURNING version, reason",
+                vec![at.into()],
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE nodes SET state = 'active' WHERE state = 'draining'
+                       AND id IN (SELECT current FROM rollout WHERE drained = 1 AND {HELD_TOO_LONG})"
+                ),
+                vec![at.into()],
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE rollout SET {NO_TURN}, since = ?1,
+                       reason = CASE WHEN state != 'running' THEN reason
+                         WHEN NOT EXISTS (SELECT 1 FROM nodes WHERE id = rollout.current AND state != 'removed')
+                           THEN 'node ' || current || ' was removed during its turn'
+                         WHEN healthy_at IS NOT NULL THEN 'node ' || current || ' did not pass its turn on'
+                         ELSE 'node ' || current || ' held its turn ' || (drain_seconds + health_seconds)
+                           || ' s without word from its updater' END,
+                       state = CASE WHEN state = 'running' THEN 'paused' ELSE state END
+                     WHERE {HELD_TOO_LONG} RETURNING version, COALESCE(reason, state)"
+                ),
+                vec![at.into()],
+            ),
+            Stmt::new(
+                format!(
+                    "UPDATE rollout SET state = 'paused', since = ?1,
+                       reason = 'node ' || {AT_POSITION} || ' ('
+                         || COALESCE((SELECT state FROM nodes WHERE id = {AT_POSITION}), 'gone')
+                         || ') has not taken its turn for ' || (drain_seconds + health_seconds)
+                         || ' s: its updater does not ask (stopped or missing), or the node runs the release from another commit'
+                     WHERE state = 'running' AND current IS NULL AND position < json_array_length(node_order)
+                       AND MAX(since, COALESCE(asked_at, 0)) < ?1 - drain_seconds - health_seconds
+                     RETURNING version, reason"
+                ),
+                vec![at.into()],
+            ),
+        ];
+        let mut paused = Vec::new();
+        for (i, exec) in self.db.execute_idempotent(stmts, true).await?.into_iter().enumerate() {
+            if i != 1 {
+                paused.extend(decode(exec.returning, |r| Ok((text_at(r, 0)?, text_at(r, 1)?)))?);
+            }
+        }
+        Ok(paused)
+    }
+
+    /// Moves rollout `version` from one of the states `from` to `to` with `reason`. Returns false
+    /// when there is no such rollout or it is in another state.
+    pub async fn set_rollout_state(
+        &self,
+        version: &str,
+        from: &[&str],
+        to: &str,
+        reason: Option<&str>,
+        at: i64,
+    ) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE rollout SET state = ?2, reason = ?3, since = ?4
+             WHERE version = ?1 AND state IN (SELECT value FROM json_each(?5))",
+            vec![version.into(), to.into(), reason.into(), at.into(), serde_json::to_string(from)?.into()],
+        );
+        Ok(out.await?.rows_affected > 0)
     }
 }
 

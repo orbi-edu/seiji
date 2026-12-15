@@ -34,6 +34,7 @@ Each section gives a symptom, the checks to do, and the fix. The quoted texts ar
 - [Tunnels](#tunnels)
 - [Leftover devices after a crash](#leftover-devices-after-a-crash)
 - [`cheat_sheet` fails](#cheat_sheet-fails)
+- [Starting or joining a cluster](#starting-or-joining-a-cluster)
 
 ## Read the logs
 
@@ -709,3 +710,83 @@ In shared mode on a laptop, the sweep runs as you: it deletes your own simulator
 **Cause:** The daemon fetches the sheet from `https://api.copilot.mobile.dev/v2/bot/maestro-cheat-sheet` on the first call (60 s limit) and keeps it in memory until it stops. The host has no outbound HTTPS to that address, or the service failed.
 
 **Fix:** Allow outbound HTTPS from the host. Agents can read `https://docs.maestro.dev/llms.txt` instead.
+
+## Starting or joining a cluster
+
+`sudo seiji cluster init` and `sudo seiji node join` set up a node, `sudo seiji node leave` undoes it, and `sudo -u seiji seiji doctor --cluster` checks it ([cli.md](cli.md#seiji-cluster-init)).
+
+### `cluster init` or `node join` refuses to start
+
+| Message | Cause | Fix |
+|---|---|---|
+| `cluster init must run as root: sudo seiji cluster init` (or `node join`, `node leave`) | Run without root. | Run it with `sudo`. |
+| `never put a join token on the command line: …` | `--token` got the token. | Give `--token -` and paste the token at the prompt, or a file of mode `600`. |
+| `<dir> must be owned by root and writable only by it: the root commands write there` | The config's directory (`/usr/local/etc/seiji`) belongs to another account, or its group or others may write it. | `sudo chown root /usr/local/etc/seiji && sudo chmod 755 /usr/local/etc/seiji`. |
+| `<dir> exists: this host was a node before; …` | `cluster/` or `ca/` is left from an earlier node. | `sudo seiji node leave`, or move the directory away when the node is gone. |
+| `this host is in a cluster already (seiji.json has a cluster section): …` | The host is a node. | `sudo seiji node leave` first. |
+| `<config> is missing: …` | A device node and `node join` need the config with the node's platform section. | Write it as in [install.md](install.md#6-write-the-config-file). |
+| `no account "seiji": create the daemon account first (install.md)` | The daemon account is missing. | [install.md](install.md#4-create-the-daemon-account). |
+| `<host:port> is not an address this host can listen on now` | The address is not this host's, or the port is in use. | Give another `--advertise`, or stop what holds the port. |
+| `no Tailscale, Mesh or LAN address found: give --advertise host:port` | `--network` found nothing. | Start the overlay's client, or give `--advertise`. |
+| `no rqlited at <path>: install it, or give --rqlited` | `rqlited` is not at `/usr/local/bin/rqlited`. | Install it ([install.md](install.md#17-start-a-cluster)), or give its path. |
+
+### The join stops after the enrollment
+
+**Sign:** `node <id> is enrolled but did not finish: remove it with seiji cluster remove <id>, then sudo seiji node leave here, before you join again`, after another error.
+
+**Cause:** A step after the enrollment failed: `rqlited` did not start (`rqlited does not listen on <addr> after 60 s; see its log`: `/usr/local/var/log/seiji-rqlited.log`, or `journalctl -u seiji-rqlited`), the new `seiji.json` is not valid (a `control` token for a config with `ios` or `android`), or the checks failed. The node is in the cluster with a certificate.
+
+**Fix:** Fix the cause, run `seiji cluster remove <id>` against the control node and `sudo seiji node leave` here, then join again with a new token.
+
+### `node join` waits as pending
+
+**Sign:** `node <id> waits as pending: an admin must run seiji cluster approve <id>; nothing joins the store until then`, and nothing more.
+
+**Cause:** The token was made with `--approve`.
+
+**Fix:** An admin checks `seiji cluster nodes`, then runs `seiji cluster approve <id>`. The join goes on within 5 s. To stop instead, press Ctrl-C and run `seiji cluster remove <id>`.
+
+### `node leave` stops with leases left
+
+**Sign:** `node <id> still holds leases after <n>s: wait for them to end, or run again with --force to end them`.
+
+**Cause:** The node is draining, and its leases are still running.
+
+**Fix:** Wait and run it again, or run it with `--force`: the daemon stops and ends the leases (`server_shutdown`, billed up to then).
+
+### `doctor --cluster` fails or warns
+
+| Line | Cause | Fix |
+|---|---|---|
+| `FAIL peer <id> (<state>) answers on none of its addresses` | The peer is down, its addresses are wrong, or the network between the nodes does not carry port 4781. A dial to an address its certificate does not name fails too. | Start the peer, open the port between the nodes, or remove a node that is gone with `seiji cluster remove <id>`. |
+| `warn peer <id> at <addr>: …` | One address does not answer; another does. | Fine when it is an address of another site; else fix that network. |
+| `FAIL no quorum: …` | Half the Raft voters or fewer are reachable. | Bring the voters back; `seiji cluster status` lists them. |
+| `warn … certificate expires in <n>d` | Less than 10 days left: the hourly renewal failed. | Read the node's log for `renewing this node's certificate`; a node renews through an active node that holds the enrollment CA. |
+| `warn clock: …` or `clock ahead by`/`behind by` | A clock is more than 5 s off. | Turn on time sync (`timed` on macOS, `chrony` on Linux). |
+| `warn version skew: …` | The nodes run different commits. | Fine during an update; else update the nodes that lag. |
+| `FAIL this node <id> … has no heartbeat since it enrolled` | `seiji serve` does not run, or cannot open the store. | Read the daemon's log ([Read the logs](#read-the-logs)). |
+
+### Every store certificate expired
+
+**Sign:** after a long outage, `rqlited` refuses its peers and the daemon's log says `renewing this node's store certificate: …` at start, or `seiji serve` cannot open the store (a TLS error from `https://<host>:4001`); `seiji doctor --cluster` finds no quorum. Each node's store certificate lasts 7 days and is renewed from 4 days before its end, so this needs a cluster, or the node that holds the store CA, down for more than about 3 to 7 days.
+
+**Cause:** a store certificate is renewed only by the node that holds the store CA. Without a store it decides from `admitted.json`, its last read of the nodes, so most clusters come back on their own once that node runs again: start it first, then the others. When that node lost the file, or cannot run, sign by hand.
+
+**Fix:** on the node that holds the store CA, as the daemon account:
+
+1. Its own store certificate, from its own store key:
+   ```sh
+   sudo -u seiji seiji cluster store-cert <its node id> --key /usr/local/etc/seiji/cluster/store-key.pem --out /usr/local/etc/seiji/cluster/store.pem
+   ```
+2. For every other voter, make a certificate request on that node, from its store key (the key stays there):
+   ```sh
+   sudo -u seiji openssl req -new -key /usr/local/etc/seiji/cluster/store-key.pem -subj /CN=<node id> -out /tmp/<node id>.csr
+   ```
+   Copy the `.csr` to the node with the store CA and sign it, with the node's addresses when `admitted.json` does not know them:
+   ```sh
+   sudo -u seiji seiji cluster store-cert <node id> --csr /tmp/<node id>.csr --advertise <host>:4781 --out /tmp/<node id>.pem
+   ```
+   Copy the `.pem` back to the node's `/usr/local/etc/seiji/cluster/store.pem`, owned by `seiji`, mode `644`.
+3. `rqlited` and the daemon take the files without a restart; once a majority of voters has one, the store answers, and the hourly renewal takes over. Check with `sudo -u seiji seiji doctor --cluster`.
+
+Sign only for nodes you trust: the command does not check a node's state.

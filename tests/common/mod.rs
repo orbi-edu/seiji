@@ -432,13 +432,14 @@ fn test_config(dir: &Path, ios_capacity: i64, extra: &Value, db: &TestDb) -> Val
 
 /// One Seiji node in this process: its pool, its fake host, its HTTP URL and, with
 /// `cluster.nodeApi`, the node API's address; with `cluster.enrollment`, the enrollment
-/// endpoint's.
+/// endpoint's. `stop` stops it.
 pub struct Node {
     pub pool: Arc<Pool>,
     pub fake: Arc<FakeDevices>,
     pub url: String,
     pub node_api: Option<std::net::SocketAddr>,
     pub enroll: Option<std::net::SocketAddr>,
+    pub stop: CancellationToken,
 }
 
 /// How often a test node reads the deny list again.
@@ -447,9 +448,15 @@ pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 /// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the node
 /// API and the enrollment endpoint (reading the deny list and the certificate files every
 /// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
-/// node's HTTP URL. A `storage` section uses the keys of the test's S3 server ([`s3`]). It
-/// stops with `shutdown`.
-async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
+/// node's HTTP URL. A `storage` section uses the keys of the test's S3 server ([`s3`]). It stops
+/// with `stop`. `commit` stands for the binary's commit.
+pub async fn start_node(
+    config: &Value,
+    base: &Path,
+    fake: FakeDevices,
+    stop: CancellationToken,
+    commit: Option<&str>,
+) -> Node {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let mut config = config.clone();
@@ -464,16 +471,19 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
     if let Some(storage) = &config.storage {
         pool.storage = Some(s3::storage(storage));
     }
+    if let Some(commit) = commit {
+        pool = pool.with_commit(commit);
+    }
     let pool = Arc::new(pool);
-    seiji::cluster::start(&pool, shutdown.child_token()).await.unwrap();
-    let node_api = seiji::node_api::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
-    let enroll = seiji::join::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
-    let app = seiji::http::router(pool.clone(), shutdown.child_token());
-    let stop = shutdown.clone();
+    seiji::cluster::start(&pool, stop.child_token()).await.unwrap();
+    let node_api = seiji::node_api::start(&pool, DENY_LIST_REFRESH, stop.child_token()).await.unwrap();
+    let enroll = seiji::join::start(&pool, DENY_LIST_REFRESH, stop.child_token()).await.unwrap();
+    let app = seiji::http::router(pool.clone(), stop.child_token());
+    let done = stop.clone();
     tokio::spawn(async move {
-        axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await.unwrap();
+        axum::serve(listener, app).with_graceful_shutdown(async move { done.cancelled().await }).await.unwrap();
     });
-    Node { pool, fake, url, node_api, enroll }
+    Node { pool, fake, url, node_api, enroll, stop }
 }
 
 /// `extra` overrides top-level config keys.
@@ -491,7 +501,8 @@ pub async fn setup_on(db: TestDb, ios_capacity: i64) -> Env {
 async fn setup_in(dir: tempfile::TempDir, db: TestDb, ios_capacity: i64, extra: &Value) -> Env {
     let config = test_config(dir.path(), ios_capacity, extra, &db);
     let shutdown = CancellationToken::new();
-    let Node { pool, fake, url, .. } = start_node(&config, dir.path(), FakeDevices::default(), &shutdown).await;
+    let Node { pool, fake, url, .. } =
+        start_node(&config, dir.path(), FakeDevices::default(), shutdown.clone(), None).await;
     Env { _dir: dir, pool, fake, url, db, shutdown }
 }
 
@@ -526,6 +537,21 @@ impl Nodes {
         let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
         if out.status.success() { Ok(text(out.stdout)) } else { Err(text(out.stderr)) }
     }
+
+    /// Stops node `i`, as when its host dies: its heartbeat, node API and HTTP server stop.
+    pub fn stop(&self, i: usize) {
+        self.nodes[i].stop.cancel();
+    }
+
+    /// Stops node `i` and starts it again from its config on commit `commit`, with a new fake
+    /// host, as `seiji serve` after an update or a rollback.
+    pub async fn restart(&mut self, i: usize, commit: &str) {
+        self.stop(i);
+        let path = self._dir.path().join(format!("node-{i}.json"));
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let stop = self.shutdown.child_token();
+        self.nodes[i] = start_node(&config, self._dir.path(), FakeDevices::default(), stop, Some(commit)).await;
+    }
 }
 
 /// Starts one node per `(extra, fake)`, in order: each with its own config (the test config,
@@ -556,7 +582,7 @@ pub async fn start_nodes(nodes: Vec<(Value, FakeDevices)>) -> Nodes {
             cluster.entry("advertise").or_insert_with(|| json!([listen]));
         }
         std::fs::write(dir.path().join(format!("node-{i}.json")), config.to_string()).unwrap();
-        started.push(start_node(&config, dir.path(), fake, &shutdown).await);
+        started.push(start_node(&config, dir.path(), fake, shutdown.child_token(), None).await);
     }
     let config_path = dir.path().join("node-0.json");
     Nodes { _dir: dir, nodes: started, config_path, db, shutdown }
@@ -669,7 +695,9 @@ pub fn control_node(dir: &Path) -> (Value, seiji::ca::CaFiles) {
             "enrollment": {
                 "listen": "127.0.0.1:0",
                 "caCertFile": ca.enrollment_cert,
-                "caKeyFile": ca.enrollment_key
+                "caKeyFile": ca.enrollment_key,
+                "storeCaCertFile": ca.store_cert,
+                "storeCaKeyFile": ca.store_key
             }
         }
     });

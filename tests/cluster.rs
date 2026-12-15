@@ -107,7 +107,7 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
     let status = nodes.cli(&["cluster", "status"]).unwrap();
     let schema = format!("schema version  {}", seiji::store::SCHEMA_VERSION);
     assert!(status.contains(&schema), "{status}");
-    assert!(status.contains("nodes           2: 2 active, 0 draining, 0 pending, 0 removed"), "{status}");
+    assert!(status.contains("nodes           2: 2 active, 0 draining, 0 lost, 0 pending, 0 removed"), "{status}");
     assert!(status.contains("models          1: 1 ios, 0 android"), "{status}");
     match &nodes.db {
         TestDb::Sqlite(_) => {
@@ -616,6 +616,12 @@ fn the_cluster_section_is_checked() {
     let mut api = files.clone();
     api["port"] = json!(4781);
     assert!(parse(json!({ "nodeId": "a", "nodeApi": api })).unwrap_err().contains("unknown field"));
+    let updates = |u: Value| parse(json!({ "nodeId": "a", "updates": u }));
+    assert_eq!(updates(json!({ "mode": "auto", "canary": ["mac-b"], "soakMinutes": 0 })), Ok(()));
+    assert!(updates(json!({ "mode": "now" })).unwrap_err().contains("unknown variant"));
+    assert!(updates(json!({ "canary": ["Mac B"] })).unwrap_err().contains("cluster.updates.canary"));
+    assert!(updates(json!({ "healthSeconds": 0 })).unwrap_err().contains("cluster.updates.healthSeconds"));
+    assert!(updates(json!({ "window": [2] })).unwrap_err().contains("unknown field"));
 }
 
 // ---- lost nodes and the cluster jobs ----
@@ -877,12 +883,19 @@ fn the_enrollment_section_is_checked() {
         });
         Config::parse(&config.to_string(), dir.path()).map_err(|e| format!("{e:#}"))
     };
-    let files = json!({ "caCertFile": "enrollment-ca.pem", "caKeyFile": "enrollment-ca-key.pem" });
+    let files = json!({
+        "caCertFile": "enrollment-ca.pem",
+        "caKeyFile": "enrollment-ca-key.pem",
+        "storeCaCertFile": "store-ca.pem",
+        "storeCaKeyFile": "store-ca-key.pem"
+    });
     let config = parse("control", files.clone()).unwrap();
     assert_eq!(config.enrollment_url().as_deref(), Some("https://[fd7a::1]:4782"));
     let e = config.node().enrollment.as_ref().unwrap();
     assert_eq!(e.ca_key_file, dir.path().join("enrollment-ca-key.pem"));
-    assert!(parse("device", files.clone()).unwrap_err().contains("only for a node with cluster.role \"control\""));
+    // A cluster may start on a device node, and that node enrolls the others.
+    let config = parse("device", files.clone()).unwrap();
+    assert!(config.node().enrollment.is_some());
 
     let mut url = files.clone();
     url["url"] = json!("https://control-a.example.internal:443/");

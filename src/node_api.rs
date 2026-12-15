@@ -70,6 +70,10 @@ pub struct Ping {
     pub version: String,
     /// The caller's node id, as the answering node read it from the caller's certificate.
     pub peer: String,
+    /// The answering node's clock, unix seconds, for `seiji doctor --cluster`; 0 from a node
+    /// that does not send it.
+    #[serde(default)]
+    pub time: i64,
 }
 
 /// The body of `POST /node/v1/leases/{id}/boot`: admit lease `id` for the user on this node, as
@@ -185,6 +189,8 @@ pub async fn start(
 }
 
 fn router(pool: Arc<Pool>) -> Router {
+    // The lease routes act for users: only for an `active` or `draining` caller whose
+    // certificate is not revoked.
     let leases = Router::new()
         .route("/node/v1/leases/{id}/boot", post(boot))
         .route("/node/v1/leases/{id}/call", post(call))
@@ -192,14 +198,21 @@ fn router(pool: Arc<Pool>) -> Router {
     Router::new()
         .route("/node/v1/ping", get(ping))
         .route("/node/v1/renew", post(crate::join::renew))
-        .route("/node/v1/admission", get(crate::join::admission))
+        .route("/node/v1/admission", post(crate::join::admission))
+        // It checks the caller's state itself: a `lost` node may renew, to rejoin.
+        .route("/node/v1/store-cert", post(crate::join::store_cert))
         .merge(leases)
         .layer(axum::middleware::from_fn(check_version))
         .with_state(pool)
 }
 
 async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer>) -> Json<Ping> {
-    Json(Ping { node: pool.config.node().node_id.clone(), version: env!("CARGO_PKG_VERSION").into(), peer: peer.node })
+    Json(Ping {
+        node: pool.config.node().node_id.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        peer: peer.node,
+        time: crate::store::now(),
+    })
 }
 
 /// Lets only a peer whose node row is `active` or `draining` reach the lease routes: a node that
@@ -678,18 +691,47 @@ impl Client {
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the renewal"))
     }
 
-    /// `GET /node/v1/admission` on `node` at `addr`: what this node needs to join the store,
-    /// once it is approved.
-    pub async fn admission(&self, node: &str, addr: &str) -> Result<crate::join::Admission> {
+    /// `POST /node/v1/admission` on `node` at `addr`: what this node needs to join the store,
+    /// with a store certificate for the key of `req`, once it is approved.
+    pub async fn admission(
+        &self,
+        node: &str,
+        addr: &str,
+        req: &crate::join::AdmissionRequest,
+    ) -> Result<crate::join::Admission> {
         let res = self
             .http(node)?
-            .get(format!("https://{addr}/node/v1/admission"))
+            .post(format!("https://{addr}/node/v1/admission"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(req)?)
             .timeout(Duration::from_secs(30))
             .send()
             .await
             .with_context(|| format!("node API of {node} at {addr}"))?;
         let body = answer_body(res, addr).await?;
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the admission"))
+    }
+
+    /// `POST /node/v1/store-cert` on `node` at `addr`, a node that holds the store CA: a new
+    /// store certificate for this node, for the key of `req`, while this node is `active` or
+    /// `draining`.
+    pub async fn store_cert(
+        &self,
+        node: &str,
+        addr: &str,
+        req: &crate::join::RenewRequest,
+    ) -> Result<crate::join::Renewed> {
+        let res = self
+            .http(node)?
+            .post(format!("https://{addr}/node/v1/store-cert"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(req)?)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("node API of {node} at {addr}"))?;
+        let body = answer_body(res, addr).await?;
+        serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the store certificate"))
     }
 }
 

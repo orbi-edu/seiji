@@ -13,6 +13,7 @@
 - [Remote mode](#remote-mode)
 - [`seiji tenant provision`](#seiji-tenant-provision)
 - [`seiji doctor`](#seiji-doctor)
+- [`seiji node join` and `seiji node leave`](#seiji-node-join-and-seiji-node-leave)
 - [`seiji cluster import`](#seiji-cluster-import)
 - [`seiji login`](#seiji-login)
 - [`seiji logout`](#seiji-logout)
@@ -28,7 +29,7 @@
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
 - The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either. `seiji updater` reads only its own [`updater.json`](configuration.md#the-updater-config); its `--config` names that file and has no `-c` and no `SEIJI_CONFIG`.
-- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
+- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove|update` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -39,11 +40,12 @@
 | `seiji serve` | daemon account `seiji` (launchd `UserName`) | It owns the data directory and is the only account sudoers lets run the root helpers. |
 | `seiji user …`, `seiji usage`, the other `seiji cluster …` commands | daemon account: `sudo -u seiji seiji …` | They open the store for writing: `seiji.db` (WAL mode, table creation) with umask `077`, or rqlite with the daemon's TLS files. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
 | `seiji cluster import` | daemon account: `sudo -u seiji seiji cluster import …` | It reads the host's `seiji.db` and talks to rqlite with the daemon's TLS files. |
-| `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
+| `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon; `--cluster` uses its store and its node certificate. |
 | `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
+| `seiji cluster init`, `seiji node join`, `seiji node leave` | root: `sudo seiji …`; not in sudoers | They write the node's files, install and remove the services and create tenant accounts. What needs the store runs as the daemon account, in a `seiji` child process. See [security.md](security.md#the-root-commands-of-a-node). |
 | `seiji updater` | root, started by launchd (`dev.seiji.updater`) or systemd (`seiji-updater.timer`); not in sudoers | It replaces `/usr/local/bin/seiji`, which only root may write. See [`seiji updater`](#seiji-updater). |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
-| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
+| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
 | `seiji release …` | any account | It reads only the files you name. |
 
@@ -147,7 +149,7 @@ total                3264.0                          40.80
 
 ## `seiji cluster`
 
-The nodes and the model catalog, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import). `seiji cluster ca init` reads no config.
+The nodes, the model catalog and the rollouts of releases, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import). `seiji cluster ca init` reads no config.
 
 ### `seiji cluster nodes`
 
@@ -169,13 +171,14 @@ linux-a          device   draining        -     0/4 5d7c89d0f1a2        3s ago  
 seiji cluster status [-c PATH]
 ```
 
-The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, and the catalog by platform. With `store.kind` `"rqlite"` it also asks rqlite (`/nodes`) for the Raft leader, the voters and the non-voting replicas, each with its Raft address; a node that the asked `rqlited` cannot reach is marked `(unreachable)`.
+The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, the catalog by platform, and the newest [rollout](#seiji-cluster-update) (`-` without one). With `store.kind` `"rqlite"` it also asks rqlite (`/nodes`) for the Raft leader, the voters and the non-voting replicas, each with its Raft address; a node that the asked `rqlited` cannot reach is marked `(unreachable)`.
 
 ```text
 store           sqlite /usr/local/var/seiji/seiji.db
-schema version  7
-nodes           2: 1 active, 1 draining, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
+schema version  8
+nodes           2: 1 active, 1 draining, 0 lost, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
+rollout         -
 ```
 
 ```text
@@ -183,9 +186,10 @@ store           rqlite https://127.0.0.1:4001
 raft leader     control-1
 raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
 raft replicas   -
-schema version  7
-nodes           3: 3 active, 0 draining, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
+schema version  8
+nodes           3: 2 active, 0 draining, 1 lost, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
+rollout         1.8.0 running, mac-a drains (2 of 3)
 ```
 
 ### `seiji cluster drain` and `undrain`
@@ -271,28 +275,104 @@ Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): 
 seiji cluster ca init --dir <dir>
 ```
 
-Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`, which it creates with mode `700` when it is missing. It writes four PEM files, the keys with mode `600` and the certificates with mode `644`:
+Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`, which it creates with mode `700` when it is missing. It writes six PEM files, the keys with mode `600` and the certificates with mode `644`:
 
 | File | What it is |
 |---|---|
 | `root-ca.pem` | The root CA: ECDSA P-256, valid 10 years, path length 1. Every node trusts it (`cluster.nodeApi.caFile`). |
 | `root-ca-key.pem` | The root CA's key. It only signs a new enrollment CA: move it off the host and keep it offline. |
 | `enrollment-ca.pem` | The enrollment CA, signed by the root: valid 2 years, path length 0. It goes into every node's certificate chain. |
-| `enrollment-ca-key.pem` | The enrollment CA's key: it signs node certificates, on the control node. |
+| `enrollment-ca-key.pem` | The enrollment CA's key: it signs node certificates, on the node that enrolls the others. |
+| `store-ca.pem` | The [store CA](security.md#the-store-ca): a root of its own, valid 10 years, path length 0. `rqlited` and the store's client trust only it (`store.caFile`). |
+| `store-ca-key.pem` | The store CA's key: it signs the 7-day store certificates of admitted nodes, next to the enrollment CA's key. |
 
-It refuses to start when any of the four files exists, with `<path> exists; seiji cluster ca init never overwrites a CA`, and writes nothing then. Every file is created only if it does not exist, so two runs at once cannot overwrite each other either.
+It refuses to start when any of the six files exists, with `<path> exists; seiji cluster ca init never overwrites a CA`, and writes nothing then. Every file is created only if it does not exist, so two runs at once cannot overwrite each other either.
 
 ```text
 root CA        /usr/local/etc/seiji/cluster-ca/root-ca.pem
 root CA key    /usr/local/etc/seiji/cluster-ca/root-ca-key.pem
 enrollment CA  /usr/local/etc/seiji/cluster-ca/enrollment-ca.pem
 enrollment key /usr/local/etc/seiji/cluster-ca/enrollment-ca-key.pem
+store CA       /usr/local/etc/seiji/cluster-ca/store-ca.pem
+store CA key   /usr/local/etc/seiji/cluster-ca/store-ca-key.pem
 
 Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.
 Every node trusts /usr/local/etc/seiji/cluster-ca/root-ca.pem; the enrollment CA signs node certificates.
+rqlited trusts only /usr/local/etc/seiji/cluster-ca/store-ca.pem: it signs the store certificates of admitted nodes.
 ```
 
 Node certificates come from the enrollment CA. A joining host makes its key pair and a certificate request, and the control node's [enrollment endpoint](security.md#joining-a-cluster) signs it for 30 days; every node renews its certificate 10 days before it expires.
+
+### `seiji cluster update`
+
+```sh
+seiji cluster update status [-c PATH | --remote]
+seiji cluster update approve|pause|resume|abort [-c PATH | --remote] <version>
+```
+
+A new release reaches the nodes of a cluster one at a time, canaries first, without ending a lease: its [rollout](concepts.md#rollouts). `status` lists every rollout, the newest first: its version, state, whose turn it is and the reason of a pause, the release's commit, the order of the nodes with the canaries marked, and when its state or turn last changed.
+
+```text
+1.8.0 paused, next: mac-a (1 of 3): node mac-a restarted on commit 5d7c89d0f1 after its update to 1.8.0 (commit 0a1b2c3d4e): its updater put the previous version back, or the release did not start (commit 0a1b2c3d4e)
+  order  mac-a (canary), mac-b, linux-a
+  since  42s ago
+```
+
+The turn shows as `next: <node>`, `<node> drains`, `<node> restarts`, `<node> is healthy` (it waits out `healthSeconds`, and a canary its soak time) or, when it is done, `every node`.
+
+| Command | From | To |
+|---|---|---|
+| `approve <version>` | `waiting_approval` (`cluster.updates.mode` `approve`) | `running`: the first node takes its turn when its updater asks next |
+| `pause <version>` | `running` | `paused`: no node takes a new turn. A node that drains for its turn takes leases again; a restart under way goes on. |
+| `resume <version>` | `paused` | `running`: the node at the rollout's place takes its turn again. A node whose update failed skips the release until its failed marker is deleted (see [`seiji updater`](#seiji-updater)): delete it first. |
+| `abort <version>` | `waiting_approval`, `running` or `paused` | `aborted`: no node updates to the release any more. Nodes that run it already keep it. |
+
+A rollout in another state fails with `the rollout of <version> is <state>; <command> takes a rollout that is <states>`; an unknown version with `no rollout of "<version>"; see seiji cluster update status`. `pause` and `abort` record who asked (`paused by <admin>`, `local` on the store's host).
+
+### `seiji cluster store-cert`
+
+```sh
+sudo -u seiji seiji cluster store-cert [-c PATH] <node> (--csr <file> | --key <file>) [--days N] [--advertise <host:port>]… [--out <file>]
+```
+
+Signs a [store certificate](security.md#the-store-ca) for `<node>` with this node's store CA (`cluster.enrollment.storeCaCertFile` and `storeCaKeyFile`), without the store and without checking the node's state: the way out of a cluster whose store certificates all expired ([troubleshooting.md](troubleshooting.md#every-store-certificate-expired)). Run it as the daemon account on the node that holds the store CA. Only an admin who may let a node into the store should run it.
+
+- `--csr` takes the node's certificate request for its store key, made on that node: `openssl req -new -key /usr/local/etc/seiji/cluster/store-key.pem -subj /CN=<node> -out <node>.csr`. `--key` takes a store key on this host (this node's own `store-key.pem`). The key never needs to leave its node.
+- `--days` (default 7, at most 30) is how long it lasts.
+- The certificate names the node id and the hosts of `--advertise`; without it, the node's addresses in `admitted.json` (the nodes as this node last read them). It fails with `<file> does not know node "<node>": give --advertise` otherwise.
+- It prints the chain (the certificate, then the store CA) on stdout, or writes it to `--out` with mode `644` through a new file and a rename. Put it in the node's `store.certFile`; `rqlited` and the daemon take it without a restart.
+
+`--remote` does not take it.
+
+### `seiji cluster init`
+
+```sh
+sudo seiji cluster init [-c PATH] --role control|device [--node-id <id>] [--network auto|tailscale|mesh|lan] [--advertise <host:port>]… [--labels <name=value>,…] [--admin <name>] [--rqlited <path>]
+```
+
+Starts a cluster on this host, as its first node. Run it as root. The daemon account `seiji` and the data directory must exist (install.md steps 4 and 5), and the config's directory must be root's alone. A `device` node needs its `seiji.json` with the `ios` or `android` section; a `control` node without a `seiji.json` gets a new one (no platforms, `shared` isolation, the example's limits). In order:
+
+1. Picks the node id (`--node-id`, else the first label of the host name) and the addresses: `--advertise` (repeat it for more), else what `--network` finds (see [`seiji node join`](#seiji-node-join-and-seiji-node-leave)), with port 4781. It refuses an address this host cannot listen on now.
+2. Makes the cluster CA in `<config dir>/ca/`, root's alone, as [`seiji cluster ca init`](#seiji-cluster-ca-init) does. The root CA's key stays there: move it off the host.
+3. Makes this node's key and certificate, a store key and a store certificate (7 days), and writes them, the root CA, the enrollment CA and the store CA (their keys moved out of `ca/`) into `<config dir>/cluster/`, which it then gives to the daemon account (mode `700`; keys `600`).
+4. Installs and starts `rqlited` as a service, as the daemon account: the only voter of a new Raft cluster, node id = the node id, mutual TLS with the store certificate between nodes and on its HTTP API, trusting only the store CA, `-fk`, data in `<dataDir>/rqlite`, HTTP on port 4001 and Raft on 4002.
+5. Writes `cluster` (with `enrollment`: this node enrolls the next ones, on port 4782) and `store` (the local `rqlited` over HTTPS) into `seiji.json`, and adds `--admin` (default `admin`) to `adminUsers`.
+6. As the daemon account: `seiji user add <admin>`, which prints the admin's token once. On a `device` host that has `<dataDir>/seiji.db`, it stops the daemon first (its leases end) and runs [`seiji cluster import`](#seiji-cluster-import) instead: the users keep their tokens.
+7. Installs and starts the daemon (launchd `dev.seiji.daemon` from `deploy/dev.seiji.daemon.plist`, or systemd `seiji.service` from `deploy/seiji.service`, with `ReadWritePaths=` set to `<config dir>/cluster` and `dataDir`), then runs `seiji doctor --cluster --wait 120` as the daemon account.
+
+```text
+cluster CA in /usr/local/etc/seiji/ca (root only)
+node control-1: certificate for 100.101.102.103, in /usr/local/etc/seiji/cluster
+user admin added
+token (shown once): sj_…
+ok   this node control-1: active, last heartbeat 0s ago
+…
+Move /usr/local/etc/seiji/ca/root-ca-key.pem off this host and keep it offline: it signs only a new enrollment CA.
+next: make a join token for each new host, here or with --remote after `seiji login`:
+  sudo -u seiji seiji cluster token create --role device --ttl 1h
+```
+
+It refuses a `seiji.json` that has a `cluster` section, and an existing `cluster/` or `ca/` directory: `sudo seiji node leave` undoes a node first. `--rqlited` names the binary (default `/usr/local/bin/rqlited`; rqlite 10.10 or later). A node certificate names the node id and the hosts of its addresses, so choose addresses that stay.
 
 ## Remote mode
 
@@ -302,7 +382,7 @@ seiji user add carol --monthly-minutes 600 --remote
 seiji cluster drain mac-b --remote
 ```
 
-With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
+With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
 
 The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji user add` and `seiji user rotate-token` print the new token once, and `seiji cluster token create` the new join token; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
 
@@ -311,7 +391,7 @@ The commands take the same arguments and print the same lines as on the store's 
 | ``You are not signed in. Run `seiji login --url <server>`.`` | No credential: run `seiji login` |
 | ``the server refused the token; run `seiji login --url <server>` `` | The token is wrong, or its user is disabled or removed |
 | `admin access required` | The token's user is not in `adminUsers` |
-| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
+| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
 
 `seiji user remove --remote` deletes the user's builds and runs in the server's `dataDir`.
 
@@ -349,6 +429,7 @@ On Linux the first line starts with `Linux account`.
 
 ```sh
 seiji doctor [-c PATH] <user> [--platform ios|android]
+seiji doctor [-c PATH] [<user>] --cluster [--wait <seconds>]
 ```
 
 Exercises the real host path for one user, as the daemon would, without a lease and without touching the user's budget. `--platform` defaults to `ios`. Steps, in order:
@@ -401,6 +482,55 @@ OK: seiji-alice can boot, capture and delete ios devices
 The values above show the shape of the output; yours differ. Any failed step exits 1 with the error. Under `os_user` this is the check for the untested paths: simctl for an account that never logged in to the GUI, through `launchctl asuser`, and AXe and `recordVideo` run as a tenant account through `exec-as`. If `create` or `boot` fails, use `isolation.mode: "shared"` ([configuration.md](configuration.md#isolation)). If an AXe step or the capture fails, see [troubleshooting.md](troubleshooting.md#axe-does-not-start).
 
 Doctor does not go through admission: its device is not counted against `capacity` or any budget. Run it when the host is quiet. In shared mode it runs in your SSH session, not under launchd, so a passing doctor does not prove the daemon's context.
+
+### `seiji doctor --cluster`
+
+Checks this node in its cluster, from its store and over the node API with its certificate; give a user as well to run the device steps first. `--wait` waits that many seconds for the node's first heartbeat (`cluster init` and `node join` use 120). Each line starts with `ok`, `warn` or `FAIL`; any `FAIL` exits 1 with `<n> cluster check(s) failed`.
+
+| Check | `FAIL` when | `warn` when |
+|---|---|---|
+| this node | it is not in the store, has no heartbeat since it enrolled, is `lost` (the other nodes ended its leases as `worker_lost`) or `removed`, or its last heartbeat is older than `workerLostSeconds` | |
+| quorum | no Raft leader, or half the voters or fewer reachable (rqlite's `/nodes`) | a Raft node is unreachable |
+| clock | | the store's clock (`unixepoch()` on the node that answers) is more than 5 s from this node's |
+| peers | a node that is not `removed` answers on none of its addresses | one address does not answer the mutual-TLS ping, or the peer's clock is more than 5 s off |
+| certificates | this node's certificate, or the newest one the cluster issued to a node (`node_certs`, not revoked), expired | it expires in less than 10 days: the renewal should have run |
+| version | | the nodes run more than one commit |
+
+```text
+ok   this node mac-b: active, last heartbeat 2s ago
+ok   quorum: leader control-1, 2 of 2 voters reachable, 0 replica(s)
+ok   clock: the store's clock is in step against this node's
+ok   peer control-1 at 100.101.102.103:4781: mutual TLS, seiji 0.6.0, clock in step
+ok   this node's certificate expires in 29d
+ok   version: every node runs 3f2a9c1d0b4e
+```
+
+## `seiji node join` and `seiji node leave`
+
+```sh
+sudo seiji node join [-c PATH] <url> --control <id> --ca sha256:<hex> --token -|<file> [--node-id <id>] [--network auto|tailscale|mesh|lan] [--advertise <host:port>]… [--labels <name=value>,…] [--rqlited <path>]
+sudo seiji node leave [-c PATH] [--timeout <seconds>] [--force] [--keep-data]
+```
+
+`seiji node join` joins this host to a cluster, with the command that [`seiji cluster token create`](#seiji-cluster-token) prints. Run it as root. The daemon account, the data directory and `seiji.json` (with the node's `ios` or `android` section, or none for a control node) must exist, and the config's directory must be root's alone. `--token -` reads the token from stdin (a prompt without echo on a terminal); a file must have mode `600`. A token on the command line is refused: `never put a join token on the command line: give --token - and paste it, or a file of mode 600`. In order:
+
+1. Finds the node's addresses: `--advertise` wins; else `--network` (default `auto`) with port 4781. `tailscale`: `tailscale ip -4` and the MagicDNS name of `tailscale status --json`. `mesh`: the Cloudflare One Client's address (`100.96.0.0/12`) on its interface (`CloudflareWARP` on Linux, a `utun` on macOS). `lan`: the address of the default route. `auto`: every address of the three, in that order. Each must be one this host can listen on now, and all share one port.
+2. Enrolls with the control node through `join::enroll`: the key pair is made here and never leaves the host; the enrollment checks the root CA's pin and the control node's id before the token is sent ([security.md](security.md#joining-a-cluster)).
+3. Writes the root CA, the certificate, the key and a store key (mode `600`) into `<config dir>/cluster/`, and pings every peer on every address with the new certificate (a failure is a warning).
+4. When the token needs approval, prints `node <id> waits as pending: an admin must run seiji cluster approve <id>; nothing joins the store until then` and asks the control node for its admission every 5 s until an admin approves it. Stop it with Ctrl-C; a removed node stops it with the control node's answer. A pending node has no store certificate, so no `rqlited` takes it.
+5. Checks the admission: every Raft address must be `host:port`, every user name valid with the tenant account this host's `isolation.userPrefix` gives it, at most `seats` users, and the store certificate must name the node. Then it writes the store CA, the store certificate and `enrollers.json` (the control node, for renewals), gives `cluster/` to the daemon account, and installs and starts `rqlited` as a service: `-join` the store's voters, `-raft-non-voter` for a token made with `--replica`, node id = the node id, the same TLS as `seiji cluster init`.
+6. Writes `cluster` (the node id, role and labels of the token, `--labels` over them, the addresses, `nodeApi`) and `store` into `seiji.json`.
+7. Under `os_user`, provisions the tenant account of every user of the cluster, as [`seiji tenant provision`](#seiji-tenant-provision) does. A user added later needs `seiji tenant provision` on each node.
+8. Installs and starts the daemon, then runs `seiji doctor --cluster --wait 120` as the daemon account.
+
+When a step after the enrollment fails, it prints `node <id> is enrolled but did not finish: remove it with seiji cluster remove <id>, then sudo seiji node leave here, before you join again`.
+
+`seiji node leave` undoes the join:
+
+1. Runs `seiji cluster remove <this node>` as the daemon account. While the node holds leases, that drains it; `node leave` asks again every 5 s for up to `--timeout` (600 s). Then it fails with `node <id> still holds leases after <n>s: wait for them to end, or run again with --force to end them`; with `--force` it stops the daemon, which releases them (`server_shutdown`), and asks again. A `lost` node's leases end as `worker_lost` on the other nodes within 15 s, so its removal goes on without `--force`. The removal puts the node's certificates on the deny list and takes it out of Raft; it refuses the store's last Raft voter.
+2. Stops and removes the daemon and `rqlited` services.
+3. Deletes `<config dir>/cluster/`, and the node's copy of the store, `<dataDir>/rqlite`, unless `--keep-data` (only when the daemon account owns it).
+4. Takes `cluster` and `store` out of `seiji.json`. To serve as a single host again, install the daemon as in [install.md](install.md#10-run-the-daemon-with-launchd).
 
 ## `seiji cluster import`
 
@@ -607,10 +737,10 @@ A run takes these steps, and stops at the first that says no. The running versio
 
 1. Fetch `release-manifest.json` and its `.minisig` from `manifestUrl`, over HTTPS.
 2. Check the signature with `publicKey` (default: the key the binary pins), and the fields, as [`seiji release verify`](#seiji-release) does. A release older than the running version is refused, unless `allowDowngrade` is `true`.
-3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before.
+3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before. It tells the daemon that it skips the release, so that a cluster's rollout pauses when it is this node's turn.
 4. Check the host requirements of the manifest's `host`, each a `>=X.Y` string: `macos` (`sw_vers -productVersion`), `xcode` (`xcodebuild -version`) and `axe` (`axe --version`), run as `nobody`. Linux checks none of them, and a requirement the updater does not know is not checked.
-5. Defer outside `windowHours` (UTC).
-6. Ask the daemon on `questionSocket` whether it may restart now. It may when it has no active lease. No answer defers too.
+5. Defer outside `windowHours` (UTC). In a cluster it first tells the daemon, so that the node keeps its rollout turn; it does not restart, whatever the answer.
+6. Ask the daemon on `questionSocket` whether it may restart now for this release (its version, commit and schema range). A single host may when it has no active lease. A node of a cluster may when it holds the release's [rollout](concepts.md#rollouts) turn and its leases have ended; the first node whose updater asks starts the rollout. No answer defers too.
 7. Download the target's files (`seiji`, and `seiji-sim` when `simBin` is set), check each size and SHA-256 against the manifest, and unpack them into a staging directory in `installDir`. Ask the daemon again, since the download takes a while.
 8. Keep the running version's files in `<installDir>/<running version>/` for a rollback, move the new ones to `<installDir>/<version>/`, then install each file: a copy to `<bin>.new`, then a rename over `<bin>`.
 9. Restart the daemon with `restartCommand`. Within `healthTimeoutSeconds`, the installed `seiji --version` must print `seiji <version> (<first 10 of the commit>)` and `healthUrl` must answer `2xx`. Otherwise, or when the install or the restart fails, it puts the previous version back, restarts the daemon, writes the reason to `<installDir>/failed/<version>`, and exits 1.
@@ -622,7 +752,7 @@ It logs each decision on stderr, one line each, and ends with one of:
 |---|---|---|
 | `installed <version>` | 0 | The release is installed and healthy. |
 | `up to date: this host runs <version>` | 0 | Nothing newer. |
-| `deferred: <reason>` | 0 | Outside the window, the daemon has active leases or does not answer, or another run holds the lock. A later run tries again. |
+| `deferred: <reason>` | 0 | Outside the window, the daemon has active leases or does not answer, the cluster's rollout holds this node back (`the cluster's rollout: <why>; not now`), or another run holds the lock. A later run tries again. |
 | `skipped: <reason>` | 0 | Another channel, a host requirement not met, `updates_from`, or a release that failed before. Delete `<installDir>/failed/<version>` to try that release again. |
 | `refusing the release: <reason>` | 1 | A bad signature, another key, an older version. Nothing changed. |
 | `release <version> failed (<reason>); <previous> is back` | 1 | Rolled back. The reason is `not healthy within <n> s: …`, or the install or restart error. |

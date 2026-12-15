@@ -29,9 +29,10 @@ KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=120
 # /usr, /boot and /etc read-only for the daemon and everything it starts, root helpers included.
-# The data directory stays writable.
+# The data directory stays writable, and so does a cluster node's TLS directory, where the
+# daemon renews its certificate (`-`: no error on a host that is in no cluster).
 ProtectSystem=full
-ReadWritePaths=/usr/local/var/seiji
+ReadWritePaths=/usr/local/var/seiji -/usr/local/etc/seiji/cluster
 PrivateTmp=yes
 ProtectControlGroups=yes
 

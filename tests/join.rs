@@ -1,20 +1,26 @@
 //! Joining a cluster, against a control node in this process: join tokens, the enrollment
 //! endpoint and its pinned root CA and control node, the node API accepting the new
-//! certificate, the hosts a node may claim, approval and admission, renewal and removal.
+//! certificate, the hosts a node may claim, approval and admission, renewal and removal; and the
+//! root commands of the hosts (`cluster init`, `node join`, `node leave`, `doctor --cluster`)
+//! with fake services and accounts.
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use common::*;
 use seiji::admin::{self, TokenRequest};
 use seiji::ca;
 use seiji::cluster::{CatalogModel, HostFacts, ModelSpec};
-use seiji::config::{IosModel, NodeApi, Role};
+use seiji::config::{Config, IosModel, NodeApi, Role};
+use seiji::host::{self, HostOps, InitArgs, JoinArgs, Layout, LeaveArgs, Level, Network, RqlitePlan, Service};
 use seiji::join::{self, Enrollment, RenewRequest};
 use seiji::node_api::{Client, HEADER, VERSION};
 
@@ -212,7 +218,8 @@ async fn a_node_that_needs_approval_waits_as_pending_without_store_access() {
     assert_eq!(e.state, "pending");
     assert!(e.admission.is_none(), "a pending node gets no Raft join list, voter flag or users");
     let c = node_files(dir.path(), root, "mac-c", &e.cert_pem, &e.key_pem);
-    let err = Client::new(&c).unwrap().admission("control-a", &node_api).await.unwrap_err();
+    let ask = join::AdmissionRequest { store_csr_pem: ca::request_for(&e.store_key_pem, "mac-c").unwrap() };
+    let err = Client::new(&c).unwrap().admission("control-a", &node_api, &ask).await.unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("409 Conflict") && text.contains(r#"node \"mac-c\" is pending"#), "{text}");
     let table = nodes.cli(&["cluster", "nodes"]).unwrap();
@@ -222,10 +229,13 @@ async fn a_node_that_needs_approval_waits_as_pending_without_store_access() {
 
     // Approved: the node reads its admission over the node API.
     assert!(nodes.cli(&["cluster", "approve", "mac-c"]).unwrap().starts_with("node mac-c is approved"));
-    let admission = Client::new(&c).unwrap().admission("control-a", &node_api).await.unwrap();
+    let admission = Client::new(&c).unwrap().admission("control-a", &node_api, &ask).await.unwrap();
     assert!(!admission.voter, "the token made a replica");
     assert_eq!(admission.raft_join.is_empty(), matches!(nodes.db, TestDb::Sqlite(_)));
     assert!(admission.users.iter().any(|u| u.name == "alice"));
+    let store_leaf = ca::first_cert(&admission.store_cert_pem).unwrap();
+    assert_eq!(ca::peer_identity(&store_leaf).unwrap().node_id, "mac-c", "a store certificate, with the admission");
+    assert!(!admission.store_ca_pem.is_empty());
     let err = nodes.cli(&["cluster", "approve", "mac-c"]).unwrap_err();
     assert!(err.contains("node mac-c is active, not pending"), "{err}");
 
@@ -324,4 +334,529 @@ async fn a_renewal_that_stopped_between_its_files_is_finished_at_the_next_start(
     assert!(!next.exists());
     assert_eq!(std::fs::read_to_string(&api.key_file).unwrap(), std::fs::read_to_string(&newer.key_file).unwrap());
     Client::new(&api).unwrap();
+}
+
+// ---- the root commands: cluster init, node join, node leave, doctor --cluster ----
+
+/// The host of a test node: its services, `rqlited` and accounts. The daemon runs in this
+/// process (as the harness's nodes do); `rqlited` only with `SEIJI_TEST_STORE=rqlite`, else the
+/// nodes share the SQLite file of one data directory; `seiji` children run as this account.
+struct FakeOps {
+    addresses: Vec<String>,
+    base: std::path::PathBuf,
+    said: Mutex<Vec<String>>,
+    calls: Mutex<Vec<String>>,
+    rqlited: Mutex<Vec<(std::process::Child, tempfile::TempDir)>>,
+    daemon: Mutex<Option<(Arc<seiji::pool::Pool>, String, CancellationToken)>>,
+}
+
+impl FakeOps {
+    fn new(base: &Path, addresses: &[&str]) -> Arc<Self> {
+        Arc::new(FakeOps {
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+            base: base.to_path_buf(),
+            said: Mutex::default(),
+            calls: Mutex::default(),
+            rqlited: Mutex::default(),
+            daemon: Mutex::default(),
+        })
+    }
+    fn said(&self) -> Vec<String> {
+        self.said.lock().unwrap().clone()
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn call(&self, what: &str) {
+        self.calls.lock().unwrap().push(what.to_string());
+    }
+    /// The running daemon's pool and HTTP URL.
+    fn daemon(&self) -> (Arc<seiji::pool::Pool>, String) {
+        let daemon = self.daemon.lock().unwrap();
+        let (pool, url, _) = daemon.as_ref().expect("the daemon runs");
+        (pool.clone(), url.clone())
+    }
+}
+
+impl Drop for FakeOps {
+    fn drop(&mut self) {
+        if let Some((_, _, stop)) = self.daemon.lock().unwrap().take() {
+            stop.cancel();
+        }
+        for (mut child, _) in self.rqlited.lock().unwrap().drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn on_rqlite() -> bool {
+    std::env::var("SEIJI_TEST_STORE").as_deref() == Ok("rqlite")
+}
+
+#[async_trait::async_trait]
+impl HostOps for FakeOps {
+    fn say(&self, line: &str) {
+        self.said.lock().unwrap().push(line.to_string());
+    }
+    async fn discover(&self, _network: Network) -> anyhow::Result<Vec<String>> {
+        Ok(self.addresses.clone())
+    }
+    fn daemon_owner(&self) -> anyhow::Result<Option<(u32, u32)>> {
+        Ok(None)
+    }
+    async fn start_rqlited(&self, plan: &RqlitePlan) -> anyhow::Result<bool> {
+        self.call("rqlited");
+        if !on_rqlite() {
+            return Ok(false);
+        }
+        let dir = tempfile::tempdir()?;
+        let mut plan = plan.clone();
+        plan.data_dir = dir.path().join("data");
+        let log = std::fs::File::create(dir.path().join("rqlited.log"))?;
+        let child = std::process::Command::new("rqlited")
+            .args(plan.args())
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()?;
+        let log = dir.path().join("rqlited.log");
+        self.rqlited.lock().unwrap().push((child, dir));
+        let mut pem = std::fs::read(&plan.files.store_cert)?;
+        pem.extend(std::fs::read(&plan.files.store_key)?);
+        let client = reqwest::Client::builder()
+            .tls_certs_only(reqwest::Certificate::from_pem_bundle(&std::fs::read(&plan.files.store_ca)?)?)
+            .identity(reqwest::Identity::from_pem(&pem)?)
+            .build()?;
+        let url = plan.store_section()["url"].as_str().unwrap().to_string();
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let res = client.get(format!("{url}/readyz")).send().await;
+            if res.is_ok_and(|r| r.status().is_success()) {
+                return Ok(true);
+            }
+            if Instant::now() > until {
+                anyhow::bail!("rqlited is not ready:\n{}", std::fs::read_to_string(&log).unwrap_or_default());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    async fn start_daemon(&self, config: &Path, _writable: &[std::path::PathBuf]) -> anyhow::Result<()> {
+        self.call("daemon");
+        let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config)?)?;
+        let stop = CancellationToken::new();
+        let node = start_node(&config, &self.base, FakeDevices::default(), stop.clone(), None).await;
+        *self.daemon.lock().unwrap() = Some((node.pool, node.url, stop));
+        Ok(())
+    }
+    async fn stop(&self, service: Service) -> anyhow::Result<()> {
+        self.call(&format!("stop {service:?}"));
+        match service {
+            Service::Daemon => {
+                let daemon = self.daemon.lock().unwrap().take();
+                if let Some((pool, _, stop)) = daemon {
+                    stop.cancel();
+                    pool.release_all("server_shutdown").await;
+                }
+            }
+            Service::Rqlited => {
+                for (mut child, _) in self.rqlited.lock().unwrap().drain(..) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        Ok(())
+    }
+    fn provision(&self, os_user: &str) -> anyhow::Result<()> {
+        self.call(&format!("provision {os_user}"));
+        Ok(())
+    }
+    async fn as_daemon(&self, args: &[String]) -> anyhow::Result<String> {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_seiji")).args(args).output().await?;
+        if !out.status.success() {
+            anyhow::bail!("seiji {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+/// A node's directories under `base/<name>` (root's, in a real host) and free loopback ports.
+fn layout(base: &Path, name: &str) -> Layout {
+    use std::os::unix::fs::DirBuilderExt;
+    let etc = base.join(name);
+    std::fs::DirBuilder::new().mode(0o700).create(&etc).unwrap();
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    Layout {
+        config_file: etc.join("seiji.json"),
+        cluster_dir: etc.join("cluster"),
+        ca_dir: etc.join("ca"),
+        data_dir: base.join("data"),
+        bind: "127.0.0.1".into(),
+        node_api_port: free(),
+        enrollment_port: free(),
+        rqlite_port: free(),
+        raft_port: free(),
+        poll: Duration::from_millis(100),
+        heartbeat_wait: Duration::from_secs(30),
+    }
+}
+
+/// The node API files that `node join` wrote for the node of `layout`.
+fn node_files_of(layout: &Layout) -> NodeApi {
+    let dir = &layout.cluster_dir;
+    NodeApi {
+        listen: String::new(),
+        ca_file: dir.join("root-ca.pem"),
+        cert_file: dir.join("node.pem"),
+        key_file: dir.join("node-key.pem"),
+    }
+}
+
+/// `seiji cluster init --role control` on `base/control`, node `control-a` at 127.0.0.1.
+async fn init_control(base: &Path) -> (Arc<FakeOps>, Layout) {
+    let ops = FakeOps::new(base, &["127.0.0.1"]);
+    let layout = layout(base, "control");
+    let args = InitArgs {
+        role: Role::Control,
+        node_id: Some("control-a".into()),
+        network: Network::Auto,
+        advertise: vec![],
+        labels: Default::default(),
+        admin: "admin".into(),
+    };
+    host::init(&*ops, &layout, &args).await.unwrap();
+    (ops, layout)
+}
+
+/// The config of a device host before it joins: one iOS model, two slots, the shared data.
+fn device_host(layout: &Layout) {
+    let config = json!({
+        "dataDir": layout.data_dir,
+        "seats": 10,
+        "capacity": { "ios": 2, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "ios": { "models": { "iphone-16": { "deviceType": "iPhone-16", "runtime": "iOS-18" } }, "defaultModel": "iphone-16" }
+    });
+    std::fs::write(&layout.config_file, config.to_string()).unwrap();
+}
+
+fn cli(config: &Path, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"))
+        .args(args)
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap();
+    let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+    if out.status.success() { Ok(text(out.stdout)) } else { Err(text(out.stderr)) }
+}
+
+/// `seiji cluster token create` on the control node: the join's arguments for node `node` at
+/// `advertise`.
+fn join_args(control: &Layout, flags: &[&str], node: &str, advertise: String) -> JoinArgs {
+    let mut args = vec!["cluster", "token", "create"];
+    args.extend(flags);
+    let out = cli(&control.config_file, &args).unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    let words: Vec<&str> = lines[2].split_whitespace().collect();
+    JoinArgs {
+        url: words[4].into(),
+        control: words[6].into(),
+        token: lines[3].strip_prefix("token (shown once): ").unwrap().into(),
+        ca_pin: words[8].into(),
+        node_id: Some(node.into()),
+        network: Network::Lan,
+        advertise: vec![advertise],
+        labels: [("site".to_string(), "lab".to_string())].into(),
+    }
+}
+
+fn admin_token(ops: &FakeOps) -> String {
+    ops.said().iter().find_map(|l| l.strip_prefix("token (shown once): ")).expect("the admin token").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_starts_with_init_and_a_host_joins_it_after_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, lc) = init_control(dir.path()).await;
+    let said = control.said();
+    let admin = admin_token(&control);
+    assert!(said.iter().any(|l| l.starts_with("ok   this node control-a: active")), "{said:#?}");
+    let config = Config::load(&lc.config_file).unwrap();
+    assert!(config.node().enrollment.is_some() && config.admin_users == ["admin"]);
+    assert_eq!(config.store.kind == seiji::config::StoreKind::Rqlite, on_rqlite());
+    // The root key stays in root's CA directory; the enrollment key is only the daemon's.
+    assert!(lc.ca_dir.join(ca::ROOT_KEY).exists() && !lc.ca_dir.join(ca::ENROLLMENT_KEY).exists());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&lc.cluster_dir), mode(&lc.cluster_dir.join("node-key.pem"))), (0o700, 0o600));
+    let (pool, url) = control.daemon();
+    let store = &pool.store;
+    assert!(store.cert_expiries().await.unwrap().iter().any(|(id, _)| id == "control-a"), "its own certificate");
+
+    // A token that needs approval: the host enrolls, then waits; nothing joins the store.
+    let mac = FakeOps::new(dir.path(), &[]);
+    let lm = layout(dir.path(), "mac-b");
+    device_host(&lm);
+    let args = join_args(&lc, &["--approve"], "mac-b", format!("localhost:{}", lm.node_api_port));
+    let joining = {
+        let (mac, lm) = (mac.clone(), lm.clone());
+        tokio::spawn(async move { host::join(&*mac, &lm, &args).await })
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    while !mac.said().iter().any(|l| l.contains("waits as pending")) {
+        assert!(Instant::now() < until && !joining.is_finished(), "{:#?}", mac.said());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(store.node_state("mac-b").await.unwrap().as_deref(), Some("pending"));
+    assert!(mac.calls().is_empty(), "a pending node starts nothing: {:?}", mac.calls());
+    assert!(!lm.config_file.exists() || !std::fs::read_to_string(&lm.config_file).unwrap().contains("cluster"));
+    // Its node certificate opens no store: rqlited trusts only the store CA, and a pending node
+    // gets no store certificate.
+    let b = node_files_of(&lm);
+    let control_api = Config::load(&lc.config_file).unwrap().node().advertise[0].clone();
+    let csr =
+        ca::request_for(&std::fs::read_to_string(lm.cluster_dir.join("store-key.pem")).unwrap(), "mac-b").unwrap();
+    let renew = RenewRequest { csr_pem: csr };
+    let err = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap_err();
+    assert!(format!("{err:#}").contains(r#"409 Conflict: {"error":"node \"mac-b\" is pending"#), "{err:#}");
+    if on_rqlite() {
+        let control = Config::load(&lc.config_file).unwrap();
+        let mut pem = std::fs::read(&b.cert_file).unwrap();
+        pem.extend(std::fs::read(&b.key_file).unwrap());
+        let with_node_cert = reqwest::Client::builder()
+            .tls_certs_only(
+                reqwest::Certificate::from_pem_bundle(&std::fs::read(control.store.ca_file.unwrap()).unwrap()).unwrap(),
+            )
+            .identity(reqwest::Identity::from_pem(&pem).unwrap())
+            .build()
+            .unwrap();
+        let url = control.store.url.unwrap();
+        let res = with_node_cert.post(format!("{url}/db/execute")).body(r#"[["DELETE FROM users"]]"#).send().await;
+        assert!(res.is_err(), "rqlited took a node certificate: {:?}", res.map(|r| r.status()));
+    }
+
+    // Approved: it goes on, and the node runs, beats and takes a lease.
+    cli(&lc.config_file, &["cluster", "approve", "mac-b"]).unwrap();
+    joining.await.unwrap().unwrap();
+    assert_eq!(mac.calls(), ["rqlited", "daemon"]);
+    let row = store.nodes().await.unwrap().into_iter().find(|n| n.id == "mac-b").unwrap();
+    assert_eq!(row.state, "active");
+    assert_eq!(row.capabilities.labels.get("site").map(String::as_str), Some("lab"));
+    assert!(row.started_at > 0, "the node wrote its heartbeat");
+    assert_eq!(row.capabilities.platforms["ios"].models, ["iphone-16"]);
+    let joined = Config::load(&lm.config_file).unwrap();
+    assert_eq!(joined.node().advertise, [format!("localhost:{}", lm.node_api_port)]);
+    assert!(joined.node().enrollment.is_none());
+    // Active: it renews its store certificate over the node API.
+    let renewed = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
+    assert_eq!(ca::peer_identity(&ca::first_cert(&renewed.cert_pem).unwrap()).unwrap().node_id, "mac-b");
+    assert!(renewed.not_after - seiji::store::now() <= ca::STORE_DAYS * 86400);
+    if let Some(raft) = store.raft_nodes().await.unwrap() {
+        let voters: Vec<&str> = raft.iter().filter(|n| n.voter).map(|n| n.id.as_str()).collect();
+        assert_eq!(voters.len(), 2, "rqlited joined as a voter, with the node id: {raft:?}");
+        assert!(voters.contains(&"mac-b") && voters.contains(&"control-a"), "{raft:?}");
+    }
+    // The joined node filled the catalog; the control node reads it at its next beat.
+    pool.refresh_catalog().await.unwrap();
+    let agent = client_at(&url, &admin).await;
+    let lease = ok_json(&call(&agent, "acquire_device", json!({ "platform": "ios" })).await);
+    assert_eq!(lease["node"].as_str(), Some("mac-b"), "{lease}");
+    let released = call(&agent, "release_device", json!({ "lease_id": lease["lease_id"] })).await;
+    assert!(!is_err(&released), "{}", text(&released));
+}
+
+#[test]
+fn a_join_token_on_the_command_line_is_refused() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"))
+        .args(["node", "join", "https://127.0.0.1:4782", "--control", "control-a"])
+        .args(["--ca", &format!("sha256:{}", "ab".repeat(32)), "--token", "sjn_0123456789ab_secret"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("never put a join token on the command line"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_leaves_is_removed_and_its_certificate_stops_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, lc) = init_control(dir.path()).await;
+    let admin = admin_token(&control);
+    let (pool, url) = control.daemon();
+    let mac = FakeOps::new(dir.path(), &[]);
+    let lm = layout(dir.path(), "mac-b");
+    device_host(&lm);
+    let args = join_args(&lc, &[], "mac-b", format!("localhost:{}", lm.node_api_port));
+    host::join(&*mac, &lm, &args).await.unwrap();
+    assert!(mac.said().iter().any(|l| l.starts_with("peer control-a answers at 127.0.0.1:")), "{:#?}", mac.said());
+    pool.refresh_catalog().await.unwrap();
+    let agent = client_at(&url, &admin).await;
+    let lease = ok_json(&call(&agent, "acquire_device", json!({ "platform": "ios" })).await);
+    let lease_id = lease["lease_id"].as_str().unwrap().to_string();
+
+    // The node's files, kept aside to try them after the leave.
+    let saved = dir.path().join("saved");
+    std::fs::create_dir(&saved).unwrap();
+    for f in ["root-ca.pem", "node.pem", "node-key.pem"] {
+        std::fs::copy(lm.cluster_dir.join(f), saved.join(f)).unwrap();
+    }
+    let old = NodeApi {
+        listen: String::new(),
+        ca_file: saved.join("root-ca.pem"),
+        cert_file: saved.join("node.pem"),
+        key_file: saved.join("node-key.pem"),
+    };
+    let control_api = Config::load(&lc.config_file).unwrap().node().advertise[0].clone();
+    Client::new(&old).unwrap().ping("control-a", &control_api).await.unwrap();
+
+    // A lease holds it: the leave waits, then stops without --force.
+    let wait = LeaveArgs { timeout: Duration::from_millis(500), force: false, keep_data: false };
+    let err = host::leave(&*mac, &lm, &wait).await.unwrap_err();
+    assert!(format!("{err:#}").contains("still holds leases after"), "{err:#}");
+    assert_eq!(pool.store.node_state("mac-b").await.unwrap().as_deref(), Some("draining"));
+    assert!(pool.store.lease(&lease_id).await.unwrap().unwrap().end_reason.is_none());
+
+    // --force ends it, and the node is removed: its certificate goes on the deny list.
+    host::leave(&*mac, &lm, &LeaveArgs { force: true, ..wait }).await.unwrap();
+    let ended = pool.store.lease(&lease_id).await.unwrap().unwrap();
+    assert_eq!(ended.end_reason.as_deref(), Some("server_shutdown"));
+    assert_eq!(pool.store.node_state("mac-b").await.unwrap().as_deref(), Some("removed"));
+    assert!(mac.calls().ends_with(&["stop Daemon".into(), "stop Rqlited".into()]), "{:?}", mac.calls());
+    assert!(!lm.cluster_dir.exists());
+    if let Some(raft) = pool.store.raft_nodes().await.unwrap() {
+        assert!(raft.iter().all(|n| n.id != "mac-b"), "the node left Raft: {raft:?}");
+    }
+    let left = Config::load(&lm.config_file).unwrap();
+    assert!(left.cluster.is_none() && left.store.kind == seiji::config::StoreKind::Sqlite);
+    let until = Instant::now() + DENY_LIST_REFRESH * 20;
+    while Client::new(&old).unwrap().ping("control-a", &control_api).await.is_ok() {
+        assert!(Instant::now() < until, "a node that left still gets through");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // And it gets no store certificate any more.
+    let csr = ca::request_for(&ca::node_request("mac-b").unwrap().key_pem, "mac-b").unwrap();
+    let refused =
+        Client::new(&old).unwrap().store_cert("control-a", &control_api, &RenewRequest { csr_pem: csr }).await;
+    assert!(refused.is_err(), "a removed node renewed its store certificate");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doctor_cluster_reports_a_missing_peer_and_an_expiring_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, lc) = init_control(dir.path()).await;
+    let (pool, _) = control.daemon();
+    let store = &pool.store;
+    let config = Config::load(&lc.config_file).unwrap();
+    let healthy = host::doctor_cluster(&config, store, Duration::ZERO).await.unwrap();
+    assert!(healthy.iter().all(|c| c.level == Level::Ok), "{healthy:#?}");
+
+    // A node nobody can reach, whose certificate expires in two hours.
+    let beat = seiji::cluster::Beat {
+        id: "ghost".into(),
+        advertise: vec!["127.0.0.1:1".into()],
+        public_url: String::new(),
+        capabilities: Default::default(),
+        commit: "0123456789abcdef".into(),
+        started_at: 1,
+    };
+    store.heartbeat(&beat).await.unwrap();
+    store.record_cert("ghost", "abc123", seiji::store::now() + 2 * 3600 + 60, seiji::store::now()).await.unwrap();
+    let checks = host::doctor_cluster(&config, store, Duration::ZERO).await.unwrap();
+    let has = |level: Level, text: &str| checks.iter().any(|c| c.level == level && c.text.contains(text));
+    assert!(has(Level::Fail, "peer ghost (active) answers on none of its addresses"), "{checks:#?}");
+    assert!(has(Level::Warn, "node ghost: its newest certificate expires in 2h"), "{checks:#?}");
+    assert!(has(Level::Warn, "version skew"), "{checks:#?}");
+    assert!(has(Level::Ok, "this node control-a: active"), "{checks:#?}");
+
+    // The CLI prints the same and fails.
+    let err = cli(&lc.config_file, &["doctor", "--cluster"]).unwrap_err();
+    assert!(err.contains("cluster check(s) failed"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signer_issues_store_certificates_without_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (control, lc) = init_control(dir.path()).await;
+    let mac = FakeOps::new(dir.path(), &[]);
+    let lm = layout(dir.path(), "mac-b");
+    device_host(&lm);
+    let args = join_args(&lc, &[], "mac-b", format!("localhost:{}", lm.node_api_port));
+    host::join(&*mac, &lm, &args).await.unwrap();
+    let b = node_files_of(&lm);
+    let control_api = Config::load(&lc.config_file).unwrap().node().advertise[0].clone();
+    let store_key = std::fs::read_to_string(lm.cluster_dir.join("store-key.pem")).unwrap();
+    let store_ca = std::fs::read_to_string(lc.cluster_dir.join("store-ca.pem")).unwrap();
+    let renew = RenewRequest { csr_pem: ca::request_for(&store_key, "mac-b").unwrap() };
+
+    // A renewal while the store answers leaves the signer its list of the nodes.
+    Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
+    assert!(lc.cluster_dir.join(join::ADMITTED).exists());
+
+    // The way out of an expired cluster: the command signs from a request, without the store.
+    let csr = dir.path().join("mac-b.csr");
+    std::fs::write(&csr, &renew.csr_pem).unwrap();
+    let printed = cli(&lc.config_file, &["cluster", "store-cert", "mac-b", "--csr", csr.to_str().unwrap()]).unwrap();
+    ca::check_store_cert(&printed, &store_ca, &store_key, "mac-b").unwrap();
+    let short =
+        cli(&lc.config_file, &["cluster", "store-cert", "mac-b", "--csr", csr.to_str().unwrap(), "--days", "2"])
+            .unwrap();
+    assert!(ca::not_after(&short).unwrap() - seiji::store::now() <= 2 * 86400);
+    let err = cli(&lc.config_file, &["cluster", "store-cert", "ghost", "--csr", csr.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("does not know node \"ghost\": give --advertise"), "{err}");
+
+    // With the store down (no Raft quorum), the signer decides from that list.
+    if on_rqlite() {
+        control.stop(Service::Rqlited).await.unwrap();
+        let renewed = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
+        ca::check_store_cert(&renewed.cert_pem, &store_ca, &store_key, "mac-b").unwrap();
+    }
+}
+
+/// On rqlite only: the import needs an `rqlited`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
+    if !on_rqlite() {
+        eprintln!("skipped: the import of `cluster init --role device` needs SEIJI_TEST_STORE=rqlite");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ops = FakeOps::new(dir.path(), &["127.0.0.1"]);
+    let layout = layout(dir.path(), "mac-a");
+    device_host(&layout);
+    // The single host's database: a user and a build of node `local`.
+    let single = seiji::store::Store::open_sqlite(&layout.data_dir.join("seiji.db")).await.unwrap();
+    let (alice, token) = single.add_user("alice", None, QUOTA, 10).await.unwrap();
+    let app = seiji::store::App {
+        id: "a_0123456789ab".into(),
+        user_id: alice.id,
+        filename: "Demo.zip".into(),
+        path: "apps/1/Demo.zip".into(),
+        size: 4,
+        node_id: "local".into(),
+        object_key: None,
+    };
+    single.insert_app(&app).await.unwrap();
+    drop(single);
+
+    let args = InitArgs {
+        role: Role::Device,
+        node_id: Some("mac-a".into()),
+        network: Network::Auto,
+        advertise: vec![],
+        labels: Default::default(),
+        admin: "admin".into(),
+    };
+    host::init(&*ops, &layout, &args).await.unwrap();
+    let said = ops.said();
+    assert!(said.iter().any(|l| l.contains("its leases and builds are node mac-a's")), "{said:#?}");
+    assert!(!said.iter().any(|l| l.starts_with("token (shown once)")), "no new admin: {said:#?}");
+    assert_eq!(ops.calls()[..2], ["stop Daemon", "rqlited"]);
+    let (pool, _) = ops.daemon();
+    assert_eq!(pool.store.user_by_token(&token).await.unwrap().map(|u| u.name).as_deref(), Some("alice"));
+    let builds = pool.store.claim_expired_apps("mac-a", i64::MAX, false).await.unwrap();
+    assert_eq!(builds.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a_0123456789ab"]);
+    assert!(Config::load(&layout.config_file).unwrap().node().enrollment.is_some(), "the device node enrolls");
 }

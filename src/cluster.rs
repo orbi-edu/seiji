@@ -255,7 +255,7 @@ impl Pool {
                 advertise: node.advertise.clone(),
                 public_url: self.config.node_public_url().to_string(),
                 capabilities: self.capabilities(host),
-                commit: crate::COMMIT.unwrap_or("unknown").to_string(),
+                commit: self.commit.clone(),
                 started_at,
             })
             .await
@@ -381,8 +381,9 @@ pub async fn start(pool: &Arc<Pool>, shutdown: CancellationToken) -> Result<()> 
     Ok(())
 }
 
-/// Runs the lost-node job ([`Pool::end_lost_nodes`]) and the sweep of leases that ended elsewhere
-/// ([`Pool::sweep_ended`]) every 15 s until `shutdown`, on a node of a cluster.
+/// Runs the lost-node job ([`Pool::end_lost_nodes`]), the sweep of leases that ended elsewhere
+/// ([`Pool::sweep_ended`]) and the rollout job ([`Pool::rollout_job`]) every 15 s until
+/// `shutdown`, on a node of a cluster.
 pub fn spawn_jobs(pool: &Arc<Pool>, shutdown: CancellationToken) {
     if pool.config.cluster.is_none() {
         return;
@@ -398,6 +399,9 @@ pub fn spawn_jobs(pool: &Arc<Pool>, shutdown: CancellationToken) {
                     }
                     if let Err(e) = pool.sweep_ended().await {
                         tracing::warn!("devices of leases that ended elsewhere: {e:#}");
+                    }
+                    if let Err(e) = pool.rollout_job().await {
+                        tracing::warn!("rollout: {e:#}");
                     }
                 }
                 _ = shutdown.cancelled() => return,

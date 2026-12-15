@@ -19,7 +19,7 @@ Read these documents before you change a component:
 |---|---|
 | Any code | [docs/architecture.md](docs/architecture.md), [docs/concepts.md](docs/concepts.md) |
 | Admission, leases, the reaper, billing | [docs/concepts.md](docs/concepts.md) |
-| `src/tenant.rs`, `src/exec.rs`, sudoers, permissions | [docs/security.md](docs/security.md) |
+| `src/tenant.rs`, `src/exec.rs`, `src/host.rs`, sudoers, permissions | [docs/security.md](docs/security.md) |
 | MCP tools or HTTP routes | [docs/mcp.md](docs/mcp.md) |
 | `src/viewer.rs`, `src/viewer/`, `sim/`, `/view/…` routes | [docs/security.md](docs/security.md#the-viewer), [docs/mcp.md](docs/mcp.md#viewer-routes) |
 | `src/ca.rs`, `src/node_api.rs`, `src/join.rs`, `/node/v1/…` routes | [docs/security.md](docs/security.md#the-cluster-ca-and-the-node-api), [docs/security.md](docs/security.md#joining-a-cluster), [docs/design/cluster.md](docs/design/cluster.md) |
@@ -27,7 +27,7 @@ Read these documents before you change a component:
 | `src/forward.rs`, `seiji forward`, `/v1/leases/{lease_id}/forward` | [docs/apps.md](docs/apps.md), [docs/security.md](docs/security.md#tunnels-seiji-forward), [docs/mcp.md](docs/mcp.md#get-v1leaseslease_idforward) |
 | `src/storage.rs`, `src/storage/`, the `storage` config section | [docs/security.md](docs/security.md#builds-and-run-files-in-storage), [docs/architecture.md](docs/architecture.md#builds-and-run-files-in-storage) |
 | `src/release.rs`, `release/`, `.github/workflows/release.yml` | [docs/security.md](docs/security.md#release-signing), [docs/design/cluster.md](docs/design/cluster.md#releases) |
-| `src/updater.rs`, `deploy/dev.seiji.updater.plist`, `deploy/seiji-updater.*` | [docs/security.md](docs/security.md#the-root-updater), [docs/configuration.md](docs/configuration.md#the-updater-config) |
+| `src/updater.rs`, `src/rollout.rs`, `deploy/dev.seiji.updater.plist`, `deploy/seiji-updater.*` | [docs/security.md](docs/security.md#the-root-updater), [docs/configuration.md](docs/configuration.md#the-updater-config), [docs/design/cluster.md](docs/design/cluster.md#the-rollout) |
 | Config keys | [docs/configuration.md](docs/configuration.md) |
 | CLI commands or flags | [docs/cli.md](docs/cli.md) |
 | Install steps, `deploy/`, `Dockerfile` | [docs/install.md](docs/install.md) |
@@ -41,14 +41,15 @@ document in the same commit.
 | Path | Contents |
 |---|---|
 | `build.rs` | Records the git commit the binary is built from (`SEIJI_COMMIT`, `seiji --version`) and the target triple (`SEIJI_TARGET`, the release files `seiji updater` installs). |
-| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`, `ca init`, `token`, `approve`, `remove`), `release`, the root `updater`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
+| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor` (and `--cluster`), `cluster` (`init`, `import`, `nodes`, `status`, `drain`, `undrain`, `models`, `ca init`, `token`, `approve`, `remove`, `update`), `node` (`join`, `leave`), `release`, the root `updater`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
 | `src/config.rs` | `seiji.json`: types, defaults, validation. |
-| `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes, the model catalog, join tokens, the certificates issued to nodes and the deny list of node certificates, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
+| `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes, the model catalog, join tokens, the certificates issued to nodes and the deny list of node certificates, the rollouts of releases, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
-| `src/admin.rs` | The admin operations of `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`, shared by the CLI on the store's host and the `/v1/admin/…` routes that the CLI's `--remote` calls. |
+| `src/admin.rs` | The admin operations of `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`, shared by the CLI on the store's host and the `/v1/admin/…` routes that the CLI's `--remote` calls. |
 | `src/ca.rs` | The cluster CA: `seiji cluster ca init` (offline root, enrollment CA), node key pairs and certificate requests, node certificates, the node id and serial of a peer certificate. Security-critical. |
 | `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header, a server certificate read again when its files change), `/node/v1/ping`, the boot and call routes of a lease's home node, and the client with the address choice. Security-critical. |
-| `src/join.rs` | Joining: the enrollment endpoint of a control node (`POST /node/v1/enroll`, its own server-only TLS listener, a join token), renewal (`POST /node/v1/renew` on the node API, and the hourly check of `seiji serve`), and `join::enroll`, the client that pins the root CA's SHA-256. Security-critical. |
+| `src/join.rs` | Joining: the enrollment endpoint of the node that enrolls (`POST /node/v1/enroll`, its own server-only TLS listener, a join token), renewal (`POST /node/v1/renew` on the node API, and the hourly check of `seiji serve`), and `join::enroll`, the client that pins the root CA's SHA-256. Security-critical. |
+| `src/host.rs` | The root commands of a node: `seiji cluster init`, `seiji node join`, `seiji node leave`, and `seiji doctor --cluster`. The host's side (services, tenant accounts, address discovery, `seiji` children as the daemon account) is behind `HostOps`; `SystemOps` is launchd or systemd. Security-critical. |
 | `src/routing.rs` | Placement of a new lease on a node, and routing of every request on a lease to its home node over the node API. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
@@ -70,7 +71,8 @@ document in the same commit.
 | `src/forward.rs` | `seiji forward`: the tunnel protocol (hello, OPEN, DATA and CLOSE frames), tunnel admission and the server loop on a loopback port, and the client end that dials one local port. |
 | `src/client.rs` | The client commands on a developer's Mac: `login` (token into the keychain), `logout`, `token print`, `update` (brings the CLI and the Tern plugin to the server's commit), and `forward` (picks the lease, runs the tunnel, points the app at it). |
 | `src/release.rs` | Release manifests: the `release-manifest.json` type, its minisign signature check against a pinned public key, and the version checks. |
-| `src/updater.rs` | The root updater `seiji updater`: its root-owned config (`updater.json`), one check (verify, decide, download, atomic install, restart, health, rollback), and the daemon's question socket (`<dataDir>/run/update.sock`). Security-critical. |
+| `src/updater.rs` | The root updater `seiji updater`: its root-owned config (`updater.json`), one check (verify, decide, download, atomic install, restart, health, rollback), and the daemon's question socket (`<dataDir>/run/update.sock`), where the updater asks about a verified release. Security-critical. |
+| `src/rollout.rs` | The rollout of a release over the cluster: the daemon's answer to its updater (the `rollout` row, the turn, the drain) and the rollout job (health, soak, the next turn, the pause of a turn held too long). |
 | `release/` | `signing.pub`, the release public key the binary pins (a placeholder until the operator commits the real one), and `requirements.json`, the `updates_from` and host minimums of the next release. |
 | `tern-plugin/` | The Tern plugin: `plugin.toml`, `host.luau`, `window.luau`, `styles.css`, `lib/*.luau`. |
 | `tests/common/mod.rs`, `tests/common/db.rs`, `tests/common/s3.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`; the S3-compatible server of the storage tests (`SEIJI_TEST_S3_URL`, or `minio` on `PATH`). |
@@ -79,11 +81,12 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `tests/release.rs`, `tests/fixtures/release/` | `seiji release verify` against a manifest signed with throwaway test keys. |
 | `tests/updater.rs` | The root updater against a release server in the test, with keys the test makes, a daemon's question socket and a fake service manager. |
+| `tests/rollout.rs` | The rollout of a release over three nodes in one process with fake updaters: one node at a time, canaries first, no lease ended, the pauses, `seiji cluster update`. |
 | `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`, answers a follower lost, the foreign-key check. |
 | `tests/admin_api.rs` | The admin API of the CLI: each route for an admin and `403` for others, tokens shown once, and the real CLI with `--remote`. |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, placement and routing between nodes, with several nodes in one process. |
 | `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
-| `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off. |
+| `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off; `cluster init`, `node join` (pending until approved), `node leave` and `doctor --cluster` with a fake host (`FakeOps`). |
 | `tests/storage.rs` | Builds and run files in S3 between two nodes: a build installed on a node that did not receive it, a run read through a node that did not run it, retention on any node, files that wait while the bucket is unreachable, the `storage` config checks. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plists and systemd units of the daemon and the root updater. |
@@ -100,7 +103,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test storage` (needs `rqlited` on `PATH`; the storage tests also an S3-compatible server, [docs/testing.md](docs/testing.md#s3-for-the-storage-tests)) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout --test storage` (needs `rqlited` on `PATH`; the storage tests also an S3-compatible server, [docs/testing.md](docs/testing.md#s3-for-the-storage-tests)) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |
@@ -124,7 +127,9 @@ left out. The Linux CI job also runs the root helpers as root (`scripts/ci-linux
 These rules protect the host. A change that breaks one of them is a security bug.
 
 - The daemon never runs as root. Only `seiji exec-as`, `seiji exec-drop`, `seiji kill-as`,
-  `seiji tenant provision` and `seiji updater` run as root.
+  `seiji tenant provision`, `seiji updater` and the root commands of a node (`seiji cluster
+  init`, `seiji node join`, `seiji node leave`) run as root. Those three leave everything that
+  needs the store to `seiji` children as the daemon account ([docs/security.md](docs/security.md#the-root-commands-of-a-node)).
 - The root helpers never read `seiji.json` or any other file that the daemon account can write.
   Everything that decides who a tenant is, is fixed in `src/tenant.rs`: the group
   `TENANT_GROUP` (`seiji-tenants`), uid 501 or higher (1000 on Linux), and not a member of an

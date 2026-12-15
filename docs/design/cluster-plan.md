@@ -58,11 +58,11 @@
 | C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
 | C5 | done | | Schema 5: `revoked_certs`. `src/ca.rs` (`init`, `node_request`, `sign_node`, `peer_identity`), `src/node_api.rs` (`start`, `Client`, `Peer`, `/node/v1/ping`), config `cluster.nodeApi` (`listen`, `caFile`, `certFile`, `keyFile`); see [C5 notes](#c5-cluster-ca-and-the-node-api) |
 | C6a | done | | Control-node side of joining: join tokens, the enrollment endpoint on its own server-only TLS listener, renewal on the node API with hot reload, `cluster token\|approve\|remove`, and `join::enroll` for C6b. Schema 6. See [C6a notes](#c6a-join-tokens-enrollment-renewal-approve-remove) |
-| C6b | not started | | The host side: `cluster init`, `node join`, `node leave`, `doctor --cluster`; builds on `join::enroll` |
+| C6b | done | | `src/host.rs`: `cluster init`, `node join`, `node leave`, `doctor --cluster`, host side behind `HostOps` (`SystemOps` = launchd/systemd); store work as `seiji` children of the daemon account; enrollment allowed on any role; the store's rqlite client reloads after a renewal. Not run on a real host yet. See [C6b notes](#c6b-starting-and-joining-a-host) |
 | C7 | done | | `src/routing.rs`: placement (`Pool::acquire`), `home_of`/`on_peer`; node API `POST /node/v1/leases/{id}/boot` and `…/call` (`LeaseOp`, `LeaseTool`, `Answer`); the home node runs the admission; forward `307`; `dial_order`; see [C7 notes](#c7-placement-and-routing) |
 | C8 | done | | Activity in `LeaseRuntime` (`Pool::record_activity`, `Pool::touch`); `last_activity_at` written at most every 30 s (`ACTIVITY_WRITE_EVERY`) and at release; the idle check takes the later of memory and store; see [C8 notes](#c8-activity-on-the-home-node-split-reaper) |
 | C9 | done | | Schema 7 (retention claims, `apps.node_id`). `Pool::end_lost_nodes`, `sweep_ended`, `fence`, `retention`; `cluster::spawn_jobs`; the heartbeat fences and rejoins; stuck `booting` leases end `boot_failed`; `worker_lost` documented; see [C9 notes](#c9-lost-nodes-and-cluster-jobs-with-no-leader) |
-| C10 | done | | Schema 8 (`apps.object_key`, `runs.object_key`). Top-level `storage` section; `src/storage.rs` (`rusty-s3` signed URLs over `reqwest`, the AWS credentials chain); uploads with a local fallback and `Pool::upload_pending`; any node reads stored builds and runs; retention on any node for stored items. Tested against MinIO; a real bucket at I5. See [C10 notes](#c10-builds-and-evidence-in-s3) |
+| C10 | done | | Schema 9 (`apps.object_key`, `runs.object_key`, after R4's schema 8). Top-level `storage` section; `src/storage.rs` (`rusty-s3` signed URLs over `reqwest`, the AWS credentials chain); uploads with a local fallback and `Pool::upload_pending`; any node reads stored builds and runs; retention on any node for stored items. Tested against MinIO; a real bucket at I5. See [C10 notes](#c10-builds-and-evidence-in-s3) |
 | C11 | done | #58 | `/v1/admin/…` for users (add, remove, quota, disable/enable, token), usage, nodes (list, drain, undrain), models; `--remote` on `seiji user`, `usage`, `cluster nodes\|drain\|undrain\|models`. Join-token endpoints come with C6, rollouts with the updater steps. See [C11 notes](#c11-admin-api-and-a-remote-cli) |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
@@ -72,7 +72,7 @@
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | done | #57 | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
-| R4 | not started | | |
+| R4 | done | | Schema 8: `rollout`. `src/rollout.rs` (`Pool::rollout_turn`, `Pool::rollout_job`); the updater now asks with a `Question` (version, commit, schema, `skipped`); `cluster.updates`; `seiji cluster update status\|approve\|pause\|resume\|abort` (local and `--remote`); see [R4 notes](#r4-cluster-rollout) |
 | I1–I5 | not started | | each needs approval before it runs |
 
 ## Milestones
@@ -130,7 +130,7 @@ redoing a step.
 | Third vote | a control node; it runs anywhere (the first one runs in Kubernetes) | a second control node in another failure domain |
 | Node network | Cloudflare Mesh; Tailscale and LAN are built and tested too | the operator picks Tailscale |
 | Update mode | `approve`: a person starts each rollout | the first releases went through without trouble; then `auto` |
-| Canary | the node with the fewest users | the cluster grows |
+| Canary | the node with the fewest active leases when the rollout starts (`cluster.updates.canary` empty) | the cluster grows |
 | Isolation on Linux | `shared` first | a second team uses Android |
 | Builds and evidence | in S3 with a `storage` section (C10); on the node's disk without it | the bucket exists (I5): add `storage` to every node |
 | Versions | one version for the binary, the plugin and the release tag (`vX.Y.Z`) | never |
@@ -566,6 +566,97 @@ milestone graph, C6 is done when both are.
 - **Tests:** init then join in one process (services and accounts behind a test seam).
 - **Done:** the suite passes, plus the new tests; [security.md](../security.md) reviews the new
   root commands; [cli.md](../cli.md) documents them.
+- **Notes:**
+  - `src/host.rs`: `init(ops, layout, InitArgs)`, `join(ops, layout, JoinArgs)`, `leave(ops, layout,
+    LeaveArgs)`, `doctor_cluster(config, store, wait) -> Vec<Check>`. `Layout` (paths and ports;
+    `Layout::for_config(seiji.json)`: `<config dir>/cluster` for the node's TLS files,
+    `<config dir>/ca` for the CA of `init`, ports 4781/4782/4001/4002) and `RqlitePlan`
+    (`args()`, `store_section()`) are plain data; `HostOps` is the seam: `say`, `discover`,
+    `daemon_owner`, `start_rqlited`, `start_daemon`, `stop(Service)`, `provision`, `as_daemon`.
+    `tests/join.rs` `FakeOps` runs the daemon in-process (`common::start_node`, now `pub`) and a
+    real `rqlited` with `plan.args()` under `SEIJI_TEST_STORE=rqlite`; CI's rqlite pass gained
+    `--test join`.
+  - Privilege split: root never opens the store. `user add` (first admin), `cluster import`
+    (`init --role device` on a host with `seiji.db`), `cluster remove` (`leave`) and `doctor
+    --cluster --wait 120` run as `seiji` children (`SystemOps::as_daemon`: uid/gid of `seiji`, no
+    supplementary groups, env cleared). Root reads only `seiji.json` (as `tenant provision`) and
+    the files it just wrote into `cluster/` while that is still root's; `cluster/` goes to
+    `seiji` after the admission. The config's directory must be root-owned and not g/o-writable.
+  - Decided against the plan's text: `cluster init` does not write `node_certs` itself; the node
+    that holds the enrollment CA records its own certificate at the start of `join::start`
+    (`Store::record_cert`, idempotent), so a K2 container start with CAs from secrets gets it
+    too. Enrollment is no longer limited to `control` nodes (`cluster init --role device` starts
+    a cluster that enrolls on that device node; [security.md](../security.md#which-nodes-hold-the-enrollment-ca)
+    has the trade-off). Leaving goes through the store (`seiji cluster remove` as the daemon), not
+    a new node API route.
+  - rqlited: `-node-id <node id> -fk`, HTTP and Raft bound on `Layout::bind` (`0.0.0.0`) and
+    advertised on the first `advertise` host, the *store* certificate for both HTTP and
+    node-to-node with `-http-verify-client -node-verify-client`, trusting only the store CA,
+    `-join` the admission's `raft_join`, `-raft-non-voter` for a replica, data
+    `<dataDir>/rqlite`. The store URL is `https://<first advertise host>:4001` (a loopback URL
+    would not match the certificate, and `hosts_free` forbids loopback names on two nodes).
+    rqlite ≥ 8.37 reloads its certificates; `Store::reload_identity` rebuilds Seiji's client
+    after a store renewal. The daemon unit's `ReadWritePaths=` is written from the layout
+    (`<config dir>/cluster` and `dataDir`; `deploy/seiji.service` keeps
+    `-/usr/local/etc/seiji/cluster` for a unit installed by hand).
+  - Store trust (security review of #63): the store CA (`ca::STORE_CERT`, made by `ca::init`) is
+    a root of its own, not under the cluster root, so a node certificate (a pending node's, a
+    stolen token's) opens no `rqlited` and a store certificate opens no node API. Store
+    certificates (`ca::sign_store`, `ca::STORE_DAYS` = 7, renewed when fewer than
+    `ca::STORE_RENEW_DAYS` = 4 are left) are signed for the node's store key
+    (`store-key.pem`, made by `join::enroll`, kept across renewals; `ca::request_for`) only for
+    an `active`/`draining` node: in an `active` enrollment answer, in `POST /node/v1/admission`
+    (now POST, body `AdmissionRequest { store_csr_pem }`), and at `POST /node/v1/store-cert`
+    (handler checks the state each time; `lost` may renew, to rejoin). `cluster.enrollment`
+    gained the required `storeCaCertFile`/`storeCaKeyFile`. `join::renew_store_if_due` runs in
+    the hourly renewal and in `serve` before `Store::open`, from the store's active or draining
+    signers or, when the store is unreachable or names none, from `enrollers.json` beside
+    `store.certFile`; it refuses a certificate that does not chain to `store.caFile`, is not for
+    `store.keyFile` or names another node (`ca::check_store_cert`, also at `node join`).
+  - Re-review (no deadlock after a long outage): a signer writes every node's id, state and
+    addresses to `admitted.json` beside its store CA at each store read (hourly, and at each
+    `store-cert` request) and decides from it when the store does not answer, so a cluster whose
+    certificates expired comes back on its own. `seiji cluster store-cert <node> (--csr|--key)
+    [--days] [--advertise] [--out]` (`join::offline_store_cert`) signs one by hand, without the
+    store, on the host with the store CA (troubleshooting.md "Every store certificate
+    expired"). Removal cuts off a cooperating node; a compromised one keeps the store until its
+    certificate expires and can undo its removal: security.md says to block 4001/4002 first and
+    lists a store CA rotation as a manual runbook (Known limits). Not built: CA rotation, a
+    deny list in `rqlited`.
+  - Also from that review: `node join` checks `raft_join` (`host:port`, `ca::valid_host`), the
+    users (valid names, `os_user` = this host's `os_user_for`, at most 10000), and the store
+    certificate, before it starts anything (after the enrollment, so a refusal prints the
+    `cluster remove` + `node leave` cleanup); service files refuse control characters;
+    `as_daemon` children run in their own session (`setsid`, no terminal); `join::read_token`
+    opens the file with `O_NOFOLLOW`, checks the handle (regular, owner root, this account or
+    `SUDO_UID`, no group/other bits) and reads from it.
+  - `GET /node/v1/ping` gained `time` (serde default 0) for clock skew; `doctor --cluster` also
+    compares `SELECT unixepoch()`; version skew reads `nodes.commit_sha`; certificate expiry reads
+    the node's own file and `Store::cert_expiries()` (newest non-revoked `node_certs` per node).
+  - Not verified on a real host: launchd/systemd install, `bootout`/`bootstrap`, the root-owned
+    files, the uid drop of `as_daemon`, `tailscale ip`/MagicDNS, the WARP interface match
+    (`100.96.0.0/12` on `CloudflareWARP` or a `utun`), the LAN route trick, and the systemd
+    quoting of `ExecStart`/`ReadWritePaths`. Run `sudo seiji cluster init` and `node join` on a test
+    Mac and a test Linux host (I1–I3) before production.
+  - **R4:** the services are `dev.seiji.daemon`/`dev.seiji.rqlited` and `seiji.service`/
+    `seiji-rqlited.service`; the updater restarts only the daemon. A release that needs a newer
+    `rqlited` must say so in `requirements.json` (not checked yet). `doctor --cluster`'s version
+    line is the place to show a rollout's skew.
+  - **K2:** reuse `host::init` with a container `HostOps` (no services: `rqlited` and `seiji serve`
+    are the pod's processes; CA files from secrets instead of `ca::init`). The first-start record
+    of the own certificate already happens in `join::start`. `Layout::bind` and the ports are
+    fields, not flags.
+  - **I1–I4:** install `rqlited` root-owned at `/usr/local/bin/rqlited` (or `--rqlited`), keep
+    `/usr/local/etc/seiji` root-owned `755`, open 4781/4001/4002 between nodes and 4782 on the
+    enrolling node. A join that fails after enrolling prints the `cluster remove` + `node leave`
+    cleanup. `node join` provisions tenants only for the users at join time; a user added later
+    needs `seiji tenant provision` on each node. Cut-over (I4): `cluster init --role device` on
+    today's Mac imports its `seiji.db` (the daemon stops first), or `init --role control` on the
+    control node plus `cluster import` by hand. `init` writes the `cluster` section before it runs
+    the import, so C9's import gives the `local` leases and builds to the new node id.
+  - With C9: `doctor --cluster` fails on its own node when it is `lost` or `removed`; `seiji
+    cluster status` counts `lost`. `node leave` of a `lost` node needs no `--force`: the other
+    nodes end its leases as `worker_lost`, then `cluster remove` goes through.
 
 ### C7. Placement and routing
 
@@ -767,7 +858,7 @@ milestone graph, C6 is done when both are.
     and move `heartbeat_at` back; the harness is unchanged (it starts the heartbeat, not
     `spawn_jobs`; tests call the jobs).
   - Open: a release whose store read fails after it took the runtime leaves the device until a
-    restart (as before); `seiji cluster status` does not count `lost` nodes yet.
+    restart (as before). (C6b: `seiji cluster status` now counts `lost` nodes.)
 
 ### C10. Builds and evidence in S3
 
@@ -790,7 +881,7 @@ milestone graph, C6 is done when both are.
     most 5 GiB (one `PUT`; no multipart). Credentials: env, shared files (static keys or
     `credential_process`), container (ECS, EKS Pod Identity), IMDSv2; not web identity or SSO.
     `Storage::with_keys` is the seam for tests; `Pool.storage` is `pub` so the harness sets it.
-  - Schema 8 (`MIGRATIONS[7]`): `apps.object_key` (the key) and `runs.object_key` (the key prefix,
+  - Schema 9 (`MIGRATIONS[8]`, after R4's `rollout`): `apps.object_key` (the key) and `runs.object_key` (the key prefix,
     ending in `/`). `App` gained `node_id` and `object_key`, `RunRow` `object_key`;
     `insert_app(&app)` takes the node from the row; `finish_run(…, object_key)`. New:
     `pending_apps`, `pending_runs`, `set_app_object_key`, `set_run_object_key`;
@@ -1133,6 +1224,65 @@ milestone graph, C6 is done when both are.
   two at once, with no lease ended; a failing canary pauses it; a node that dies on its turn
   pauses it.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - Changed from the design: **the root updater finds the release, not the daemon.** It
+    already fetches and verifies every 15 minutes, so the daemon needs no manifest URL, key or
+    channel. The socket now carries a question: the updater writes one JSON line,
+    `updater::Question { version, commit, schema, skipped, outside_window }` from the verified
+    manifest, then reads `Answer { active_leases, draining, may_restart, wait }`.
+    `updater::ask(socket, &question)`; `updater::answer(pool, &question)` is the seam the tests
+    call. A skip (channel, `updates_from`, failed marker, host requirements) is told too
+    (`skipped: Some(why)`), and pauses a running rollout at that node's place
+    (`Store::skip_turn`). Outside `windowHours` the updater asks with `outside_window: true` and
+    ignores the answer; the daemon only refreshes `asked_at` (`Store::keep_turn`) and never says
+    Restart. security.md has the new protocol. The first R4 release is rolled out by pre-R4
+    updaters, which ask nothing.
+  - Policy: `cluster.updates` (`mode` `approve`|`auto`, `canary`, `soakMinutes` 30,
+    `drainMaxMinutes` 60, `healthSeconds` 300) in `seiji.json`, not a `settings` table yet. The
+    inserting node writes `soak_seconds`, `drain_seconds`, `health_seconds` and `canaries` into
+    the row, so every node follows one policy. The window stays `windowHours` of `updater.json`.
+  - Schema 8 (`MIGRATIONS[7]`): `rollout` with `commit_sha`, `canaries`, the three durations,
+    `drained`, `asked_at`, `restart_at`, `healthy_at`, `created_at` beyond the design's columns
+    (cluster.md has the table). JSON1 (`json_extract`, `json_insert '$[#]'`, `json_each`,
+    `json_array_length`) runs on both backends. `tests/store.rs` now drops `rollout` for the
+    "newest migration" test: a later migration moves it again.
+  - Store writes (all conditional, all `execute_idempotent`): `insert_rollout` (schema range and
+    "no other unfinished row" in the `WHERE`), `join_rollout` (appends a late node; `done` runs
+    again), `take_turn` (refresh or take, at the position, only while no row has `current`, and
+    drain, in one transaction), `restart_turn` (no active lease, in SQL; sets `restart_at` at
+    every yes), `keep_turn`, `turn_healthy` (the node's heartbeat has `commit_sha`; `again` resets
+    `healthy_at` for a new process; undrain only `healthSeconds` after `healthy_at`), `pass_turn`
+    (`healthSeconds` after `healthy_at`, plus the soak for a canary, which must be `active` with
+    a fresh heartbeat on the release), `release_turn` and `fail_turn` (`end_turn`),
+    `pass_position`, `skip_removed`, `pause_held_turns`, `set_rollout_state` (admin).
+  - Decisions: the drain timeout lets the turn wait (cluster.md): a node keeps its turn and
+    drains while its updater asks (`asked_at`, also outside the window); only `drainMaxMinutes +
+    healthSeconds` without an ask clears and pauses it. `healthSeconds` counts from the last
+    `restart_at` (the updater's second ask, right before its restart). A restart that does not
+    come back healthy in time pauses the rollout but keeps `current` and the drain until the
+    node heartbeats again on either commit (or is removed): its rollback may be under way, and
+    the one-turn guard stays. A next node that has not taken its turn for `drainMaxMinutes +
+    healthSeconds` (`max(since, asked_at)`) pauses it, naming the node and its state: a `lost`
+    node is paused for, not skipped, so it gets the release when it is back. A node back on the
+    old commit is detected by the daemon: `current = me`, `restart_at` set, another commit, and
+    this process never took the turn nor found itself healthy (`Pool::rollout_held`, in
+    memory), also during a canary's soak. A restart during the drain (before `restart_at`) keeps
+    the turn. Pause and abort do not clear a turn whose restart is under way. The default canary
+    is the first `active` node. One unfinished rollout at a time: a newer release (semver, in
+    Rust from a read; the SQL guard keeps it to one row) waits; publishing one mid-rollout stalls
+    the older rollout until it pauses, and only an abort lets the newer one start (then three
+    versions can run until it is done).
+  - `Pool::commit` replaces `crate::COMMIT` in the heartbeat; `Pool::with_commit` is the test
+    seam. The harness's `Node` has `stop`; `Nodes::stop(i)` and `Nodes::restart(i, commit)`.
+    `tests/rollout.rs` runs nodes with `"nodeApi": null` (a restart rebinds no port) and calls
+    `rollout_job` itself; CI's rqlite pass runs `--test rollout`.
+  - Not built: the design's fuller health self-check (preferences table, `axe`, `seiji-sim`,
+    peers, S3, a doctor boot); health is the heartbeat with the release's commit. The 30 s
+    question: the updater still runs every 15 minutes, so a rollout of N nodes takes at least N
+    updater runs. rqlite voters' own updates (design, Releases) are not coordinated. A release
+    on another channel than some nodes' pauses at those nodes: keep one channel per cluster.
+  - **K2/C6b:** a node's `cluster.updates` should be the same on every node; `node join` can
+    copy the control node's. **C10/S3, later migrations:** renumber after schema 8 as usual.
 
 ## Infrastructure
 
