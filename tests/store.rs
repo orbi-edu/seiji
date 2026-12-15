@@ -1,10 +1,18 @@
 //! The store's single-request writes, straight against `Store` with no `Pool` lock: admission,
-//! ending a lease, removing a user and the schema migrations.
+//! ending a lease, removing a user and the schema migrations, on SQLite and on rqlite. Then what
+//! only rqlite has: a three-node cluster that loses voters, mutual TLS, and the import of a
+//! single host's SQLite file.
+
+mod common;
 
 use std::path::Path;
+use std::time::Duration;
 
-use seiji::config::{Platform, Quota};
-use seiji::store::{Lease, LeaseStatus, Store, parse_month};
+use serde_json::json;
+
+use common::db::{Rqlited, TestDb, Tls, rqlite_available};
+use seiji::config::{Platform, Quota, StoreKind};
+use seiji::store::{Lease, LeaseStatus, RunRow, Store, parse_month};
 
 const QUOTA: Quota = Quota {
     monthly_minutes: 60,
@@ -42,12 +50,54 @@ async fn user(store: &Store, name: &str, quota: Quota) -> i64 {
     store.add_user(name, None, quota, 10).await.unwrap().0.id
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_admissions_for_the_last_slot_give_one_lease() {
+#[derive(Clone, Copy)]
+enum Backend {
+    Sqlite,
+    Rqlite,
+}
+
+/// A new, empty database on `backend`, and the directory that holds a SQLite file.
+async fn fresh(backend: Backend) -> (tempfile::TempDir, TestDb) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("seiji.db");
-    // Two stores on one file: two connections, as two processes would have.
-    let (a, b) = (Store::open(&path).await.unwrap(), Store::open(&path).await.unwrap());
+    let db = match backend {
+        Backend::Sqlite => TestDb::Sqlite(dir.path().join("seiji.db")),
+        Backend::Rqlite => TestDb::rqlite().await,
+    };
+    (dir, db)
+}
+
+/// Runs each test as `<name>::sqlite` and `<name>::rqlite`; the second only when `rqlited` is on
+/// `PATH`.
+macro_rules! on_both_backends {
+    ($($name:ident),* $(,)?) => {$(
+        mod $name {
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn sqlite() {
+                super::$name(super::Backend::Sqlite).await
+            }
+
+            #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+            async fn rqlite() {
+                if crate::rqlite_available() {
+                    super::$name(super::Backend::Rqlite).await
+                }
+            }
+        }
+    )*};
+}
+
+on_both_backends!(
+    two_admissions_for_the_last_slot_give_one_lease,
+    admission_refusals_say_why,
+    a_lease_ends_once,
+    a_user_with_an_active_lease_is_not_removed,
+    databases_from_before_schema_versions_open_and_migrate_once,
+);
+
+async fn two_admissions_for_the_last_slot_give_one_lease(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    // Two stores on one database: two connections, as two processes or two nodes would have.
+    let (a, b) = (db.open().await, db.open().await);
     let alice = user(&a, "alice", QUOTA).await;
     let bob = user(&a, "bob", QUOTA).await;
     let t = mid_month();
@@ -70,10 +120,9 @@ async fn two_admissions_for_the_last_slot_give_one_lease() {
     }
 }
 
-#[tokio::test]
-async fn admission_refusals_say_why() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("seiji.db")).await.unwrap();
+async fn admission_refusals_say_why(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    let store = db.open().await;
     let t = mid_month();
 
     // Budget: 2 of 1 device-minutes used this month.
@@ -127,10 +176,9 @@ async fn admission_refusals_say_why() {
     }
 }
 
-#[tokio::test]
-async fn a_lease_ends_once() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("seiji.db")).await.unwrap();
+async fn a_lease_ends_once(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    let store = db.open().await;
     let t = mid_month();
     let alice = user(&store, "alice", QUOTA).await;
     store.admit(&lease("l_1", alice, Platform::Ios, 1, t), 1).await.unwrap();
@@ -141,10 +189,9 @@ async fn a_lease_ends_once() {
     assert!(!store.end_lease("l_missing", "released", t, true).await.unwrap());
 }
 
-#[tokio::test]
-async fn a_user_with_an_active_lease_is_not_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("seiji.db")).await.unwrap();
+async fn a_user_with_an_active_lease_is_not_removed(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    let store = db.open().await;
     let t = mid_month();
     let alice = user(&store, "alice", QUOTA).await;
     store.admit(&lease("l_1", alice, Platform::Ios, 1, t), 1).await.unwrap();
@@ -176,41 +223,245 @@ const USERS_LAST: &str = "CREATE TABLE users (
   max_lease_minutes INTEGER NOT NULL, idle_minutes INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, max_builds INTEGER)";
 
-fn schema_version(path: &Path) -> i64 {
-    let conn = rusqlite::Connection::open(path).unwrap();
-    conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0)).unwrap()
+async fn schema_version(db: &TestDb) -> i64 {
+    db.query_i64("SELECT value FROM meta WHERE key = 'schema_version'", json!([])).await
 }
 
-#[tokio::test]
-async fn databases_from_before_schema_versions_open_and_migrate_once() {
+async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Backend) {
     for users in [USERS_FIRST, USERS_LAST] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("seiji.db");
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(&format!("{users}; {LEASES_V0};")).unwrap();
-            conn.execute(
-                "INSERT INTO users (name, token_hash, monthly_minutes, max_concurrent, max_lease_minutes, idle_minutes, created_at)
-                 VALUES ('legacy', 'h', 1200, 2, 120, 15, 1000000)",
-                [],
-            )
-            .unwrap();
-        }
+        let (_dir, db) = fresh(backend).await;
+        db.exec_batch(&format!("{users}; {LEASES_V0};")).await;
+        db.exec(
+            "INSERT INTO users (name, token_hash, monthly_minutes, max_concurrent, max_lease_minutes, idle_minutes, created_at)
+             VALUES ('legacy', 'h', 1200, 2, 120, 15, 1000000)",
+            json!([]),
+        )
+        .await;
         // Open three times; the second and third open find nothing to do.
         for _ in 0..3 {
-            let store = Store::open(&path).await.unwrap();
+            let store = db.open().await;
             let legacy = store.user_by_name("legacy").await.unwrap().unwrap();
             assert_eq!((legacy.quota.monthly_minutes, legacy.quota.monthly_unlimited), (1200, false));
             assert_eq!(legacy.quota.max_builds, None);
-            assert_eq!(schema_version(&path), 3);
+            assert_eq!(schema_version(&db).await, 3);
         }
     }
 
     // Two processes that create a database at once both open it.
+    let (_dir, db) = fresh(backend).await;
+    tokio::join!(db.open(), db.open());
+    assert_eq!(schema_version(&db).await, 3);
+}
+
+#[test]
+fn config_checks_the_store_section() {
+    let dir = Path::new("/etc/seiji");
+    let parse = |store: serde_json::Value| {
+        let config = json!({
+            "seats": 1,
+            "capacity": { "ios": 0, "android": 0 },
+            "defaultQuota": QUOTA,
+            "isolation": { "mode": "shared" },
+            "store": store,
+        });
+        seiji::config::Config::parse(&config.to_string(), dir).map_err(|e| format!("{e:#}"))
+    };
+    let sqlite = parse(json!({})).unwrap();
+    assert_eq!((sqlite.store.kind, sqlite.db_path()), (StoreKind::Sqlite, dir.join("./data/seiji.db")));
+    let rqlite = parse(json!({
+        "kind": "rqlite", "url": "https://127.0.0.1:4001",
+        "caFile": "cluster/ca.pem", "certFile": "/abs/node.pem", "keyFile": "cluster/node-key.pem"
+    }))
+    .unwrap();
+    assert_eq!(rqlite.store.ca_file.unwrap(), dir.join("cluster/ca.pem"));
+    assert_eq!(rqlite.store.cert_file.unwrap(), Path::new("/abs/node.pem"));
+
+    for (store, err) in [
+        (json!({ "kind": "rqlite" }), r#"store.url is required when store.kind is "rqlite""#),
+        (json!({ "kind": "rqlite", "url": "127.0.0.1:4001" }), "store.url must start with https:// or http://"),
+        (
+            json!({ "url": "http://127.0.0.1:4001" }),
+            r#"store.url, caFile, certFile and keyFile are only for store.kind "rqlite""#,
+        ),
+        (
+            json!({ "kind": "rqlite", "url": "http://127.0.0.1:4001", "caFile": "ca.pem" }),
+            "store.caFile, certFile and keyFile need an https:// store.url",
+        ),
+        (
+            json!({ "kind": "rqlite", "url": "https://127.0.0.1:4001", "certFile": "node.pem" }),
+            "store.certFile and store.keyFile must be set together",
+        ),
+    ] {
+        assert_eq!(parse(store).unwrap_err(), err);
+    }
+    let unknown = parse(json!({ "kind": "rqlite", "url": "https://127.0.0.1:4001", "token": "x" })).unwrap_err();
+    assert!(unknown.contains("unknown field `token`"), "{unknown}");
+}
+
+// ---- rqlite only ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rqlite_keeps_writing_with_one_voter_down_and_stops_with_two() {
+    if !rqlite_available() {
+        return;
+    }
+    let mut n1 = Rqlited::start("n1", None).await;
+    let n2 = Rqlited::start("n2", Some(&n1.raft)).await;
+    let mut n3 = Rqlited::start("n3", Some(&n1.raft)).await;
+    // Seiji talks to n2. n1 started the cluster, so it leads.
+    let store = Store::open_rqlite(&n2.store_config()).await.unwrap();
+    let store = &store;
+    let add = |name: String| async move { store.add_user(&name, None, QUOTA, 100).await.map(|(u, _)| u.name) };
+    add("before".into()).await.unwrap();
+
+    // The leader dies. Writes fail only until the other two elect a new one.
+    n1.kill();
+    let mut attempt = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while let Err(e) = add(format!("during{attempt}")).await {
+        assert!(std::time::Instant::now() < deadline, "no write went through after the leader died: {e:#}");
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for i in 0..5 {
+        add(format!("after{i}")).await.expect("a write with two of three voters up");
+    }
+    let names: Vec<String> = store.users().await.unwrap().into_iter().map(|u| u.name).collect();
+    assert!(["before", "after0", "after4"].iter().all(|n| names.iter().any(|m| m == n)), "{names:?}");
+
+    // Without a quorum no write goes through.
+    n3.kill();
+    let lost = tokio::time::timeout(Duration::from_secs(60), add("lost".into())).await.expect("the write hangs");
+    assert!(lost.is_err(), "a write went through with one of three voters up");
+}
+
+fn openssl(dir: &Path, args: &[&str]) -> bool {
+    let out = std::process::Command::new("openssl").args(args).current_dir(dir).output();
+    out.is_ok_and(|o| o.status.success())
+}
+
+/// A CA, and a server and a client certificate that it signed, made with `openssl` in `dir`.
+fn certificates(dir: &Path) -> Option<Tls> {
+    const EC: &[&str] = &["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"];
+    let ca = [
+        &["req", "-x509", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=seiji test CA"][..],
+        &["-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign"],
+        EC,
+    ]
+    .concat();
+    if !openssl(dir, &ca) {
+        return None;
+    }
+    for (name, usage) in [("server", "serverAuth"), ("client", "clientAuth")] {
+        let (key, csr, pem, ext, subject) = (
+            format!("{name}.key"),
+            format!("{name}.csr"),
+            format!("{name}.pem"),
+            format!("{name}.ext"),
+            format!("/CN={name}"),
+        );
+        let extensions = format!("subjectAltName=IP:127.0.0.1\nextendedKeyUsage={usage}\nbasicConstraints=CA:FALSE\n");
+        std::fs::write(dir.join(&ext), extensions).unwrap();
+        let request = [&["req", "-keyout", &key, "-out", &csr, "-subj", &subject][..], EC].concat();
+        let sign = ["x509", "-req", "-in", &csr, "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial"];
+        let sign = [&sign[..], &["-days", "2", "-out", &pem, "-extfile", &ext]].concat();
+        if !(openssl(dir, &request) && openssl(dir, &sign)) {
+            return None;
+        }
+    }
+    let file = |name: &str| dir.join(name);
+    Some(Tls {
+        ca: file("ca.pem"),
+        server_cert: file("server.pem"),
+        server_key: file("server.key"),
+        client_cert: file("client.pem"),
+        client_key: file("client.key"),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rqlite_over_mutual_tls_needs_the_client_certificate() {
+    if !rqlite_available() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("seiji.db");
-    let (a, b) = tokio::join!(Store::open(&path), Store::open(&path));
-    a.unwrap();
-    b.unwrap();
-    assert_eq!(schema_version(&path), 3);
+    let Some(tls) = certificates(dir.path()) else {
+        eprintln!("skipped: openssl could not make the test certificates");
+        return;
+    };
+    let node = Rqlited::start_with("n1", None, Some(tls)).await;
+    let cfg = node.store_config();
+    let store = Store::open_rqlite(&cfg).await.unwrap();
+    let alice = user(&store, "alice", QUOTA).await;
+    assert_eq!(store.user_by_id(alice).await.unwrap().unwrap().name, "alice");
+
+    let anonymous = seiji::config::Store { cert_file: None, key_file: None, ..cfg };
+    let refused = Store::open_rqlite(&anonymous).await.err().expect("rqlite let a client in without a certificate");
+    assert!(format!("{refused:#}").contains("reaching rqlite at https://"), "{refused:#}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sqlite_database_imports_into_an_empty_rqlite_once() {
+    if !rqlite_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("seiji.db");
+    let t = mid_month();
+    // The single host's store stays open, so some of its writes are still in the WAL.
+    let sqlite = Store::open_sqlite(&file).await.unwrap();
+    let (alice, token) = sqlite.add_user("alice", None, QUOTA, 10).await.unwrap();
+    sqlite.admit(&lease("l_done", alice.id, Platform::Ios, 1, t), 10).await.unwrap();
+    assert!(sqlite.end_lease("l_done", "released", t + 120, true).await.unwrap());
+    sqlite.admit(&lease("l_held", alice.id, Platform::Android, 2, t + 200), 10).await.unwrap();
+    let run = RunRow {
+        id: "r_1".into(),
+        user_id: alice.id,
+        lease_id: "l_done".into(),
+        kind: "actions".into(),
+        name: Some("login".into()),
+        tags: vec!["smoke".into()],
+        status: "running".into(),
+        started_at: t,
+        ended_at: None,
+        bytes: 0,
+        summary: None,
+    };
+    sqlite.insert_run(&run).await.unwrap();
+    sqlite.finish_run("r_1", "passed", t + 60, 1234, "2 steps passed").await.unwrap();
+
+    let node = Rqlited::start("n1", None).await;
+    let config = dir.path().join("seiji.json");
+    let store_section = json!({ "kind": "rqlite", "url": node.url() });
+    let body = json!({
+        "seats": 1,
+        "capacity": { "ios": 1, "android": 1 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "store": store_section,
+    });
+    std::fs::write(&config, body.to_string()).unwrap();
+    let import = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"));
+        cmd.args(["cluster", "import"]).arg(&file).arg("-c").arg(&config).output().unwrap()
+    };
+    let out = import();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(": 1 users"), "{}", String::from_utf8_lossy(&out.stdout));
+
+    let store = Store::open_rqlite(&node.store_config()).await.unwrap();
+    assert_eq!(store.user_by_token(&token).await.unwrap().map(|u| u.id), Some(alice.id));
+    let (from, to) = seiji::store::month_window(t);
+    assert_eq!(store.used_seconds(alice.id, from, to, t + 300).await.unwrap(), 120 + 100);
+    let active: Vec<String> = store.active_leases().await.unwrap().into_iter().map(|l| l.id).collect();
+    assert_eq!(active, ["l_held"]);
+    let run = store.run("r_1", alice.id).await.unwrap().unwrap();
+    assert_eq!((run.status.as_str(), run.bytes, run.tags), ("passed", 1234, vec!["smoke".to_string()]));
+
+    // rqlite is in use now: a second import refuses and changes nothing.
+    let again = import();
+    assert!(!again.status.success());
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(err.contains("is not empty") && err.contains("import only into an empty rqlite"), "{err}");
+    assert_eq!(store.users().await.unwrap().len(), 1);
 }

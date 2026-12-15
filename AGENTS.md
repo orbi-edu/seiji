@@ -37,9 +37,9 @@ document in the same commit.
 | Path | Contents |
 |---|---|
 | `build.rs` | Records the git commit the binary is built from (`SEIJI_COMMIT`, `seiji --version`). |
-| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
+| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, `cluster import`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
 | `src/config.rs` | `seiji.json`: types, defaults, validation. |
-| `src/store.rs` | SQLite: users, leases (the usage ledger), builds, runs. Month windows and token hashing. |
+| `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
 | `src/actions.rs` | The `run_actions` step model: `Action`, `Selector`, validation, execution, `render_tree`, redaction. |
@@ -59,11 +59,11 @@ document in the same commit.
 | `src/forward.rs` | `seiji forward`: the tunnel protocol (hello, OPEN, DATA and CLOSE frames), tunnel admission and the server loop on a loopback port, and the client end that dials one local port. |
 | `src/client.rs` | The client commands on a developer's Mac: `login` (token into the keychain), `logout`, `token print`, `update` (brings the CLI and the Tern plugin to the server's commit), and `forward` (picks the lease, runs the tunnel, points the app at it). |
 | `tern-plugin/` | The Tern plugin: `plugin.toml`, `host.luau`, `window.luau`, `styles.css`, `lib/*.luau`. |
-| `tests/common/mod.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`. |
+| `tests/common/mod.rs`, `tests/common/db.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`; the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`. |
 | `tests/e2e.rs`, `tests/runs.rs` | End-to-end tests: leases and billing; recorded runs and evidence. |
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
-| `tests/store.rs` | The store's single-request writes against `Store` directly: admission races and refusals, `end_lease`, `remove_user`, migrations. |
+| `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist, systemd unit. |
 | `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). |
@@ -79,6 +79,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs` (needs `rqlited` on `PATH`) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |

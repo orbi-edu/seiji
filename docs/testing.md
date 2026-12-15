@@ -15,7 +15,7 @@ This document tells you how to run the checks, what the tests in `tests/` and th
 
 ## Run the checks
 
-You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android path only: the simulators' preferences table (`src/simprefs.rs`) is left out. The tests need no simulator, no Xcode, no AXe, no Maestro and no network. They use `ditto` on macOS, which every Mac has, or `zip` on Linux to build `evidence.zip`. `tests/tern.rs` also needs `tern` on `PATH`; without it, the test prints `skipped: tern is not on PATH` and passes.
+You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android path only: the simulators' preferences table (`src/simprefs.rs`) is left out. The tests need no simulator, no Xcode, no AXe, no Maestro and no network. They use `ditto` on macOS, which every Mac has, or `zip` on Linux to build `evidence.zip`. `tests/tern.rs` also needs `tern` on `PATH`; without it, the test prints `skipped: tern is not on PATH` and passes. The rqlite tests in `tests/store.rs` need `rqlited` (10.x) on `PATH`; without it, each prints `skipped on rqlite: rqlited is not on PATH` and passes. The mutual TLS test also needs `openssl` to make its certificates.
 
 1. Run all tests:
 
@@ -53,17 +53,24 @@ You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android
    cargo fmt --check
    ```
 
-CI (`.github/workflows/ci.yml`) runs on `macos-15` and `ubuntu-latest` with `RUSTFLAGS=-D warnings`. Both run `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`. The Linux job then runs `sudo scripts/ci-linux-root.sh target/debug/seiji`, the root test of the Linux root helpers: it installs the binary and the sudoers rule, creates the daemon account and a tenant with `seiji tenant provision`, runs `/usr/bin/id`, `env` and `pwd` through `sudo -u seiji sudo -n seiji exec-as`, and checks the uid, the groups, the pidfile, the environment and the working directory. It checks that `kill-as` stops the tenant's process and cannot reach another tenant's, and that unknown, outside, system and admin accounts (`sudo`, `adm`, `wheel`, root group) are refused. It changes the machine, so run it only on a throwaway one, such as a container.
+7. Run the rqlite pass: the store, end-to-end, admin and runs tests with the store on rqlite. Each test starts its own `rqlited` (with `-fk`, on free ports, in a temp dir) and stops it at the end. It fails, instead of skipping, when `rqlited` is not on `PATH`:
+
+   ```sh
+   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs
+   ```
+
+CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` and on `ubuntu-latest`. Both run `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`. The Linux job installs `rqlited` 10.10.2 first (pinned, with its SHA-256 checked), so its `cargo test` runs the rqlite tests of `tests/store.rs` too, and then it runs the rqlite pass. Then it runs `sudo scripts/ci-linux-root.sh target/debug/seiji`, the root test of the Linux root helpers: it installs the binary and the sudoers rule, creates the daemon account and a tenant with `seiji tenant provision`, runs `/usr/bin/id`, `env` and `pwd` through `sudo -u seiji sudo -n seiji exec-as`, and checks the uid, the groups, the pidfile, the environment and the working directory. It checks that `kill-as` stops the tenant's process and cannot reach another tenant's, and that unknown, outside, system and admin accounts (`sudo`, `adm`, `wheel`, root group) are refused. It changes the machine, so run it only on a throwaway one, such as a container.
 
 ## Test layout
 
 | Path | Covers |
 |---|---|
 | `tests/common/mod.rs` | The harness: `FakeDevices`, the stub `maestro`, `setup`, `setup_with` and the client helpers. It has no tests |
-| `tests/e2e.rs` | Leases, budgets, uploads, the reaper and `run_flow`. Real HTTP server, real MCP client, real SQLite and real `Pool` |
-| `tests/admin.rs` | Admin authorization (401/403), admin listing, admin PUT limits, `/v1/me` `is_admin`, unlimited budget admission and metering, zero-vs-unlimited, concurrency/capacity/time enforcement with unlimited budgets, CLI partial update preservation, and the SQLite migration |
+| `tests/common/db.rs` | The store a test runs on (`TestDb`: the SQLite file or a throwaway `rqlited`), `SEIJI_TEST_STORE`, and `Rqlited`, which starts one node, a joining node or a node with mutual TLS |
+| `tests/e2e.rs` | Leases, budgets, uploads, the reaper and `run_flow`. Real HTTP server, real MCP client, real store (SQLite, or rqlite in the rqlite pass) and real `Pool` |
+| `tests/admin.rs` | Admin authorization (401/403), admin listing, admin PUT limits, `/v1/me` `is_admin`, unlimited budget admission and metering, zero-vs-unlimited, concurrency/capacity/time enforcement with unlimited budgets, CLI partial update preservation, and the schema migration |
 | `tests/runs.rs` | Recorded runs (`run_actions`, `run_xctest`), evidence files and hashes, the HTTP downloads, the evidence quota and retention, and the native device tools |
-| `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations |
+| `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock, on SQLite and on rqlite: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations. The `store` config section. On rqlite only: a three-node cluster that loses voters, mutual TLS, and `seiji cluster import` |
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
@@ -116,15 +123,19 @@ Each test starts its own server on `127.0.0.1` and a free port. Tests that need 
 
 ### `tests/store.rs`
 
-Each test opens a `Store` on a temporary file. No server runs, and no `Pool` lock is involved.
+Each test opens a `Store` with no server and no `Pool` lock. The first five run twice: `<name>::sqlite` on a temporary file, and `<name>::rqlite` on a new `rqlited`, which is skipped without `rqlited` on `PATH`.
 
 | Test | What it checks |
 |---|---|
-| `two_admissions_for_the_last_slot_give_one_lease` | Two stores on one file (two connections) admit two users' leases for one iOS slot at the same time, 20 times. Each time exactly one lease exists and the other call fails with `host is full: 1/1 ios devices in use; try again later` |
+| `two_admissions_for_the_last_slot_give_one_lease` | Two stores on one database (two connections) admit two users' leases for one iOS slot at the same time, 20 times. Each time exactly one lease exists and the other call fails with `host is full: 1/1 ios devices in use; try again later` |
 | `admission_refusals_say_why` | `Store::admit` refuses with today's messages: the budget (`monthly budget exhausted: 2.0 of 1 device-minutes used in 2026-11`, and a zero budget), concurrency across platforms, a disabled user, a user that no longer exists, capacity per platform, and an Android lease without a console port. An unlimited budget admits. A second active lease on a used driver port fails on the unique index. No refused lease is in the ledger |
 | `a_lease_ends_once` | Two concurrent `end_lease` calls on one lease: exactly one returns `true`. Later calls, and calls for an unknown lease, return `false` |
 | `a_user_with_an_active_lease_is_not_removed` | `remove_user` refuses with `"alice" holds 1 device(s); ...` and keeps the user. After the lease ends it removes the user and the user's leases and returns the id; a second call fails with `no user "alice"` |
 | `databases_from_before_schema_versions_open_and_migrate_once` | A database with the first release's `users` table and one with the last columns, both without `meta`, open three times each. The user survives and `schema_version` is 3. Two stores that create one database at the same time both open it |
+| `config_checks_the_store_section` | Without `store` the store is `<dataDir>/seiji.db`. Relative TLS paths resolve against the config's directory. Each `store` validation error of [configuration.md](configuration.md#validation), and an unknown key |
+| `rqlite_keeps_writing_with_one_voter_down_and_stops_with_two` | Three `rqlited` on one machine; the store talks to the second. After the leader is killed, a write goes through within 30 s and five more go through in a row. After a second node is killed, a write fails |
+| `rqlite_over_mutual_tls_needs_the_client_certificate` | An `rqlited` with HTTPS and `-http-verify-client`, and certificates from `openssl`: the store with `caFile`, `certFile` and `keyFile` adds a user. Without the client certificate, `Store::open_rqlite` fails |
+| `a_sqlite_database_imports_into_an_empty_rqlite_once` | A SQLite store, still open, with a user, an ended and an active lease and a finished run. The real `seiji cluster import` loads it into rqlite: the token finds the user, the usage is 220 s, the active lease and the run read back. A second import fails with `is not empty` and changes nothing |
 
 ### `tests/runs.rs`
 
@@ -230,7 +241,7 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/tenant.rs` | `the_platform_minimum_uid`, `the_platform_admin_groups_include_the_known_ones` | The minimum uid is 501 on macOS and 1000 on Linux; the admin groups are gid 80 on macOS, and on Linux the root group plus `sudo`, `wheel` and `adm` where they exist |
 | `src/tenant.rs` | `account_names_cannot_be_options_or_paths`, `helpers_refuse_without_root`, `validate_tenant_refuses_root_and_unknown_accounts` | `provision` refuses empty names, a leading `-`, `/`, spaces and non-ASCII; `exec-as`, `exec-drop` and `kill-as` refuse without root; `validate_tenant` refuses `root` and an account that does not exist |
 
-The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with a direct SQLite `UPDATE`, then call `Pool::reap()` once.
+The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with `env.db.exec`, a direct `UPDATE` on the store's database (the SQLite file or rqlite), then call `Pool::reap()` once.
 
 ## The harness
 
@@ -238,7 +249,7 @@ The tests do not wait for time to pass. They move `started_at`, `last_activity_a
 
 ### `setup` and `setup_with`
 
-`setup(ios_capacity)` starts a server with this config. `setup_with(ios_capacity, extra)` overrides top-level keys with `extra`, for example `{"evidence": {"maxBytesPerUser": 600}}`.
+`setup(ios_capacity)` starts a server with this config. `setup_with(ios_capacity, extra)` overrides top-level keys with `extra`, for example `{"evidence": {"maxBytesPerUser": 600}}`. With `SEIJI_TEST_STORE=rqlite`, each setup starts its own `rqlited` and sets the `store` section to it; `env.db` is that store (`TestDb`), for statements behind the store's back (`exec`, `exec_batch`, `query_i64`).
 
 | Key | Value |
 |---|---|

@@ -8,6 +8,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 - [Validation](#validation)
 - [`listen`](#listen)
 - [`dataDir`](#datadir)
+- [`store`](#store)
 - [`seats`](#seats)
 - [`costPerDeviceHourUsd`](#costperdevicehourusd)
 - [`capacity`](#capacity)
@@ -66,8 +67,13 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `forward.maxPerLease` is above 0 | `forward.maxPerLease must be > 0` |
 | `listen.publicUrl`, when set, starts with `https://` or `http://` | `listen.publicUrl must start with https:// or http://` |
 | Every name in `adminUsers` is a valid user name (1–32 chars of `[a-z0-9-]`) | `adminUsers: "<name>" is not a valid user name (1-32 chars of [a-z0-9-])` |
+| `store` with `kind` `"sqlite"` (the default) has no `url`, `caFile`, `certFile` or `keyFile` | `store.url, caFile, certFile and keyFile are only for store.kind "rqlite"` |
+| `store` with `kind` `"rqlite"` has a `url` | `store.url is required when store.kind is "rqlite"` |
+| `store.url` starts with `https://` or `http://` | `store.url must start with https:// or http://` |
+| `store.caFile`, `certFile` and `keyFile` come with an `https://` `store.url` | `store.caFile, certFile and keyFile need an https:// store.url` |
+| `store.certFile` and `store.keyFile` are set together or not at all | `store.certFile and store.keyFile must be set together` |
 
-Then a relative `dataDir` becomes absolute (see [`dataDir`](#datadir)).
+Then a relative `dataDir`, `store.caFile`, `store.certFile` or `store.keyFile` becomes absolute (see [`dataDir`](#datadir)).
 
 Seiji does **not** check these at load time:
 
@@ -95,6 +101,32 @@ A request to `/mcp` with another `Host` gets `403` and the body `Forbidden: Host
 | `dataDir` | path | `"./data"` | Directory for the database, the builds, the run evidence and the runtime files. See [The data directory](#the-data-directory). |
 
 A relative `dataDir` is resolved against the directory of the config file, not the working directory. With `-c /usr/local/etc/seiji/seiji.json` the default becomes `/usr/local/etc/seiji/./data`. On a host, set an absolute path such as `/usr/local/var/seiji`.
+
+## `store`
+
+Where the state lives (users, leases, builds and runs). The whole section is optional: without it, Seiji keeps the SQLite file `<dataDir>/seiji.db`, as before.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `store.kind` | `"sqlite"` or `"rqlite"` | `"sqlite"` | `sqlite`: the file `<dataDir>/seiji.db`. `rqlite`: an [rqlite](https://rqlite.io) cluster, the replicated store of a cluster ([cluster.md](design/cluster.md)). |
+| `store.url` | string | unset | Only for `rqlite`, and then required: the HTTP API of an `rqlited`, usually the one on the same host, for example `"https://127.0.0.1:4001"`. It must start with `https://` or `http://`. A trailing `/` is ignored. |
+| `store.caFile` | path | unset | Only for `rqlite` over `https://`: a PEM file with the CA certificates that signed rqlite's server certificate. Then Seiji trusts only these, not the system's roots. Without it, the system's roots check the server. |
+| `store.certFile` | path | unset | Only for `rqlite` over `https://`, with `keyFile`: this host's client certificate (PEM), for an `rqlited` that asks for one (`-http-verify-client`). |
+| `store.keyFile` | path | unset | The private key of `certFile` (PEM). |
+
+A relative path is resolved against the directory of the config file, like `dataDir`.
+
+`rqlited` must run with `-fk`, so that foreign keys hold as they do in the SQLite file; otherwise `Store::open` fails with `rqlite at <url> runs without foreign keys; start rqlited with -fk`. To move a host that already has a `seiji.db`, run [`seiji cluster import`](cli.md#seiji-cluster-import) once, before the first start on rqlite. How Seiji reads, writes and retries on rqlite is in [architecture.md](architecture.md#store-backends).
+
+```json
+"store": {
+  "kind": "rqlite",
+  "url": "https://127.0.0.1:4001",
+  "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+  "certFile": "/usr/local/etc/seiji/cluster/node.pem",
+  "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+}
+```
 
 ## `seats`
 
@@ -489,7 +521,7 @@ Seiji controls the environment of every command it runs for a user:
 | Path | Mode | Contents |
 |---|---|---|
 | `dataDir` itself | `0711`, set at each start of `serve` and `doctor` | Tenant accounts can pass through it to reach `run/pids`, but cannot list it. Its parent directories must also let them pass. |
-| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode. Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its times, ports, end reason and whether it is billed), `apps` (builds) and `runs` (every run with its kind, name, tags, status, times, bytes and verdict). |
+| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode, with `store.kind` `"sqlite"` (the default). Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its times, ports, end reason and whether it is billed), `apps` (builds) and `runs` (every run with its kind, name, tags, status, times, bytes and verdict). With `"rqlite"` the same tables live in rqlite, and Seiji does not create this file. |
 | `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. |
 | `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. |
 | `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
@@ -521,7 +553,7 @@ Under `os_user` the workspace is `~<tenant account>/seiji` (for example `/Users/
 
 `seiji user remove` deletes `apps/<user id>/` and `runs/<user id>/` with the user's rows.
 
-Seiji creates the database tables with `CREATE TABLE IF NOT EXISTS` when it opens the store. There are no schema migrations. To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
+Seiji creates the database tables when they are missing and applies the schema migrations the database lacks when it opens the store ([architecture.md](architecture.md#meta)). To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
 
 ```sh
 sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seiji/backup.db"
