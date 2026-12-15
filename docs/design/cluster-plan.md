@@ -28,8 +28,10 @@
    `cluster/c1-async-store`. A step may split into several pull requests when it is large; each
    leaves `main` working.
 3. **Before every push:** `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`,
-   `cargo test --locked`. All three pass. `tests/tern.rs::admin_watches_another_users_device_from_the_users_tab`
-   fails on `main` on some machines without a matching Tern build; a step does not fix or skip it.
+   `cargo test --locked`. All three pass, except two Tern tests that fail on `main` on some
+   machines whose Tern browser asks for a passkey (`admin_watches_another_users_device_from_the_users_tab`
+   and `the_panel_opens_the_screen_beside_it_and_releases_the_device`); a step does not fix or skip
+   them. CI runs them only where `tern` is installed.
 4. **The single-host mode keeps working at every step.** Without a `cluster` section, `seiji
    serve` behaves as before the step. Existing tests change only when the behavior they check
    changes on purpose.
@@ -60,7 +62,7 @@
 | C9 | not started | | |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | not started | | |
-| L1 | done | | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
+| L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | not started | | |
 | K1 | not started | | |
 | K2 | not started | | |

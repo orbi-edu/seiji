@@ -65,7 +65,7 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist. |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests); `release.yml` (attaches the Tern plugin to each published release). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands
