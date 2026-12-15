@@ -1,7 +1,8 @@
 # Design: a cluster of Seiji nodes
 
 > **Status:** proposal, not built. Nothing here describes how Seiji works today. Read
-> [architecture.md](../architecture.md) and [concepts.md](../concepts.md) for that.
+> [architecture.md](../architecture.md) and [concepts.md](../concepts.md) for that. The steps to
+> build it are in [cluster-plan.md](cluster-plan.md).
 
 Seiji runs on one host today. This proposal runs it on many hosts: Macs for iOS (EC2 Macs and a
 cluster of Mac minis), and machines for Android. Every node holds a full copy of the state, any

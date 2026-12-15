@@ -34,7 +34,7 @@ Use this map to find the document for your task.
 |---|---|
 | [architecture.md](architecture.md) | See the components, the privilege chain, the sequence diagrams, the data model and the design decisions. |
 | [testing.md](testing.md) | Run the tests and check a real host. |
-| [design/cluster.md](design/cluster.md) | Read the proposal, not built yet, to run Seiji on many hosts: replicated state, node capabilities, an elected coordinator, Cloudflare Mesh and Tunnel. |
+| [design/cluster.md](design/cluster.md) | Read the proposal, not built yet, to run Seiji on many hosts: replicated state, node capabilities, an elected coordinator, Cloudflare Mesh and Tunnel. Its steps are in [design/cluster-plan.md](design/cluster-plan.md). |
 | [viewer-performance.md](viewer-performance.md) | See where the viewer's time goes, what made it slow or broken, what is still open, and how to measure it. |
 
 ## Diagrams
