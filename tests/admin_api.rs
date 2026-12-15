@@ -107,7 +107,7 @@ async fn an_admin_adds_a_user_whose_token_is_shown_once() {
 async fn an_admin_removes_a_user_that_holds_no_device() {
     let (env, alice, bob) = admin_env().await;
     let bob_user = env.pool.store.user_by_name("bob").await.unwrap().unwrap();
-    let lease = env.pool.acquire(&bob_user, Platform::Ios, None).await.unwrap();
+    let lease = env.pool.acquire(&bob_user, Platform::Ios, None, &Default::default()).await.unwrap();
 
     let (status, e) = api(&env, &alice, Method::DELETE, "/v1/admin/users/bob", None).await;
     assert_eq!(status, 409, "{e}");
