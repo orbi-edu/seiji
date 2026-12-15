@@ -25,6 +25,8 @@ Cloudflare Tunnel and Access for the public hostnames.
 - [Security](#security)
 - [Configuration](#configuration)
 - [Operations](#operations)
+- [Updates](#updates)
+- [Linux nodes](#linux-nodes)
 - [Implementation phases](#implementation-phases)
 - [Alternatives considered](#alternatives-considered)
 - [Open questions](#open-questions)
@@ -438,6 +440,8 @@ What changes against [security.md](../security.md):
 - **The Mesh is not the security boundary alone:** every node-to-node call needs mutual TLS, so a
   device that gets onto the Mesh with a stolen service token still cannot talk to a node.
 - **S3 objects are private**, written and read only by nodes.
+- **Only a root updater replaces the binary**, and only with a manifest signed by the pinned key,
+  never with an older version unless root allows it ([Updates](#updates)).
 
 ## Configuration
 
@@ -483,9 +487,145 @@ A new `cluster` section. Without it, `seiji serve` runs as today: one node, a lo
 | Add a node | enroll it in Mesh, issue its certificate, start `rqlited` with `-join`, start `seiji serve`, add its hostname and tunnel |
 | Remove a node | drain it, wait for its leases, `seiji cluster remove <node>` (removes it from Raft) |
 
-**Rolling upgrade:** drain one node, wait until it has no leases, upgrade and restart it, undrain,
-then the next. Schema changes are expand-then-contract across two releases, so an old and a new
-node can share the database during the roll.
+**Rolling upgrade:** automatic, one node at a time, see [Updates](#updates).
+
+## Updates
+
+Nodes take a new release from GitHub on their own: one node at a time, without ending a lease,
+and back to the previous version when the new one is not healthy. A cluster policy decides when:
+the channel, automatic or approved, the hours, which node goes first.
+
+### Releases
+
+A tag `vX.Y.Z` builds every artifact in GitHub Actions and attaches them to the release.
+
+| Artifact | Target | Built on |
+|---|---|---|
+| `seiji` | `aarch64-apple-darwin` | a macOS runner |
+| `seiji` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | a Linux runner |
+| `seiji-sim` | macOS arm64 | a macOS runner with the fleet's Xcode. It opens CoreSimulator and SimulatorKit at run time (`dlopen`), so it links no private framework of the build machine; the health check finds a host it does not fit. |
+| `seiji-tern-plugin-<tag>.tar.gz` | — | the existing release job |
+| `release-manifest.json` | — | the last job, after every build |
+| `release-manifest.json.sig` | — | the signing job |
+
+The manifest is the one file a node trusts:
+
+```json
+{
+  "version": "1.8.0",
+  "commit": "<40 hex>",
+  "channel": "stable",
+  "schema": { "expands_to": 12, "requires_at_least": 11 },
+  "updates_from": "1.7.0",
+  "host": { "macos": ">=26.0", "xcode": ">=27.2", "axe": ">=2.0.4", "rqlite": "9.x" },
+  "artifacts": [
+    { "name": "seiji", "target": "aarch64-apple-darwin", "url": "https://github.com/…/seiji-1.8.0-aarch64-apple-darwin.tar.gz", "bytes": 23398672, "sha256": "…" }
+  ]
+}
+```
+
+- **Signature.** An ed25519 key (minisign format) signs the manifest. The signing job runs in a
+  GitHub Environment with required reviewers, so no release is signed without a second person, and
+  the private key never reaches a node. Nodes pin the public key.
+- **Channels.** `stable` is a full release; `canary` is a prerelease.
+- **Host requirements.** A node whose Xcode, AXe or macOS does not meet `host` does not update and
+  says why. This updater does not install Xcode, runtimes, AXe or the Android SDK.
+- **rqlite** has its own pinned version and checksums in the manifest. Its voters update one at a
+  time, only while the others keep a majority.
+
+### Who installs: a root updater, never the daemon
+
+`/usr/local/bin/seiji` is owned by root, and sudo runs the root helpers from it. If the daemon
+could replace it, a compromised daemon would become root. So a separate root job installs:
+`seiji updater`, a new root subcommand (it needs the [security.md](../security.md) review that
+[AGENTS.md](../../AGENTS.md) requires), run by launchd (`dev.seiji.updater`) on macOS and by a
+systemd service on Linux.
+
+- It reads only `/usr/local/etc/seiji/updater.json`, owned by root: the channel, the public key,
+  the install directory, the health timeout, `allowDowngrade` (false). It never reads
+  `seiji.json` or the database.
+- It asks the local daemon on loopback one thing: may this node restart now, and to which version.
+  That answer only sets **when**. **What** gets installed is set by the signature, the pinned key,
+  the channel and the no-downgrade rule. A compromised daemon can delay or hasten an update; it
+  cannot pick the binary.
+- It installs by atomic rename: the new file goes to `/usr/local/bin/.seiji.new` (root, `755`),
+  then `rename` over `/usr/local/bin/seiji`. Running processes keep the old file. sudoers keeps
+  naming the same path. The current and the two previous versions stay in
+  `/usr/local/libexec/seiji/<version>/` for a rollback.
+- After the restart it checks that `seiji --version` reports the manifest's commit.
+
+### The rollout
+
+```mermaid
+sequenceDiagram
+  participant GH as GitHub release
+  participant C as Coordinator
+  participant N as Node (daemon)
+  participant U as Node (root updater)
+  C->>GH: poll (every 5 min): manifest and signature
+  C->>C: policy: channel, auto or approved, window, schema, updates_from
+  C->>N: draining (reason: update to 1.8.0)
+  N->>N: no new leases; current leases end on their own
+  U->>N: may I restart? (loopback, every 30 s)
+  N-->>U: yes, 1.8.0 (0 leases)
+  U->>GH: download its target's artifacts
+  U->>U: verify SHA-256 and signature, host requirements; install; restart the daemon
+  N->>C: heartbeat with the new commit, health checks pass
+  C->>N: active again; next node
+  Note over U,N: no healthy heartbeat within the timeout: U puts back the previous version
+```
+
+1. **Find.** The coordinator reads the newest release of its channel every 5 minutes and checks
+   the signature too. A bad signature stops the rollout and logs an error.
+2. **Decide.** The cluster policy (`settings` table, `seiji cluster update …`):
+   - `mode`: `auto`, or `approve`, where `seiji cluster update approve <version>` starts it;
+   - `window`: the UTC hours in which a node may restart;
+   - `canary`: the nodes that go first, and how long they run before the next node (`soakMinutes`);
+   - `drainMaxMinutes`: how long to wait for a node's leases to end. The default is the longest
+     lease (60). An update never ends a lease; a node whose leases do not end in time waits for the
+     next window.
+3. **Check before.** The rollout starts only if the database schema is within the release's
+   `schema` range and every node runs at least `updates_from`.
+4. **One node at a time.** Canaries first, then the node with the fewest leases. The node drains,
+   its root updater installs and restarts, and the coordinator waits for health.
+5. **Health.** Within `healthSeconds` (default 300) the new daemon must start, see a majority,
+   heartbeat with the new commit and pass its self-check: simulator preferences table, `axe`,
+   `seiji-sim`, Mesh to every peer, S3, and a `seiji doctor` boot as the operator's check user.
+   Then the node is active again.
+6. **Failure.** The root updater puts the previous version back and restarts by itself, without
+   the cluster. The coordinator pauses the rollout and logs why; `seiji cluster update resume` or
+   `abort` goes on.
+
+A single host without a cluster uses the same root updater: the daemon answers "yes" when it has
+no lease and the hour is in the window.
+
+### Versions side by side
+
+- At most two versions run at once: the old and the new.
+- The node API and the database stay compatible across one release. A new version adds
+  (`expand`): the first updated node applies the new release's expand migrations, which the old
+  version ignores. It removes (`contract`) only one release later, when every node runs the new
+  version.
+- A node refuses a node API version it does not know, and says so in its heartbeat.
+
+## Linux nodes
+
+The Android host runs Linux. Seiji builds only on macOS today, so phase 0 makes a Linux build
+that runs the Android path.
+
+| Piece | macOS today | On Linux |
+|---|---|---|
+| iOS (`ios.rs`, AXe, `seiji-sim`, simulator preferences table, XCTest) | built | not built (`cfg(target_os = "macos")`); a Linux node publishes no iOS capability |
+| Emulator and adb | the SDK's `emulator` and `adb` | the same; the emulator needs `/dev/kvm`, so a metal instance or one with nested virtualization |
+| Screenshot to JPEG | `/usr/bin/sips` | a JPEG encoder inside Seiji (the `image` crate), so no host tool is needed |
+| Root helpers | `launchctl asuser`, then `exec-drop` with Darwin `getgrouplist` and `initgroups` | no launchd domain: `exec-drop` straight away, with the Linux signatures; same order (`initgroups`, `setgid`, `setuid`, then a failed `setuid(0)`) |
+| Daemon and updater services | launchd | systemd units. The daemon's unit cannot use `NoNewPrivileges` under tenant accounts, because it reaches the root helpers through sudo. |
+| IMDS block for tenants | `pf` | `nftables` owner match |
+
+The first Linux node can run `isolation.mode: "shared"`: every emulator already shares one adb
+server on port 5037 ([security.md](../security.md#android-and-the-shared-adb-server)), so tenant
+accounts separate Android users less than iOS users. Tenant accounts on Linux follow, with the
+same root helper rules. Which one comes first is open question 5.
 
 ## Implementation phases
 
@@ -493,13 +633,14 @@ Each phase ships on its own and keeps the single-host mode working.
 
 | Phase | Builds | Done when |
 |---|---|---|
-| 0. Linux node for Android | Seiji builds and runs on Linux for the Android path; the iOS code and the Darwin root helpers compile only on macOS | `seiji doctor --platform android` passes on the Android host |
+| 0. Linux node for Android | Seiji builds and runs on Linux for the Android path; see [Linux nodes](#linux-nodes) | `seiji doctor --platform android` passes on the Android host |
 | 1. Store transport | `Store` over a local SQLite file or rqlite HTTP; every multi-step write becomes one request; `end_lease` becomes a conditional update | the whole test suite passes on both backends (rqlite tests skip without `rqlited` on `PATH`) |
 | 2. Nodes | `cluster` config, `nodes` table, heartbeat, capabilities, `seiji cluster nodes`, drain | two nodes list each other |
 | 3. Placement and routing | admission per node, the node API with mTLS, lease tools forwarded to the home node, node hostnames in viewer and forward links | an agent on the shared hostname drives devices on two nodes |
 | 4. Coordinator and failures | the coordinator row with terms, `worker_lost`, self-fencing of a cut-off node, the split reaper | killing a node ends only its leases; killing the coordinator ends none |
 | 5. S3 | builds and run files in S3, retention of objects, Roles Anywhere for nodes outside AWS | a run's files download from a node that did not run it |
 | 6. Cloudflare | Mesh profile, Gateway policies, the shared and per-node tunnels, Access hostnames, the runbook in [install.md](../install.md) | the cluster runs with no inbound port, and `seiji doctor --cluster` passes on every node |
+| 7. Updates | signed release manifests and artifacts for macOS and Linux, the root updater, the rollout policy, health checks and rollback | a new release reaches every node, one at a time, with no lease ended; a broken release goes back on its own |
 
 ## Alternatives considered
 
@@ -516,10 +657,10 @@ Each phase ships on its own and keeps the single-host mode working.
 
 ## Open questions
 
-1. **The Android host's OS.** If it is Linux, phase 0 is needed: Seiji builds only on macOS
-   today. If it is a Mac, phase 0 goes away.
-2. **Where the witness runs** until there are three nodes that run devices: a small cloud VM, or an
+1. **Where the witness runs** until there are three nodes that run devices: a small cloud VM, or an
    always-on machine in the office.
-3. **S3 bucket and account** for builds and evidence, and whether the Mac minis use IAM Roles
+2. **S3 bucket and account** for builds and evidence, and whether the Mac minis use IAM Roles
    Anywhere.
-4. **Labels agents may ask for.** Free labels, or a fixed list the operator publishes.
+3. **Labels agents may ask for.** Free labels, or a fixed list the operator publishes.
+4. **Update policy defaults:** `auto` or `approve`, the window, and which node is the canary.
+5. **Isolation on Linux:** `shared` first, or tenant accounts from the start.
