@@ -69,7 +69,7 @@ fn normalize(url: &str) -> Result<String> {
 }
 
 /// Reads a token from stdin; on a terminal, prompts without echo.
-fn read_token() -> Result<String> {
+pub(crate) fn read_token() -> Result<String> {
     let stdin = std::io::stdin();
     let token = if stdin.is_terminal() {
         eprint!("Token: ");

@@ -9,10 +9,12 @@ use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use reqwest::Method;
-use seiji::admin::{self, Done, Model, Models, NewToken, Nodes, QuotaChange, Usage, Users};
+use seiji::admin::{
+    self, Done, JoinTokens, Model, Models, NewJoinToken, NewToken, Nodes, QuotaChange, TokenRequest, Usage, Users,
+};
 use seiji::client::AdminApi;
-use seiji::cluster::{self, ACTIVE, DRAINING};
-use seiji::config::{Config, Platform, StoreKind};
+use seiji::cluster::{self, ACTIVE, DRAINING, PENDING, REMOVED};
+use seiji::config::{Config, Platform, Role, StoreKind};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{Pool, account_for, free_console_port};
@@ -321,6 +323,64 @@ enum ClusterCmd {
         #[command(subcommand)]
         cmd: CaCmd,
     },
+    /// Join tokens: a new host joins the cluster with one (`seiji node join`).
+    Token {
+        #[command(subcommand)]
+        cmd: JoinTokenCmd,
+    },
+    /// Let a pending node take leases.
+    Approve { node: String },
+    /// Remove a node: revoke its certificates and take it out of Raft. A node that still holds
+    /// leases is drained, and the removal waits until they end.
+    Remove { node: String },
+}
+
+#[derive(Subcommand)]
+enum JoinTokenCmd {
+    /// Make a join token and print the join command, once.
+    Create {
+        /// What the node does.
+        #[arg(long, value_parser = ["device", "control"], default_value = "device")]
+        role: String,
+        /// Join Raft as a read-only replica instead of a voter.
+        #[arg(long)]
+        replica: bool,
+        /// The node's labels, `name=value`, comma-separated or repeated.
+        #[arg(long, value_name = "NAME=VALUE", value_delimiter = ',', value_parser = parse_label)]
+        labels: Vec<(String, String)>,
+        /// How long the token works: a number with s, m, h or d.
+        #[arg(long, value_name = "DURATION", default_value = "1h", value_parser = parse_ttl)]
+        ttl: i64,
+        /// How many hosts may join with it.
+        #[arg(long, default_value_t = 1)]
+        uses: i64,
+        /// The node waits as `pending` until `seiji cluster approve`.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// The join tokens, without secrets.
+    List,
+    /// Revoke a join token, by its id or the whole token.
+    Revoke { id: String },
+}
+
+fn parse_label(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
+        _ => Err(format!("{s:?} is not name=value")),
+    }
+}
+
+/// `30m`, `1h`, `7d`: seconds.
+fn parse_ttl(s: &str) -> Result<i64, String> {
+    let unit = match s.chars().last() {
+        Some('s') => 1,
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86400,
+        _ => return Err(format!("{s:?} is not a number with s, m, h or d")),
+    };
+    s[..s.len() - 1].parse::<i64>().map(|n| n * unit).map_err(|_| format!("{s:?} is not a number with s, m, h or d"))
 }
 
 #[derive(Subcommand)]
@@ -621,8 +681,13 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Drain { node } => cluster_set_state(&target().await?, &node, true).await,
         ClusterCmd::Undrain { node } => cluster_set_state(&target().await?, &node, false).await,
         ClusterCmd::Models { cmd } => cluster_models(&target().await?, cmd).await,
+        ClusterCmd::Token { cmd } => cluster_token(&target().await?, cmd).await,
+        ClusterCmd::Approve { node } => cluster_node_change(&target().await?, &node, false).await,
+        ClusterCmd::Remove { node } => cluster_node_change(&target().await?, &node, true).await,
         _ if remote.remote => {
-            bail!("--remote takes `cluster nodes`, `drain`, `undrain` and `models`; the others run only on the host")
+            bail!(
+                "--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`; the others run only on the host"
+            )
         }
         ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
         ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
@@ -700,10 +765,12 @@ async fn cluster_status(config: &Config) -> Result<()> {
     let count = |state: &str| nodes.iter().filter(|n| n.state == state).count();
     let fresh = nodes.iter().filter(|n| n.heartbeat_age <= lost_after as i64).count();
     println!(
-        "nodes           {}: {} active, {} draining; {fresh} with a heartbeat in the last {lost_after}s",
+        "nodes           {}: {} active, {} draining, {} pending, {} removed; {fresh} with a heartbeat in the last {lost_after}s",
         nodes.len(),
         count(ACTIVE),
-        count(DRAINING)
+        count(DRAINING),
+        count(PENDING),
+        count(REMOVED)
     );
     let models = store.models().await?;
     let of = |p: Platform| models.iter().filter(|m| m.spec.platform() == p).count();
@@ -755,6 +822,99 @@ async fn cluster_models(at: &Target, cmd: Option<ModelsCmd>) -> Result<()> {
     Ok(())
 }
 
+/// `seiji cluster approve` and `remove`.
+async fn cluster_node_change(at: &Target, node: &str, remove: bool) -> Result<()> {
+    let done: Done = match (at, remove) {
+        (Target::Local { store, .. }, false) => admin::approve_node(store, node).await?,
+        (Target::Local { store, .. }, true) => admin::remove_node(store, node).await?,
+        (Target::Remote(api), false) => {
+            api.call(Method::POST, &format!("/v1/admin/nodes/{}/approve", seg(node)), None).await?
+        }
+        (Target::Remote(api), true) => {
+            api.call(Method::DELETE, &format!("/v1/admin/nodes/{}", seg(node)), None).await?
+        }
+    };
+    println!("{}", done.message);
+    Ok(())
+}
+
+/// A unix time as `YYYY-MM-DD HH:MM UTC`.
+fn utc(ts: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(ts) {
+        Ok(t) => format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", t.year(), t.month() as u8, t.day(), t.hour(), t.minute()),
+        Err(_) => ts.to_string(),
+    }
+}
+
+async fn cluster_token(at: &Target, cmd: JoinTokenCmd) -> Result<()> {
+    let done: Done = match (at, cmd) {
+        (at, JoinTokenCmd::Create { role, replica, labels, ttl, uses, approve }) => {
+            let req = TokenRequest {
+                role: if role == "control" { Role::Control } else { Role::Device },
+                voter: !replica,
+                labels: labels.into_iter().collect(),
+                ttl_seconds: ttl,
+                uses,
+                approval_required: approve,
+            };
+            let new: NewJoinToken = match at {
+                Target::Local { config, store } => admin::create_join_token(config, store, "local", &req).await?,
+                Target::Remote(api) => {
+                    api.call(Method::POST, "/v1/admin/join-tokens", Some(serde_json::to_value(&req)?)).await?
+                }
+            };
+            let t = &new.entry;
+            let labels: Vec<String> = t.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            println!(
+                "join token {}: role {}, {}, labels {}, {} use(s){}, expires {}",
+                t.id,
+                t.role.as_str(),
+                if t.voter { "voter" } else { "replica" },
+                if labels.is_empty() { "-".to_string() } else { labels.join(",") },
+                t.uses_left,
+                if t.approval_required { ", needs approval" } else { "" },
+                utc(t.expires_at)
+            );
+            println!("run this on the new host, and paste the token when it asks:");
+            println!("  {}", new.command);
+            println!("token (shown once): {}", new.token);
+            return Ok(());
+        }
+        (at, JoinTokenCmd::List) => {
+            let list: JoinTokens = match at {
+                Target::Local { store, .. } => admin::join_tokens(store).await?,
+                Target::Remote(api) => api.call(Method::GET, "/v1/admin/join-tokens", None).await?,
+            };
+            println!(
+                "{:<14} {:<8} {:<8} {:>4} {:<9} {:<21} {:<12} labels",
+                "id", "role", "raft", "uses", "approval", "expires", "created by"
+            );
+            for t in &list.tokens {
+                let labels: Vec<String> = t.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                println!(
+                    "{:<14} {:<8} {:<8} {:>4} {:<9} {:<21} {:<12} {}",
+                    t.id,
+                    t.role.as_str(),
+                    if t.voter { "voter" } else { "replica" },
+                    t.uses_left,
+                    if t.approval_required { "needed" } else { "-" },
+                    if t.expired { "expired".to_string() } else { utc(t.expires_at) },
+                    t.created_by,
+                    if labels.is_empty() { "-".to_string() } else { labels.join(",") }
+                );
+            }
+            return Ok(());
+        }
+        (Target::Local { store, .. }, JoinTokenCmd::Revoke { id }) => admin::revoke_join_token(store, &id).await?,
+        (Target::Remote(api), JoinTokenCmd::Revoke { id }) => {
+            let id = seiji::store::join_token_id_of(&id);
+            api.call(Method::DELETE, &format!("/v1/admin/join-tokens/{}", seg(id)), None).await?
+        }
+    };
+    println!("{}", done.message);
+    Ok(())
+}
+
 fn init_tracing() {
     use tracing_subscriber::{EnvFilter, fmt};
     fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "seiji=info".into())).init();
@@ -783,6 +943,10 @@ async fn serve(config: Config) -> Result<()> {
     if let Some(addr) = node_api::start(&pool, node_api::DENY_LIST_REFRESH, shutdown.clone()).await? {
         tracing::info!("node API listening on https://{addr}/node/v1/");
     }
+    if let Some(addr) = seiji::join::start(&pool, node_api::DENY_LIST_REFRESH, shutdown.clone()).await? {
+        tracing::info!("enrollment endpoint listening on https://{addr}/node/v1/enroll");
+    }
+    seiji::join::start_renewal(&pool, shutdown.clone());
     pool.spawn_reaper(shutdown.clone());
     cluster::spawn_jobs(&pool, shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());

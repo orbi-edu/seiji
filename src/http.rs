@@ -385,6 +385,55 @@ async fn admin_undrain(
     admin_op(&pool, &caller, admin::set_node_state(&pool.store, &node, false)).await
 }
 
+/// `POST /v1/admin/nodes/{node}/approve`: a `pending` node takes leases.
+async fn admin_approve(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(node): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::approve_node(&pool.store, &node)).await
+}
+
+/// `DELETE /v1/admin/nodes/{node}`: removes a node (drains it first while it holds leases).
+async fn admin_remove_node(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(node): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::remove_node(&pool.store, &node)).await
+}
+
+/// `POST /v1/admin/join-tokens`: makes a join token; the answer carries it and the join
+/// command, once.
+async fn admin_create_join_token(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    body: axum::body::Bytes,
+) -> Response {
+    let op = async {
+        let req = if body.is_empty() { admin::TokenRequest::default() } else { admin_body(&body)? };
+        admin::create_join_token(&pool.config, &pool.store, &caller.name, &req).await
+    };
+    no_store(admin_op(&pool, &caller, op).await)
+}
+
+/// `GET /v1/admin/join-tokens`: the join tokens, without secrets.
+async fn admin_join_tokens(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+) -> Response {
+    admin_op(&pool, &caller, admin::join_tokens(&pool.store)).await
+}
+
+/// `DELETE /v1/admin/join-tokens/{id}`.
+async fn admin_revoke_join_token(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    admin_op(&pool, &caller, admin::revoke_join_token(&pool.store, &id)).await
+}
+
 /// `GET /v1/admin/models`: the model catalog.
 async fn admin_models(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller)): Extension<AuthedUser>) -> Response {
     admin_op(&pool, &caller, admin::models(&pool.store)).await
@@ -845,6 +894,10 @@ pub fn router(pool: Arc<Pool>, shutdown: CancellationToken) -> Router {
         .route("/v1/admin/nodes", get(admin_nodes))
         .route("/v1/admin/nodes/{node}/drain", post(admin_drain))
         .route("/v1/admin/nodes/{node}/undrain", post(admin_undrain))
+        .route("/v1/admin/nodes/{node}/approve", post(admin_approve))
+        .route("/v1/admin/nodes/{node}", delete(admin_remove_node))
+        .route("/v1/admin/join-tokens", get(admin_join_tokens).post(admin_create_join_token))
+        .route("/v1/admin/join-tokens/{id}", delete(admin_revoke_join_token))
         .route("/v1/admin/models", get(admin_models))
         .route("/v1/admin/models/{name}", put(admin_set_model).delete(admin_remove_model))
         .route("/v1/admin/leases", get(admin_leases))

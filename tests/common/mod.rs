@@ -430,20 +430,23 @@ fn test_config(dir: &Path, ios_capacity: i64, extra: &Value, db: &TestDb) -> Val
 }
 
 /// One Seiji node in this process: its pool, its fake host, its HTTP URL and, with
-/// `cluster.nodeApi`, the node API's address.
+/// `cluster.nodeApi`, the node API's address; with `cluster.enrollment`, the enrollment
+/// endpoint's.
 pub struct Node {
     pub pool: Arc<Pool>,
     pub fake: Arc<FakeDevices>,
     pub url: String,
     pub node_api: Option<std::net::SocketAddr>,
+    pub enroll: Option<std::net::SocketAddr>,
 }
 
 /// How often a test node reads the deny list again.
 pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 
 /// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the node
-/// API (reading the deny list every [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section
-/// without `publicUrl` gets the node's HTTP URL. It stops with `shutdown`.
+/// API and the enrollment endpoint (reading the deny list and the certificate files every
+/// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
+/// node's HTTP URL. It stops with `shutdown`.
 async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -458,12 +461,13 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
     let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));
     seiji::cluster::start(&pool, shutdown.child_token()).await.unwrap();
     let node_api = seiji::node_api::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
+    let enroll = seiji::join::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
     let app = seiji::http::router(pool.clone(), shutdown.child_token());
     let stop = shutdown.clone();
     tokio::spawn(async move {
         axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await.unwrap();
     });
-    Node { pool, fake, url, node_api }
+    Node { pool, fake, url, node_api, enroll }
 }
 
 /// `extra` overrides top-level config keys.
@@ -629,4 +633,39 @@ pub async fn upload(env: &Env, token: &str, name: &str, body: &'static str) -> V
         .json()
         .await
         .unwrap()
+}
+
+/// A cluster CA in `dir/ca`, and the config keys of a control node `control-a` that holds its
+/// enrollment CA: a certificate for `127.0.0.1` in `dir`, the node API and the enrollment
+/// endpoint on free loopback ports, no platform. For [`start_nodes`] or [`setup_with`].
+pub fn control_node(dir: &Path) -> (Value, seiji::ca::CaFiles) {
+    let ca = seiji::ca::init(&dir.join("ca")).unwrap();
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    let req = seiji::ca::node_request("control-a").unwrap();
+    let cert = seiji::ca::sign_node(
+        &read(&ca.enrollment_cert),
+        &read(&ca.enrollment_key),
+        &req.csr_pem,
+        "control-a",
+        &["127.0.0.1".into()],
+    )
+    .unwrap();
+    let (cert_file, key_file) = (dir.join("control-a.pem"), dir.join("control-a-key.pem"));
+    std::fs::write(&cert_file, cert.chain_pem).unwrap();
+    std::fs::write(&key_file, req.key_pem).unwrap();
+    let extra = json!({
+        "ios": null,
+        "cluster": {
+            "nodeId": "control-a",
+            "role": "control",
+            "advertise": ["127.0.0.1:4781"],
+            "nodeApi": { "listen": "127.0.0.1:0", "caFile": ca.root_cert, "certFile": cert_file, "keyFile": key_file },
+            "enrollment": {
+                "listen": "127.0.0.1:0",
+                "caCertFile": ca.enrollment_cert,
+                "caKeyFile": ca.enrollment_key
+            }
+        }
+    });
+    (extra, ca)
 }

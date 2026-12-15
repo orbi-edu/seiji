@@ -19,6 +19,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [The viewer](#the-viewer)
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
 - [The cluster CA and the node API](#the-cluster-ca-and-the-node-api)
+- [Joining a cluster](#joining-a-cluster)
 - [Release signing](#release-signing)
 - [The root updater](#the-root-updater)
 - [Known limits](#known-limits)
@@ -85,6 +86,7 @@ flowchart LR
 | Viewer session secret | Server memory: only its SHA-256. The browser keeps it in the `seiji_view` cookie. | every `/view/s/{sid}/...` request | Never; it is set as an `HttpOnly` cookie. |
 | Tenant account password | None is assigned. `seiji tenant provision` disables authentication with `AuthenticationAuthority ;DisabledUser;` and uses the shell `/usr/bin/false`. No password appears on any command line. | nobody | — |
 | TLS certificate and key | The TLS proxy. | the proxy | — |
+| Join token | `join_tokens.secret_hash`: the SHA-256 (hex) of its secret only, with its role, labels, uses left and expiry. | the enrollment endpoint | Once, by `seiji cluster token create`, next to the join command (which reads it from stdin): on the store's host, or with `--remote` in the answer of `POST /v1/admin/join-tokens` (`Cache-Control: no-store`). See [Joining a cluster](#joining-a-cluster). |
 
 Tokens:
 
@@ -106,6 +108,7 @@ The admin API is the `/v1/admin/...` routes ([mcp.md](mcp.md#the-admin-api-of-th
 - change any user's quota, unlimited budget included;
 - read every user's usage, quotas and active leases, and watch or drive any user's iOS screen ([The viewer](#the-viewer));
 - drain and undrain nodes, and add, change and remove catalog models;
+- make join tokens and receive each once, list and revoke them, approve pending nodes and remove nodes ([Joining a cluster](#joining-a-cluster)): an admin token can let a new host into the cluster;
 - change the viewer settings of `PUT /v1/admin/viewer` and read the viewer trace, diagnosis and recordings.
 
 It cannot read a stored token (the store has only their SHA-256s), make a user an admin, change `seats`, capacity or any other config key, create or change tenant accounts (`seiji tenant provision` stays root on the host), reach the root helpers, or run `seiji cluster status` or `import`. A token returned by `add` or `rotate-token` is in that one answer only: the server does not log it, and a later list never carries it. Treat an admin token like the database itself: whoever holds it controls every user and every node's admission. Keep `adminUsers` short, and rotate an admin token that may have leaked.
@@ -202,6 +205,7 @@ Builds are copied in through stdin. Under `os_user` the daemon cannot write into
 - Driver ports, emulator console ports, the adb server and open tunnels are TCP ports on the host. Seiji does not authenticate them. Any local process can connect to them.
 - With `viewer.webrtc.enabled`, each viewer page that asks gets one UDP port from `viewer.webrtc.ports`, bound on `viewer.webrtc.bind`. See [WebRTC](#webrtc).
 - With `cluster.nodeApi`, the node API listens on `cluster.nodeApi.listen` (default `0.0.0.0:4781`) with TLS 1.3 and a required client certificate from the cluster CA. Allow the port only from the other nodes' addresses. See [The cluster CA and the node API](#the-cluster-ca-and-the-node-api).
+- With `cluster.enrollment` (a control node only), the enrollment endpoint listens on `cluster.enrollment.listen` (default `0.0.0.0:4782`) with TLS 1.3 and no client certificate. It serves only `POST /node/v1/enroll`, which needs a join token. Allow the port from the networks that new hosts join from. See [Joining a cluster](#joining-a-cluster).
 
 ## Maestro flows
 
@@ -444,8 +448,9 @@ What the node API checks:
 2. **Then the deny list:** a certificate whose serial is in `revoked_certs` gets the `certificate_revoked` alert. Each node reads the list at start and again every 5 s, so a revocation reaches every node within 5 s plus the store's replication. The check runs at the handshake only: a connection that is already open stays open until it closes.
 3. **The version header:** every request needs `Seiji-Node-Api: 1`. Without it, or with another version, the node answers `400` and handles nothing. Every response carries the header too.
 4. **The peer's node id** comes from the CN of its verified certificate. Handlers see it; nothing in a request can claim another node id.
+5. **The peer's node state, on the lease routes.** `POST /node/v1/leases/{id}/boot` and `…/call` act for users, so they answer `403` unless the peer's row in `nodes` is `active` or `draining`: a `pending` node (it waits for approval), a `removed` one and a node without a row hold a valid certificate yet boot nothing and reach no lease. The row is read at each request, so an approval or a removal counts at once. They also answer `403` to a connection whose certificate went on the deny list after its handshake, even when the node id is in use again (a node that joined anew). `/node/v1/ping`, `/node/v1/renew` and `/node/v1/admission` stay open to a pending node, so it can be checked, keep its certificate and learn when it is approved.
 
-The client end trusts only the root: it checks the peer node's certificate against it and the address it dialed, and shows the node's own certificate.
+The client end (`node_api::Client`, and `Peers` for routing) trusts only the root. On each connection it checks the peer's certificate against it and the address it dialed, then checks that the certificate names the node it meant to call (its CN) and that its serial is not on the deny list. So a node of the cluster cannot answer for another one, even at that node's address. The client is made again when the deny list grows or this node's certificate changes, so no pooled connection outlives a revocation. It shows the node's own certificate.
 
 What a node asks another for, and what the other checks:
 
@@ -459,6 +464,41 @@ A request's arguments cross the node network inside the node API's TLS, the text
 What a compromised node can do: every node is trusted with every user. A node checks a user's bearer token and then asks other nodes to act for that user, so whoever controls a node (its daemon account, or its `keyFile`) can act as any user on any node, as a compromised daemon can on one host today. It cannot make certificates for other nodes: that takes the enrollment CA's key. Revoke its certificate (put its serial on the deny list) and the other nodes refuse its next handshakes. The root helpers do not change: they never read the config, the store or the node's key.
 
 Whoever holds the enrollment CA's key can add nodes, so its file, and the account or secret that can read it, are as sensitive as root on a node. Whoever holds the root CA's key can make a new enrollment CA; keep it offline.
+
+## Joining a cluster
+
+A new host joins with one command that an admin prints with [`seiji cluster token create`](cli.md#seiji-cluster-token), and the join token, which the command reads from stdin:
+
+```sh
+sudo seiji node join https://control-1.example.internal:4782 --control control-1 --ca sha256:<hex> --token -
+```
+
+Three things make it safe: the **join token** says the host may join; the **CA pin** and the **control node's id** say the host talks to this cluster's control node.
+
+- **The join token** is `sjn_`, a 12-hex id, `_`, and 32 random bytes in URL-safe base64. The store keeps only the SHA-256 of the secret, with what the node becomes (role, voter or read-only replica, labels), its uses (1 by default, at most 100), its expiry (1 hour by default, at most 30 days), whether an admin must approve the node, and who made it. It is shown once, apart from the command. `seiji node join` takes it from stdin (`--token -`, a prompt without echo on a terminal) or from a file of mode `600`, and refuses a token given on the command line (`join::read_token`), where every account of the host could read it.
+- **The CA pin** is the SHA-256 of the cluster's root CA certificate (`cluster.nodeApi.caFile`). The joining host trusts no other CA for this connection, public CAs included: the enrollment endpoint sends its certificate, the enrollment CA and the root, and the host accepts the connection only when one of them hashes to the pin, and the chain under it is valid for the URL's host. The answer's root must hash to the pin too.
+- **The control node's id** (`--control`) must be the node id the server's certificate names. Any node of the cluster has a certificate under the same root; this check keeps another node, one that could reach the URL's address, from taking the token. A wrong pin, a server of another cluster or another node fails the TLS handshake, so the token is never sent.
+- **The key stays on the host.** The host makes its key pair and sends a certificate request. The control node signs it with the enrollment CA, for the node id and the hosts of the addresses the host gave, for 30 days.
+
+### The enrollment endpoint
+
+`POST /node/v1/enroll` runs on a listener of its own (`cluster.enrollment.listen`), not on the node API's. A joining host has no certificate yet, and the node API requires one at the TLS layer before any route runs; giving the node API optional client certificates would leave the routes that act for users (lease operations, boots) one missing check away from anyone on the node network. So the node API keeps refusing every handshake without a cluster certificate, and the enrollment listener is server-only TLS (1.3) that serves this one route and answers `404` to any other. It takes a JSON body: the token, the node id (`seiji node join` takes it from the host name when none is given), the certificate request, host facts and the node's `host:port` addresses. Its checks, in order:
+
+1. The token, with one store read: it must exist, match, not be expired and have a use left. Anything else is `403` `the join token is not valid: unknown, wrong, expired, used up or revoked`, the same answer for each, so a caller learns nothing about which. Nothing else runs for a caller without a valid token: no signature, no other read.
+2. The body: a valid node id (as `cluster.nodeId`), at least one address, each `host:port` whose host is an IP address or a DNS name without a wildcard (`400`), and not the enrollment endpoint's own host (`409`); then the certificate request, whose signature the CA checks (`400`).
+3. One store request: the token again (a use may have gone since the first read); no node of that id may exist unless it is `removed` (`409`); no node that is not `removed` may be named like one of the new node's hosts or its id, or advertise one of them (`409`), so no certificate names another node's host; then it takes one use, writes the node's row (`pending` when the token needs approval, else `active`, with the token's voter flag) and records the certificate's serial in `node_certs`. A refusal or a failure before this request leaves the token as it was. Two hosts with the last use of a token at once: one joins.
+4. The answer: the certificate chain, the root CA, the node id, role and labels, the other nodes' addresses and the model catalog. Only an `active` node also gets its admission: its voter flag, the Raft addresses of the store's voters and the users' names and tenant accounts. A `pending` node gets them from `GET /node/v1/admission` on the node API once an admin approved it (`409` until then). The answer has no token, no key and no secret.
+
+At most 16 enrollment requests run at once (more get `503`), each for at most 30 s, with a body of at most 64 KiB; a TLS handshake has 10 s. A failure of the control node (a CA file it cannot read, a store error) answers `500` `the node failed; its log says why`: the details are in the control node's log, not in the answer to a caller it does not know yet. The endpoint has no rate limit beyond that: a token is not practical to guess. Add one at the network edge if the port is exposed widely.
+
+### What a stolen join token allows
+
+Until it expires, is used up or is revoked, a join token lets whoever holds it join as a node: a node is trusted with every user ([The cluster CA and the node API](#the-cluster-ca-and-the-node-api)). It does not give an admin token, a user token or another node's certificate, and it cannot get a certificate for another node's host. Keep tokens short-lived and single-use. With `--approve` the node joins `pending`: it holds a certificate, but gets no Raft join list, voter flag or user list, takes no lease, and the node API refuses its lease requests (it cannot act for any user), until an admin runs `seiji cluster approve`; an admin who sees an unexpected node in `seiji cluster nodes` can remove it first. A pending node does read the catalog and the peers' addresses from its enrollment, and can ping, renew and ask for its admission.
+
+### Renewal and removal
+
+- **Renewal** runs on the node API, with mutual TLS: `POST /node/v1/renew` with a new certificate request, on a node that holds the enrollment CA. The node id is the one the caller's verified certificate names; the new certificate names it and the hosts of the node's row. The store refuses a renewal for a node that is `removed`, with a certificate on the deny list, or whose hosts another node has, in the same request that records the new serial. `seiji serve` renews when less than 10 days are left, with a new key: it writes the key to `<keyFile>.next` (mode `600`), then the certificate, then renames the key over `keyFile`. A crash in between leaves the old pair or the new certificate with its key in `.next`, and the next start puts the matching key in place (`join::finish_key_swap`), so the node keeps a working pair. A node that holds the enrollment CA signs its own.
+- **Removal** (`seiji cluster remove`): in one store request the node becomes `removed` and every serial in `node_certs` goes on the deny list, so its current and older certificates are refused at their next handshake. With rqlite, the node then leaves the Raft cluster. Removal refuses the last Raft voter, and drains a node that still holds leases instead. A certificate signed outside the enrollment endpoint and renewal (for example by hand with `src/ca.rs`) is not in `node_certs`; revoke its serial with `Store::revoke_cert`. Removal does not cut the node's access to rqlite when rqlite's own TLS does not check the deny list.
 
 ## Release signing
 
@@ -544,7 +584,8 @@ Tests: `tests/updater.rs` runs the updater against a release server in the test,
 - **Simulators share one preferences table.** Every account can write it. See [Simulators share one preferences table](#simulators-share-one-preferences-table).
 - **Tunnels use the shared loopback.** Any local process can connect to an open tunnel's port on the host while it is open, and so reach the developer's dev server. See [Tunnels (`seiji forward`)](#tunnels-seiji-forward).
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
-- **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes. A node certificate is valid 30 days.
+- **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes, but its lease requests are refused from then on. A node certificate is valid 30 days.
+- **A join token is pasted on the new host.** `seiji node join --token -` reads it from stdin; it is never on a command line. Whoever can read that terminal can see it; it is short-lived and single-use by default.
 - **The root updater restarts between two answers.** It asks the daemon before the download and right before the restart; a lease that starts in between ends with `server_shutdown`. Its health check sees `seiji --version` of the file and `/healthz`, not which commit the running daemon reports. See [The root updater](#the-root-updater).
 
 ## Operator checklist

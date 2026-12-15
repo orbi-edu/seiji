@@ -123,7 +123,7 @@ A **model** is a name that agents pass as `model`, with what it means on its pla
 
 Each `seiji serve` is a **node**: `cluster.nodeId`, or `local` on a single host. Every lease belongs to the node that runs its device (`leases.node_id`). The node writes its row in the `nodes` table at start and at every heartbeat: its addresses, the platforms with capacity and offered models, host facts, labels, its commit, and the time ([architecture.md](architecture.md#nodes-and-the-heartbeat)). `seiji cluster nodes` lists them.
 
-A node's **state** is `active`, `draining` or `lost`. `seiji cluster drain <node>` stops new leases on the node: its admission refuses them with `this host (node "<node>") is draining and takes no new leases; try again later`. Its leases run to their end. `seiji cluster undrain <node>` makes it `active` again.
+A node's **state** is `active`, `draining`, `pending` (enrolled, waiting for `seiji cluster approve`), `removed` or `lost`. `seiji cluster drain <node>` stops new leases on the node: its admission refuses them with `this host (node "<node>") is draining and takes no new leases; try again later`. Its leases run to their end. `seiji cluster undrain <node>` makes it `active` again. The lost-node job never marks a `pending` or `removed` node.
 
 ### Lost nodes
 
