@@ -7,7 +7,8 @@
 Seiji runs on one host today. This proposal runs it on many hosts: Macs for iOS (EC2 Macs and a
 cluster of Mac minis), and machines for Android. Every node holds a full copy of the state, any
 node can answer any request, and the cluster keeps working when a node goes down. A **control
-node**, with no devices, holds a vote, coordinates and lets new nodes join with one command. The
+node**, with no devices, holds a vote and lets new nodes join with one command. No node is a
+leader: every cluster job is a conditional write that any node can make. The
 nodes talk over any private network that reaches them all: Cloudflare Mesh, a Tailscale tailnet,
 or a local LAN.
 
@@ -21,7 +22,7 @@ or a local LAN.
 - [Joining a node](#joining-a-node)
 - [Admission and placement](#admission-and-placement)
 - [Routing a request to its lease](#routing-a-request-to-its-lease)
-- [The coordinator](#the-coordinator)
+- [Cluster jobs, without a leader](#cluster-jobs-without-a-leader)
 - [The control node](#the-control-node)
 - [Failures](#failures)
 - [Builds and evidence in S3](#builds-and-evidence-in-s3)
@@ -46,8 +47,8 @@ Goals:
 - **No single point of failure in the state.** Every node keeps a replica of the database. A node
   that goes down catches up when it comes back.
 - **A failed node costs only its own devices.** A node that dies ends its leases with
-  `worker_lost`. The other nodes and their leases keep running. When the coordinator dies,
-  another node takes its place, and no lease ends.
+  `worker_lost`. The other nodes and their leases keep running. There is no leader to lose: any
+  node runs the cluster jobs.
 - **Deploys without killing devices.** A node is drained, upgraded and restarted while the
   others serve.
 - **Any private network.** Nodes reach each other on addresses they advertise, over Cloudflare
@@ -67,14 +68,13 @@ Non-goals:
 
 | Term | Meaning |
 |---|---|
-| **Node** | One host that runs `seiji serve` in a cluster. Every node is a worker, and any node can become the coordinator. |
+| **Node** | One host that runs `seiji serve` in a cluster: a device node or a control node. |
 | **Worker** | The role of a node toward its own devices: it creates, drives and deletes them, and holds their op locks, viewer sessions and tunnels. |
-| **Coordinator** | The one node that runs the cluster-wide jobs: detecting lost nodes, retention, schema migrations. It is elected; see [The coordinator](#the-coordinator). |
+| **Cluster job** | Work that concerns the whole cluster: marking lost nodes, retention, migrations, the update rollout. Every node runs it; Raft and conditional writes make it happen once. See [Cluster jobs, without a leader](#cluster-jobs-without-a-leader). |
 | **Voter** | A node whose replica votes in the consensus. The cluster can write while more than half of its voters are up. |
-| **Control node** | A node with no devices: a voter, the preferred coordinator, the enrollment service and a public entry. It runs on any small Linux or macOS host, in a container, or in Kubernetes; see [The control node](#the-control-node). |
+| **Control node** | A node with no devices: a voter, the enrollment service and a public entry. It runs on any small Linux or macOS host, in a container, or in Kubernetes; see [The control node](#the-control-node). |
 | **Device node** | A node that runs devices (iOS on a Mac, Android on Linux). |
 | **Home node** | The node that runs a lease's device. It is recorded in the lease. |
-| **Term** | A number that grows each time a node becomes coordinator. A write from an older term is refused (fencing). |
 | **Node network** | The private network the nodes talk on: Cloudflare Mesh, a Tailscale tailnet or a LAN. |
 | **Node address** | An address a node advertises on the node network for Raft, rqlite and the node API. A node may advertise several, for example its LAN and its tailnet. |
 | **Cluster CA** | Seiji's certificate authority for the cluster. Every node has a certificate from it; every node-to-node connection checks it. |
@@ -185,20 +185,27 @@ CREATE TABLE nodes (
   started_at INTEGER NOT NULL
 );
 
--- One row: who coordinates, until when, in which term.
-CREATE TABLE coordinator (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  node_id TEXT NOT NULL,
-  term INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+-- One row per release being rolled out: whose turn it is.
+CREATE TABLE rollout (
+  version TEXT PRIMARY KEY,
+  state TEXT NOT NULL,                  -- waiting_approval | running | paused | done | aborted
+  node_order TEXT NOT NULL,             -- JSON list of node ids, canaries first
+  position INTEGER NOT NULL DEFAULT 0,  -- index in node_order of the next node
+  current TEXT,                         -- the node updating now, or NULL
+  since INTEGER NOT NULL,               -- when current or state last changed
+  reason TEXT
 );
+
+-- The schema version, so a migration runs once whichever node runs it.
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 -- leases gains its home node, and the activity the home node flushes.
 ALTER TABLE leases ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local';
 CREATE INDEX leases_active_node ON leases(node_id) WHERE status != 'ended';
 ```
 
-`runs` and `apps` gain an `object_key` (their place in S3). Driver and console ports stay
+`runs` and `apps` gain an `object_key` (their place in S3) and `deleting_by`, `deleting_at` (the
+retention claim). Driver and console ports stay
 per node: `UNIQUE (node_id, driver_port)` among active leases.
 
 ## Nodes and capabilities
@@ -383,56 +390,51 @@ and when the lease ends. The billing rule does not change: a lease ends at a kno
 | Job | Runs on |
 |---|---|
 | `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled` for a lease | its home node, every 15 s, as today |
-| `worker_lost`: end the leases of a node whose heartbeat is too old | the coordinator |
-| Retention of builds and runs: rows and S3 objects | the coordinator |
-| Schema migrations | the coordinator, at the start of its term |
+| `worker_lost`: end the leases of a node whose heartbeat is too old | every node ([Cluster jobs](#cluster-jobs-without-a-leader)) |
+| Retention of builds and runs: rows and S3 objects | every node, each item claimed by one |
+| Schema migrations | the first node that starts with a newer schema |
 
 A lease still ends exactly once, through `Store::end_lease`, now a conditional update
 (`WHERE status != 'ended'`, `RETURNING`): only the caller that changes the row destroys the device
 ([billing rule](../../AGENTS.md)).
 
-## The coordinator
+## Cluster jobs, without a leader
 
-The coordinator is the node that holds the `coordinator` row. Its jobs are few and idempotent,
-because everything that touches a device runs on the device's home node.
+An earlier draft elected a coordinator to run the cluster-wide jobs. It is not needed. Everything
+that touches a device runs on its home node, Raft puts every write in one order, and each cluster
+job is a conditional write: when two nodes run it at once, the first write applies and the second
+changes nothing. A node cut off from the majority cannot write at all, so it cannot act on stale
+facts. An election would add takeover delays, a preference rule and a fencing token on every write,
+and fix nothing that conditional writes do not.
 
-- **Acquire or renew** every 5 s, in one request:
-  `UPDATE coordinator SET node_id = :me, term = term + (node_id != :me), expires_at = unixepoch() + 15
-  WHERE id = 1 AND (node_id = :me OR expires_at < unixepoch()) RETURNING term`.
-  A node that gets a row back is the coordinator for that term.
-- **Fencing.** Every write the coordinator makes carries `AND (SELECT term FROM coordinator) = :term`.
-  A coordinator that lost its row (a pause, a partition) cannot write anything after a new one
-  took over.
-- **Clocks.** rqlite pins `unixepoch()` to the clock of the node that sends the write. Nodes must
-  keep their clocks in sync (macOS `timed`, `chrony` on Linux). A skew of a few seconds only moves
-  the takeover moment; the term keeps it correct. `seiji doctor --cluster` reports the skew.
-- **Takeover.** When the coordinator stops renewing, the first node whose renew finds
-  `expires_at` passed becomes coordinator 15–20 s later. No lease ends because of it.
-- **Preferred: the control node.** Device nodes reboot for Xcode and macOS updates; the control
-  node does not. A device node waits 10 s longer than the control node before it takes an expired
-  row, and a device node that coordinates hands the row back once the control node has
-  heartbeated for 60 s. Without a control node, any node coordinates.
+| Job | How | Why it is safe from many nodes |
+|---|---|---|
+| Lost nodes | Every node, every 15 s: `UPDATE nodes SET state = 'lost' WHERE state != 'lost' AND heartbeat_at < unixepoch() - :lost RETURNING id`, then `end_lease(…, 'worker_lost')` for each active lease of those nodes, ended at its last activity. | Only one write changes each row. `end_lease` is conditional, so a lease ends once. |
+| Retention | Every node, hourly with jitter: claim due builds and runs with `UPDATE … SET deleting_by = :me, deleting_at = unixepoch() WHERE … AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600) RETURNING id`, delete their S3 objects, then the rows. | A claim gives each item to one node; an item whose node died is claimed again after 10 minutes; deleting a missing S3 object is not an error. |
+| Schema migrations | The first node that starts with a newer schema runs each migration as one request that checks and raises `meta.schema_version`. | A second node finds the version already raised. |
+| Model checks | Every node, for itself, at start and when the catalog changes. | Nothing shared. |
+| Update rollout | The `rollout` row and the nodes themselves ([The rollout](#the-rollout)). | A node may start its update only by taking its turn in one conditional write. |
 
-```mermaid
-stateDiagram-v2
-  [*] --> follower
-  follower --> coordinator: renew finds the row expired (term + 1)
-  coordinator --> coordinator: renew every 5 s
-  coordinator --> follower: renew fails or returns no row
-  follower --> follower: another node holds the row
-```
+**Clocks.** rqlite pins `unixepoch()` to the clock of the node that sends the write. Nodes keep
+their clocks in sync (macOS `timed`, `chrony` on Linux). A skew of a few seconds only moves the
+moment a node counts as lost (`workerLostSeconds`, default 60). `seiji doctor --cluster` reports
+the skew.
+
+**What still has an election:** Raft, inside rqlite. Its leader orders the writes and moves to
+another voter when it fails, within a few seconds. Seiji does not build it, configure it per node,
+or depend on which voter leads.
 
 ## The control node
 
 The control node is a node with role `control`: `seiji serve` with no platforms and no capacity,
 next to an rqlite voter. It is the same binary as every other node, so it runs wherever a Linux or
 macOS process runs. It is recommended, not required: a cluster of three or more device nodes in
-different failure domains has its votes already, and any of its nodes can coordinate and enroll.
+different failure domains has its votes already, and any of its nodes can enroll.
 
 | Job | Why there |
 |---|---|
 | Third vote | It is in a failure domain of its own, so one Mac and one Android host can lose either. |
-| Preferred coordinator | It does not reboot for host updates. |
+| Always up | It runs the cluster jobs like every node, and it does not reboot for Xcode or macOS updates. |
 | Enrollment | Join tokens, certificate signing and renewal, the deny list. |
 | Public entry | A connector of the shared hostname; it answers what needs no device and forwards the rest. It carries no video: viewer and forward go to the device node's own hostname. |
 | Admin API | `seiji cluster …` and `seiji user …` from an admin's machine, with an admin token, instead of SSH to a host. |
@@ -483,17 +485,16 @@ Whatever the packaging:
   CA: a root-only file on a plain host, a secret in a container or in Kubernetes, ideally fed from
   a secrets manager. Nodes trust the root, so the enrollment CA can be replaced.
 - **If it is down:** device nodes keep their leases, the cluster keeps writing while the other
-  voters are a majority (three voters: both device nodes up), another node coordinates, and no
-  host can join until it is back.
+  voters are a majority (three voters: both device nodes up), the other nodes run the cluster
+  jobs, and no host can join until it is back.
 
 ## Failures
 
 | Failure | What happens | Cost |
 |---|---|---|
-| A worker dies (power, crash that does not restart) | Its heartbeat stops. After `workerLostSeconds` (default 60) the coordinator marks it `lost` and ends its leases `worker_lost`, billed up to the last activity written. New admissions skip it. | Its devices. Agents get "the lease ended: worker_lost" and acquire again. |
+| A worker dies (power, crash that does not restart) | Its heartbeat stops. After `workerLostSeconds` (default 60) the first node to notice marks it `lost` and ends its leases `worker_lost`, billed up to the last activity written. New admissions skip it. | Its devices. Agents get "the lease ended: worker_lost" and acquire again. |
 | A worker restarts | At start it ends its own leftover leases with `server_restart` and deletes its `seiji-` simulators, as today, then heartbeats again. | Its devices. |
 | A worker is cut off from the cluster | It cannot write. After `workerLostSeconds` without a successful heartbeat it stops its leases itself and deletes their devices, because the cluster has ended them. Back in touch, it deletes any device whose lease row says `ended`. | Its devices. Never two holders of one device. |
-| The coordinator dies | Another node takes over within about 20 s. | Nothing for leases. Retention and lost-node checks wait 20 s. |
 | A voter dies | The cluster keeps writing while a majority is up. The voter catches up from the log or a snapshot when it comes back. | Nothing, within quorum. |
 | The majority is lost | No writes anywhere: no admission, no lease end. Running devices keep working; tool calls that need no write keep working. | New devices, until a majority is back. |
 | S3 is unreachable | Uploads and run ends retry; a run's files wait on its home node. | Late downloads. |
@@ -514,7 +515,7 @@ Whatever the packaging:
   `copy_out`, only manifest files are served, only to their owner, and every byte counts against
   `evidence.maxBytesPerUser` (now summed over `runs` across the cluster).
 - Downloads stream from S3 through the node; S3 is never exposed and links stay Seiji URLs.
-- Retention deletes the rows and the objects (the coordinator). A lifecycle rule on the bucket
+- Retention deletes the rows and the objects (any node, each item claimed once). A lifecycle rule on the bucket
   deletes anything older than the longest retention, as a backstop.
 - Nodes outside AWS (Mac minis) get credentials through IAM Roles Anywhere with a certificate
   from Seiji's CA, so no long-lived access key sits on a host.
@@ -658,7 +659,7 @@ A new `cluster` section. Without it, `seiji serve` runs as today: one node, a lo
 | Task | Command |
 |---|---|
 | See the nodes, their state, capabilities, load, commit, heartbeat | `seiji cluster nodes` |
-| See the coordinator and its term, the Raft leader and the voters | `seiji cluster status` |
+| See the Raft leader and the voters, the schema version and any rollout | `seiji cluster status` |
 | Stop new leases on a node, let its leases finish | `seiji cluster drain <node>` (then `undrain`) |
 | Check a node: quorum, every peer on every address, mTLS, certificate expiry, clock skew, S3, version skew | `seiji doctor --cluster` |
 | Add a node | `seiji cluster token create`, then `sudo seiji node join …` on the host ([Joining a node](#joining-a-node)) |
@@ -733,45 +734,54 @@ systemd service on Linux.
 
 ### The rollout
 
+The rollout has no conductor. A `rollout` row says whose turn it is, and each node moves it on when
+its own part is done.
+
 ```mermaid
 sequenceDiagram
   participant GH as GitHub release
-  participant C as Coordinator
-  participant N as Node (daemon)
-  participant U as Node (root updater)
-  C->>GH: poll (every 5 min): manifest and signature
-  C->>C: policy: channel, auto or approved, window, schema, updates_from
-  C->>N: draining (reason: update to 1.8.0)
-  N->>N: no new leases; current leases end on their own
+  participant R as rollout row (rqlite)
+  participant N as Node whose turn it is (daemon)
+  participant U as Same node (root updater)
+  N->>GH: poll (every 15 min, conditional request): manifest and signature
+  N->>R: INSERT the release if new and allowed (order: canaries, then fewest leases)
+  N->>R: take the turn: SET current = me WHERE current IS NULL AND node_order[position] = me
+  N->>N: draining: no new leases; current leases end on their own
   U->>N: may I restart? (loopback, every 30 s)
-  N-->>U: yes, 1.8.0 (0 leases)
+  N-->>U: yes, 1.8.0 (0 leases, in the window)
   U->>GH: download its target's artifacts
   U->>U: verify SHA-256 and signature, host requirements; install; restart the daemon
-  N->>C: heartbeat with the new commit, health checks pass
-  C->>N: active again; next node
-  Note over U,N: no healthy heartbeat within the timeout: U puts back the previous version
+  N->>N: new version: health checks pass
+  N->>R: done: SET current = NULL, position = position + 1
+  Note over U,N: no healthy start within the timeout: U puts back the previous version
 ```
 
-1. **Find.** The coordinator reads the newest release of its channel every 5 minutes and checks
-   the signature too. A bad signature stops the rollout and logs an error.
+1. **Find.** Every node checks the newest release of its channel every 15 minutes with a
+   conditional request, and checks the signature. The first node that finds a newer, signed,
+   allowed release inserts its `rollout` row (`INSERT OR IGNORE` on the version), with the order
+   of the nodes. A bad signature inserts nothing and logs an error.
 2. **Decide.** The cluster policy (`settings` table, `seiji cluster update …`):
-   - `mode`: `auto`, or `approve`, where `seiji cluster update approve <version>` starts it;
+   - `mode`: `auto`, or `approve`, where the row waits in `waiting_approval` until
+     `seiji cluster update approve <version>`;
    - `window`: the UTC hours in which a node may restart;
    - `canary`: the nodes that go first, and how long they run before the next node (`soakMinutes`);
    - `drainMaxMinutes`: how long to wait for a node's leases to end. The default is the longest
      lease (60). An update never ends a lease; a node whose leases do not end in time waits for the
-     next window.
-3. **Check before.** The rollout starts only if the database schema is within the release's
+     next window and keeps its turn.
+3. **Check before.** A row is inserted only if the database schema is within the release's
    `schema` range and every node runs at least `updates_from`.
-4. **One node at a time.** Canaries first, then the node with the fewest leases. The node drains,
-   its root updater installs and restarts, and the coordinator waits for health.
+4. **One node at a time.** The node at `position` takes its turn with one conditional write, so
+   two nodes never update together. It drains, its root updater installs and restarts, and the
+   new daemon checks its health.
 5. **Health.** Within `healthSeconds` (default 300) the new daemon must start, see a majority,
    heartbeat with the new commit and pass its self-check: simulator preferences table, `axe`,
    `seiji-sim`, every peer reachable, S3, and a `seiji doctor` boot as the operator's check user.
-   Then the node is active again.
+   Then it frees the turn (`position + 1`, `current` empty) after `soakMinutes` if it is a canary.
 6. **Failure.** The root updater puts the previous version back and restarts by itself, without
-   the cluster. The coordinator pauses the rollout and logs why; `seiji cluster update resume` or
-   `abort` goes on.
+   the cluster; the daemon, back on the old version, sets the row to `paused` with the reason. If
+   the node does not come back at all, any node pauses the row once `current` has held the turn
+   longer than `healthSeconds` plus `drainMaxMinutes`. `seiji cluster update resume` or `abort`
+   goes on.
 
 A single host without a cluster uses the same root updater: the daemon answers "yes" when it has
 no lease and the hour is in the window.
@@ -816,8 +826,14 @@ The steps, their order and what proves each done are in [cluster-plan.md](cluste
 - **Raft inside Seiji (`openraft`).** No second process, but Seiji would own the log storage,
   snapshots, membership changes and their failure tests: the hardest code in the system.
 - **dqlite.** Like rqlite, embedded, but Linux only: it cannot run on the Macs.
-- **A coordinator that owns every device (thin workers).** A coordinator failover would lose the
-  op locks and sessions of every lease, which is what kills devices on a restart today.
+- **An elected coordinator** (a lease row with terms, renewed every few seconds). Takeover delays,
+  a preference rule for the control node, and a fencing check on every write, for jobs that
+  conditional writes already make safe ([Cluster jobs, without a leader](#cluster-jobs-without-a-leader)).
+- **One database on the control node, no replicas.** No Raft at all, but the control node becomes
+  the single point of failure for every admission and every lease end; device nodes would have to
+  queue their writes while it is down.
+- **A control node that owns every device (thin workers).** Its restart would lose the op locks
+  and sessions of every lease, which is what kills devices on a restart today.
 - **A self-built proxy as the only public entry.** One more hop for video, and a single point of
   failure that the tunnel's connectors on every node already avoid.
 - **Model definitions in each node's config.** Two nodes could give one name different devices;

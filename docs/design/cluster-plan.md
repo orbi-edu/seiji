@@ -11,7 +11,7 @@
 | M2. Replicated store | C3, C4, K1 | The state lives in rqlite; nodes publish what they run against a model catalog; a control node image exists |
 | M3. Join | C5, C6, K2, I2 | A cluster starts with `seiji cluster init`; the control node runs on a plain host, in a container or in Kubernetes (yours: Kubernetes); a host joins with `seiji node join` over Mesh, a tailnet or a LAN |
 | M4. Two device nodes | C7, I1, I3 | The Mac and the Linux Android host serve one URL; leases land on the node that can run them |
-| M5. Failover and cut over | C8, C9, I4 | A lost node costs only its leases; the coordinator moves without ending any; production runs as a cluster |
+| M5. Failover and cut over | C8, C9, I4 | A lost node costs only its leases, and no node is a leader to lose; production runs as a cluster |
 | M6. Operations | C10, C11, R2, R3, R4, K3, I5 | S3, remote admin, signed updates rolled out node by node, backups |
 
 ```mermaid
@@ -155,16 +155,19 @@ end, and reaps its own leases. Billing stays the same.
 - Done: the existing reaper tests pass per node; a test shows at most one activity write per
   30 s during a burst of operations.
 
-### C9. Coordinator and lost nodes
+### C9. Lost nodes and cluster jobs, with no leader
 
-The `coordinator` row with terms and fencing, the control node's preference and hand-back,
-`worker_lost` (new end reason in [concepts.md](../concepts.md) and [glossary.md](../glossary.md)),
-self-fencing of a node cut off from the store, retention moved to the coordinator.
+Every node runs the cluster jobs as conditional writes ([cluster.md](cluster.md#cluster-jobs-without-a-leader)):
+marking lost nodes and ending their leases `worker_lost` (new end reason in
+[concepts.md](../concepts.md) and [glossary.md](../glossary.md)), retention with per-item claims,
+schema migrations guarded by `meta.schema_version`. A node cut off from the store stops its own
+leases after `workerLostSeconds`.
 
 - Needs: C8.
-- Done: in-process tests: stopping node B's heartbeat ends only B's leases as `worker_lost`;
-  stopping the coordinator hands over within 20 s and ends no lease; the control node takes the
-  row back when it returns; a coordinator with an old term writes nothing.
+- Done: in-process tests with three nodes on one database: stopping node B's heartbeat ends only
+  B's leases as `worker_lost`, once, while A and C both run the job; two nodes running retention
+  at once delete each item once; two nodes starting with a new schema migrate once; a node that
+  cannot write ends its own leases and nobody else's.
 
 ### C10. Builds and evidence in S3
 
@@ -270,13 +273,15 @@ the window. Needs the [security.md](../security.md) review for a new root subcom
 
 ### R4. Cluster rollout
 
-The coordinator's rollout: policy, drain, one device node at a time, health gate, pause and
-resume. A control node on a plain host takes the same path; one in a container or in Kubernetes
+The `rollout` row: policy, insert by the first node that finds a release, turns taken with one
+conditional write, drain, health gate, pause and resume, and the pause of a turn held too long.
+A control node on a plain host takes the same path; one in a container or in Kubernetes
 follows its image through that deployment tooling.
 
 - Needs: R3 and C9.
-- Done: on a three-node test cluster, a release reaches every node in turn with no lease ended,
-  and a broken release stops after the canary.
+- Done: on a three-node test cluster, a release reaches every node in turn with no lease ended and
+  never two nodes at once; a broken release stops after the canary; a node that dies during its
+  turn pauses the rollout instead of blocking it.
 
 ## Infrastructure
 
