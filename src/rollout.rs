@@ -10,6 +10,7 @@
 //! held too long ([`Pool::rollout_job`]).
 
 use anyhow::Result;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{ACTIVE, DRAINING};
@@ -99,9 +100,11 @@ pub enum Turn {
 
 impl Pool {
     /// The answer to the updater's question on a node of a cluster. Inserts the release's
-    /// rollout when none exists, joins its order when this node is not in it (it joined later),
-    /// and takes or keeps the turn. A node in turn drains, and may restart once it has no
-    /// lease. A skipped release pauses the rollout when it is this node's turn.
+    /// rollout when none exists, no other rollout is unfinished and no rollout is of a newer
+    /// version; joins its order when this node is not in it (it joined later); and takes or
+    /// keeps the turn. A node in turn drains, and may restart once it has no lease. Outside the
+    /// updater's window it only records the question: it takes no turn and never restarts. A
+    /// skipped release pauses the rollout when it is this node's turn.
     pub(crate) async fn rollout_turn(&self, q: &Question) -> Result<Turn> {
         let me = &self.config.node().node_id;
         let at = now();
@@ -112,25 +115,37 @@ impl Pool {
             }
             return Ok(Turn::Wait(why));
         }
-        let updates = &self.config.node().updates;
-        let (order, canaries) = self.rollout_order().await?;
-        let new = NewRollout {
-            version: &q.version,
-            commit: &q.commit,
-            state: if updates.mode == UpdateMode::Auto { RUNNING } else { WAITING_APPROVAL },
-            order: &order,
-            canaries,
-            soak_seconds: (updates.soak_minutes * 60) as i64,
-            drain_seconds: (updates.drain_max_minutes * 60) as i64,
-            health_seconds: updates.health_seconds as i64,
-            schema: q.schema,
-            at,
-        };
-        if self.store.insert_rollout(&new).await? {
-            tracing::info!(version = %q.version, ?order, state = new.state, "rollout of a new release");
+        let version = Version::parse(&q.version)?;
+        let rollouts = self.store.rollouts().await?;
+        if !rollouts.iter().any(|r| r.version == q.version) {
+            let newer = rollouts.iter().filter_map(|r| Version::parse(&r.version).ok()).filter(|v| *v > version).max();
+            if let Some(newer) = newer {
+                return Ok(Turn::Wait(format!("release {version} is older than the rollout of {newer}")));
+            }
+            let updates = &self.config.node().updates;
+            let (order, canaries) = self.rollout_order().await?;
+            let new = NewRollout {
+                version: &q.version,
+                commit: &q.commit,
+                state: if updates.mode == UpdateMode::Auto { RUNNING } else { WAITING_APPROVAL },
+                order: &order,
+                canaries,
+                soak_seconds: (updates.soak_minutes * 60) as i64,
+                drain_seconds: (updates.drain_max_minutes * 60) as i64,
+                health_seconds: updates.health_seconds as i64,
+                schema: q.schema,
+                at,
+            };
+            if self.store.insert_rollout(&new).await? {
+                tracing::info!(version = %q.version, ?order, state = new.state, "rollout of a new release");
+            }
         }
         if self.store.join_rollout(&q.version, me, &self.commit, at).await? {
             tracing::info!(version = %q.version, "this node joins the end of the rollout's order");
+        }
+        if q.outside_window {
+            self.store.keep_turn(&q.version, me, at).await?;
+            return Ok(Turn::Wait("outside the updater's windowHours: no turn and no restart now".into()));
         }
         if self.store.take_turn(&q.version, me, &self.commit, at).await? {
             *self.rollout_held.lock().expect("rollout mutex") = Some(q.version.clone());
@@ -145,7 +160,8 @@ impl Pool {
 
     /// The nodes of a new rollout, `active` or `draining`: the configured canaries that exist,
     /// in order, then the others by fewest active leases, then id. Without configured canaries
-    /// the first node is the canary.
+    /// the first `active` node of that order is the one canary and goes first: a drained node
+    /// would soak without leases.
     async fn rollout_order(&self) -> Result<(Vec<String>, i64)> {
         let nodes = self.store.nodes().await?;
         let leases = self.store.active_leases().await?;
@@ -155,11 +171,16 @@ impl Pool {
         if !ids.contains(&me) {
             ids.push(me);
         }
-        let canary: Vec<String> =
+        let mut canary: Vec<String> =
             self.config.node().updates.canary.iter().filter(|c| ids.contains(&c.as_str())).cloned().collect();
         let mut rest: Vec<&str> = ids.into_iter().filter(|id| !canary.iter().any(|c| c == id)).collect();
         rest.sort_by_key(|id| (leases.iter().filter(|l| l.node_id == *id).count(), *id));
-        let canaries = if canary.is_empty() { 1 } else { canary.len() as i64 };
+        if canary.is_empty() {
+            let active = |id: &&str| nodes.iter().any(|n| n.id == *id && n.state == ACTIVE);
+            let first = rest.iter().position(active).unwrap_or(0);
+            canary.push(rest.remove(first).to_string());
+        }
+        let canaries = canary.len() as i64;
         Ok((canary.into_iter().chain(rest.into_iter().map(String::from)).collect(), canaries))
     }
 
@@ -168,6 +189,13 @@ impl Pool {
         let rollouts = self.store.rollouts().await?;
         let v = &q.version;
         let Some(r) = rollouts.iter().find(|r| r.version == *v) else {
+            let open = [WAITING_APPROVAL, RUNNING, PAUSED];
+            if let Some(o) = rollouts.iter().find(|o| open.contains(&o.state.as_str())) {
+                return Ok(format!(
+                    "release {v} waits until the rollout of {} ({}) is done or aborted: at most two versions run at once",
+                    o.version, o.state
+                ));
+            }
             let schema = self.store.schema_version().await?;
             let range = q.schema;
             return Ok(format!(
@@ -189,14 +217,17 @@ impl Pool {
     }
 
     /// The rollout job, which every node of a cluster runs every 15 s. For any node: pauses a
-    /// turn held too long (no word from the node's updater for `drainMaxMinutes` +
-    /// `healthSeconds`, no healthy heartbeat within `healthSeconds` of its restart, or a turn
-    /// not passed on after its soak), and passes over a removed node. For this node: passes
-    /// over its place when it already runs the release; in turn, back on the release's commit
-    /// with a heartbeat, it is healthy, undrains, and passes the turn on after the soak time of
-    /// a canary; restarted after it was told it may restart but on another commit, it pauses the
-    /// rollout (its updater put the previous version back); it lets go of a turn whose rollout
-    /// is paused or aborted unless its restart is under way.
+    /// rollout whose turn waits too long ([`Store::pause_held_turns`]: a restart with no healthy
+    /// heartbeat within `healthSeconds`, no word from the updater of the node in turn or next
+    /// for `drainMaxMinutes` + `healthSeconds`, a turn not passed on), and passes over a removed
+    /// node. For this node: passes over its place when it already runs the release; in turn,
+    /// back on the release's commit with a heartbeat, it is healthy, undrains after
+    /// `healthSeconds`, and passes the turn on then, or after the soak time of a canary; on
+    /// another commit in a process that did not take the turn after it was told it may
+    /// restart, it pauses the rollout (its updater put the previous version back); it lets go
+    /// of a turn whose rollout is paused or aborted unless its restart is under way.
+    ///
+    /// [`Store::pause_held_turns`]: crate::store::Store::pause_held_turns
     pub async fn rollout_job(&self) -> Result<()> {
         let me = &self.config.node().node_id;
         let at = now();
@@ -214,14 +245,17 @@ impl Pool {
             if r.current.as_deref() != Some(me.as_str()) {
                 continue;
             }
+            let held = self.rollout_held.lock().expect("rollout mutex").as_deref() == Some(r.version.as_str());
             if r.commit == self.commit {
-                if self.store.turn_healthy(&r.version, me, lost_after, at).await? {
+                // A process that has not found itself healthy yet started since: healthy from now.
+                if self.store.turn_healthy(&r.version, me, !held, lost_after, at).await? {
                     tracing::info!(version = %r.version, "rollout: this node runs the release and is healthy");
+                    *self.rollout_held.lock().expect("rollout mutex") = Some(r.version.clone());
                 }
-                if let Some(state) = self.store.pass_turn(&r.version, me, at).await? {
+                if let Some(state) = self.store.pass_turn(&r.version, me, lost_after, at).await? {
                     tracing::info!(version = %r.version, state, "rollout: this node passes the turn on");
                 }
-            } else if self.rollout_held.lock().expect("rollout mutex").as_deref() != Some(r.version.as_str()) {
+            } else if !held {
                 let why = format!(
                     "node {me} restarted on commit {} after its update to {} (commit {}): its updater put the previous version back, or the release did not start",
                     short(&self.commit),

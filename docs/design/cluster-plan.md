@@ -1053,12 +1053,15 @@ milestone graph, C6 is done when both are.
   - Changed from the design: **the root updater finds the release, not the daemon.** It
     already fetches and verifies every 15 minutes, so the daemon needs no manifest URL, key or
     channel. The socket now carries a question: the updater writes one JSON line,
-    `updater::Question { version, commit, schema, skipped }` from the verified manifest, then
-    reads `Answer { active_leases, draining, may_restart, wait }`. `updater::ask(socket,
-    &question)`; `updater::answer(pool, &question)` is the seam the tests call. A skip (channel,
-    `updates_from`, failed marker, host requirements) is told too (`skipped: Some(why)`), and
-    pauses a running rollout at that node's place (`Store::skip_turn`). security.md has the new
-    protocol. The first R4 release is rolled out by pre-R4 updaters, which ask nothing.
+    `updater::Question { version, commit, schema, skipped, outside_window }` from the verified
+    manifest, then reads `Answer { active_leases, draining, may_restart, wait }`.
+    `updater::ask(socket, &question)`; `updater::answer(pool, &question)` is the seam the tests
+    call. A skip (channel, `updates_from`, failed marker, host requirements) is told too
+    (`skipped: Some(why)`), and pauses a running rollout at that node's place
+    (`Store::skip_turn`). Outside `windowHours` the updater asks with `outside_window: true` and
+    ignores the answer; the daemon only refreshes `asked_at` (`Store::keep_turn`) and never says
+    Restart. security.md has the new protocol. The first R4 release is rolled out by pre-R4
+    updaters, which ask nothing.
   - Policy: `cluster.updates` (`mode` `approve`|`auto`, `canary`, `soakMinutes` 30,
     `drainMaxMinutes` 60, `healthSeconds` 300) in `seiji.json`, not a `settings` table yet. The
     inserting node writes `soak_seconds`, `drain_seconds`, `health_seconds` and `canaries` into
@@ -1068,22 +1071,32 @@ milestone graph, C6 is done when both are.
     (cluster.md has the table). JSON1 (`json_extract`, `json_insert '$[#]'`, `json_each`,
     `json_array_length`) runs on both backends. `tests/store.rs` now drops `rollout` for the
     "newest migration" test: a later migration moves it again.
-  - Store writes (all conditional, all `execute_idempotent`): `insert_rollout` (schema range in
-    the `WHERE`; aborts other unfinished rows but the newest by `created_at`), `join_rollout`
-    (appends a late node; `done` runs again), `take_turn` (refresh or take, at the position,
-    only while no row has `current`, and drain, in one transaction), `restart_turn` (no active
-    lease, in SQL), `turn_healthy` (the node's heartbeat has `commit_sha`, then undrain if
-    `drained`), `pass_turn` (after the soak of a canary), `release_turn` and `fail_turn`
-    (`end_turn`), `pass_position` (a node that runs the release already), `skip_removed`,
-    `pause_held_turns`, `set_rollout_state` (admin).
+  - Store writes (all conditional, all `execute_idempotent`): `insert_rollout` (schema range and
+    "no other unfinished row" in the `WHERE`), `join_rollout` (appends a late node; `done` runs
+    again), `take_turn` (refresh or take, at the position, only while no row has `current`, and
+    drain, in one transaction), `restart_turn` (no active lease, in SQL; sets `restart_at` at
+    every yes), `keep_turn`, `turn_healthy` (the node's heartbeat has `commit_sha`; `again` resets
+    `healthy_at` for a new process; undrain only `healthSeconds` after `healthy_at`), `pass_turn`
+    (`healthSeconds` after `healthy_at`, plus the soak for a canary, which must be `active` with
+    a fresh heartbeat on the release), `release_turn` and `fail_turn` (`end_turn`),
+    `pass_position`, `skip_removed`, `pause_held_turns`, `set_rollout_state` (admin).
   - Decisions: the drain timeout lets the turn wait (cluster.md): a node keeps its turn and
-    drains while its updater asks (`asked_at`); only `drainMaxMinutes + healthSeconds` without an
-    ask pauses it. `healthSeconds` counts from `restart_at`. A turn held too long is cleared (and
-    undrained), the position stays: resume gives that node its turn again. A node back on the
+    drains while its updater asks (`asked_at`, also outside the window); only `drainMaxMinutes +
+    healthSeconds` without an ask clears and pauses it. `healthSeconds` counts from the last
+    `restart_at` (the updater's second ask, right before its restart). A restart that does not
+    come back healthy in time pauses the rollout but keeps `current` and the drain until the
+    node heartbeats again on either commit (or is removed): its rollback may be under way, and
+    the one-turn guard stays. A next node that has not taken its turn for `drainMaxMinutes +
+    healthSeconds` (`max(since, asked_at)`) pauses it, naming the node and its state: a `lost`
+    node is paused for, not skipped, so it gets the release when it is back. A node back on the
     old commit is detected by the daemon: `current = me`, `restart_at` set, another commit, and
-    this process never took the turn (`Pool::rollout_held`, in memory). A restart during the
-    drain (before `restart_at`) keeps the turn. Pause and abort do not clear a turn whose
-    restart is under way; the node lets go when it is back, or `pause_held_turns` does.
+    this process never took the turn nor found itself healthy (`Pool::rollout_held`, in
+    memory), also during a canary's soak. A restart during the drain (before `restart_at`) keeps
+    the turn. Pause and abort do not clear a turn whose restart is under way. The default canary
+    is the first `active` node. One unfinished rollout at a time: a newer release (semver, in
+    Rust from a read; the SQL guard keeps it to one row) waits; publishing one mid-rollout stalls
+    the older rollout until it pauses, and only an abort lets the newer one start (then three
+    versions can run until it is done).
   - `Pool::commit` replaces `crate::COMMIT` in the heartbeat; `Pool::with_commit` is the test
     seam. The harness's `Node` has `stop`; `Nodes::stop(i)` and `Nodes::restart(i, commit)`.
     `tests/rollout.rs` runs nodes with `"nodeApi": null` (a restart rebinds no port) and calls

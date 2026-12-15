@@ -91,8 +91,8 @@ pub struct Pool {
     next_retention: StdMutex<i64>,
     /// The commit this node runs and reports in its heartbeat: the binary's.
     pub(crate) commit: String,
-    /// The release whose rollout turn this process took or kept. A node in turn that does not
-    /// hold it here has restarted since ([`Pool::rollout_job`]).
+    /// The release whose rollout turn this process took, kept, or found itself healthy in. A
+    /// node in turn that does not hold it here has restarted since ([`Pool::rollout_job`]).
     pub(crate) rollout_held: StdMutex<Option<String>>,
 }
 

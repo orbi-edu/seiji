@@ -236,12 +236,22 @@ pub struct Question {
     /// The updater does not take the release, for this reason: the rollout pauses at this node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
+    /// The hour is outside `windowHours`: the updater will not restart now, whatever the
+    /// answer. It asks so that a node in turn, or next, still counts as there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside_window: bool,
 }
 
 impl Question {
     pub fn of(release: &Verified) -> Self {
         let m = &release.manifest;
-        Self { version: release.version.to_string(), commit: m.commit.clone(), schema: m.schema, skipped: None }
+        Self {
+            version: release.version.to_string(),
+            commit: m.commit.clone(),
+            schema: m.schema,
+            skipped: None,
+            outside_window: false,
+        }
     }
 }
 
@@ -581,6 +591,10 @@ pub async fn run(
     }
     let hour = time::OffsetDateTime::now_utc().hour();
     if !config.window_hours.contains(&hour) {
+        let outside = Question { outside_window: true, ..question.clone() };
+        if let Err(e) = ask(&config.question_socket, &outside).await {
+            tracing::warn!("telling the daemon that this hour is outside windowHours: {e:#}");
+        }
         return Ok(Outcome::Deferred(format!("{hour}:00 UTC is outside windowHours")));
     }
     if let Some(reason) = not_now(&config.question_socket, &question).await {

@@ -15,7 +15,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Budget (unlimited)** | When `monthlyUnlimited` is true, admission and the reaper skip the monthly budget check. The numeric `monthlyMinutes` is preserved for switching back, and usage is still metered. |
 | **Build** | An app file that a user uploaded (`POST /v1/apps`) or that Seiji downloaded (`install_app` with `url`), with the id `a_<12 hex>`, kept `appRetentionHours` or until its owner deletes it (`DELETE /v1/apps/{app_id}`), at most the user's `maxBuilds` (or `maxBuildsPerUser`) per user. |
 | **Capacity** | The limit of simultaneous devices for each platform on one node (`capacity.ios`, `capacity.android`). |
-| **Canary** | A node that updates first in a rollout (`cluster.updates.canary`, else the node with the fewest active leases) and keeps the turn for its soak time before the next node's turn. |
+| **Canary** | A node that updates first in a rollout (`cluster.updates.canary`, else the `active` node with the fewest active leases) and keeps the turn for its soak time, `active` and taking leases, before the next node's turn. |
 | **Capture** | A recording that runs for the whole of an iOS run: the screen video (`simctl io recordVideo`, stopped with SIGINT) or the unified-log stream into `app.log`. |
 | **Cluster CA** | The certificate authority of a cluster, made by `seiji cluster ca init`: an offline root and, under it, the enrollment CA that signs node certificates. Every node trusts only the root. |
 | **Console port** | The even port from `android.consolePortRange` that Seiji passes to the emulator as `-port`; the emulator also uses the next port, and its serial is `emulator-<console port>`. |

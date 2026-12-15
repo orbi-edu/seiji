@@ -311,7 +311,7 @@ A new release reaches the nodes of a cluster one at a time, canaries first, with
   since  42s ago
 ```
 
-The turn shows as `next: <node>`, `<node> drains`, `<node> restarts`, `<node> is healthy` (a canary in its soak time) or, when it is done, `every node`.
+The turn shows as `next: <node>`, `<node> drains`, `<node> restarts`, `<node> is healthy` (it waits out `healthSeconds`, and a canary its soak time) or, when it is done, `every node`.
 
 | Command | From | To |
 |---|---|---|
@@ -637,7 +637,7 @@ A run takes these steps, and stops at the first that says no. The running versio
 2. Check the signature with `publicKey` (default: the key the binary pins), and the fields, as [`seiji release verify`](#seiji-release) does. A release older than the running version is refused, unless `allowDowngrade` is `true`.
 3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before. It tells the daemon that it skips the release, so that a cluster's rollout pauses when it is this node's turn.
 4. Check the host requirements of the manifest's `host`, each a `>=X.Y` string: `macos` (`sw_vers -productVersion`), `xcode` (`xcodebuild -version`) and `axe` (`axe --version`), run as `nobody`. Linux checks none of them, and a requirement the updater does not know is not checked.
-5. Defer outside `windowHours` (UTC).
+5. Defer outside `windowHours` (UTC). In a cluster it first tells the daemon, so that the node keeps its rollout turn; it does not restart, whatever the answer.
 6. Ask the daemon on `questionSocket` whether it may restart now for this release (its version, commit and schema range). A single host may when it has no active lease. A node of a cluster may when it holds the release's [rollout](concepts.md#rollouts) turn and its leases have ended; the first node whose updater asks starts the rollout. No answer defers too.
 7. Download the target's files (`seiji`, and `seiji-sim` when `simBin` is set), check each size and SHA-256 against the manifest, and unpack them into a staging directory in `installDir`. Ask the daemon again, since the download takes a while.
 8. Keep the running version's files in `<installDir>/<running version>/` for a rollback, move the new ones to `<installDir>/<version>/`, then install each file: a copy to `<bin>.new`, then a rename over `<bin>`.

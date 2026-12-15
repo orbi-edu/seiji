@@ -794,50 +794,68 @@ sequenceDiagram
 
 1. **Find.** Every node's root updater checks the newest release of its channel every 15 minutes,
    checks the signature and its own rules (channel, `updates_from`, a release that failed there,
-   host requirements, `windowHours`), then asks its daemon on the question socket with the
-   release's version, commit and schema range. The first daemon asked about a release inserts its
-   `rollout` row (`INSERT … ON CONFLICT DO NOTHING` on the version), with the order of the
-   `active` and `draining` nodes. A bad signature asks nothing and logs an error. A node that
-   joins later joins the end of the order when its updater asks. A new row aborts an unfinished
-   row of an older release (`superseded by <version>`), whose nodes no updater asks about any
-   more.
-2. **Decide.** The policy, `cluster.updates` in each node's config, until a `settings` table
+   host requirements), then asks its daemon on the question socket with the release's version,
+   commit and schema range; outside `windowHours` it asks too, saying so. The first daemon asked
+   about a release inserts its `rollout` row (`INSERT … ON CONFLICT DO NOTHING` on the version),
+   with the order of the `active` and `draining` nodes. A bad signature asks nothing and logs an
+   error. A node that joins later joins the end of the order when its updater asks.
+2. **One rollout at a time.** The insert's `WHERE` also requires that no other row is
+   unfinished (`waiting_approval`, `running`, `paused`), and the daemon inserts no row for a
+   release older, by semantic version, than an existing row. So a newer release waits until the
+   older rollout is done or aborted, and at most two versions run at once. Updaters see only the
+   newest release, so a release published during a rollout stalls it until it pauses (step 7);
+   aborting it then lets the newer one start, with three versions until that one is done.
+3. **Decide.** The policy, `cluster.updates` in each node's config, until a `settings` table
    holds it; the node that inserts the row writes it into the row, and every node follows the
    row:
    - `mode`: `auto`, or `approve` (the default), where the row waits in `waiting_approval` until
      `seiji cluster update approve <version>`;
    - `canary`: the nodes that go first, and how long they run before the next node
-     (`soakMinutes`). Without it, the node with the fewest active leases is the one canary;
-   - `drainMaxMinutes` and `healthSeconds`: when a turn is held too long (step 6).
-   The window stays the updater's `windowHours`: it asks only inside it, so a turn starts only
-   there.
-3. **Check before.** A row is inserted only if the database schema is within the release's
+     (`soakMinutes`). Without it, the `active` node with the fewest active leases is the one
+     canary: a drained node would soak without traffic;
+   - `drainMaxMinutes` and `healthSeconds`: when a turn waits too long (step 7). `healthSeconds`
+     must be longer than the updater's `healthTimeoutSeconds` plus the time a restart takes.
+   The window stays the updater's `windowHours`: a node takes its turn and restarts only inside
+   it.
+4. **Check before.** A row is inserted only if the database schema is within the release's
    `schema` range (in the insert's `WHERE`). A node that does not run at least `updates_from`
    skips the release, and its updater says so on the socket: the rollout pauses at its turn.
-4. **One node at a time.** The node at `position` takes its turn with one conditional write, only
+5. **One node at a time.** The node at `position` takes its turn with one conditional write, only
    while no row has a node in turn, so two nodes never update together. It drains (`nodes.state`
    `draining`, in the same request). It may restart only once it has no active lease, in another
-   conditional write that records `restart_at`. **An update never ends a lease**: a node whose
-   leases do not end keeps its turn and keeps draining while its updater asks; each lease still
-   ends by itself (released, idle, `maxLeaseMinutes`). A drain past the window waits for the
-   next window, as the updater asks only inside it.
-5. **Health.** The new daemon is healthy once its heartbeat, written to the store, has the
+   conditional write that records `restart_at`, at each yes: the updater asks again right before
+   its restart. **An update never ends a lease**: a node whose leases do not end keeps its turn
+   and keeps draining while its updater asks (`asked_at`), outside the window too; each lease
+   still ends by itself (released, idle, `maxLeaseMinutes`). A drain past the window waits for
+   the next window.
+6. **Health.** The new daemon is healthy once its heartbeat, written to the store, has the
    release's commit: it started and sees a majority. The fuller self-check (simulator
    preferences table, `axe`, `seiji-sim`, every peer reachable, S3, a `seiji doctor` boot) is not
-   built yet. Healthy, it undrains and takes leases again, and frees the turn (`position + 1`,
-   `current` empty) after `soakMinutes` if it is a canary, at once otherwise; after the last node
-   the row is `done`. A node at `position` that runs the release already passes its place on, and
-   any node passes the place of a `removed` node.
-6. **Failure.** The root updater puts the previous version back and restarts by itself, without
+   built yet. It stays drained for `healthSeconds` after that, while the updater's own health
+   check may still roll it back, then undrains. It frees the turn (`position + 1`, `current`
+   empty) then, or after `soakMinutes` more if it is a canary; a canary passes only while it is
+   `active`, heartbeats on the release, and its daemon did not restart since it was healthy (a
+   new process is healthy from its first heartbeat again). After the last node the row is
+   `done`. A node at `position` that runs the release already passes its place on, and any node
+   passes the place of a `removed` node.
+7. **Failure.** The root updater puts the previous version back and restarts by itself, without
    the cluster. The daemon, back on the old commit after it was told it may restart (it did not
-   take the turn in this process), sets the row to `paused` with the reason and lets go of the
-   turn; a failing canary so stops the rollout before any other node. If the node does not come
-   back at all, any node pauses the row and clears the turn once it is held too long: no healthy
-   heartbeat within `healthSeconds` of `restart_at`, or no word from the node's updater for
-   `drainMaxMinutes` plus `healthSeconds` (`asked_at`). The position stays. `seiji cluster
-   update resume` gives the node at `position` its turn again; `abort` ends the rollout. A
-   paused or aborted row's node in turn lets go of the turn and undrains, unless its restart is
-   under way.
+   take the turn in this process), before or after it was healthy, sets the row to `paused` with
+   the reason and lets go of the turn; a failing canary so stops the rollout before any other
+   node. Any node also pauses the row:
+   - when the node in turn has no healthy heartbeat within `healthSeconds` of `restart_at`. It
+     keeps the turn and the drain: its restart or rollback may still be under way, and no lease
+     should land on a build that may be rolled back, nor another node restart. Its next
+     heartbeat, on either commit, ends the turn (healthy, or failed); removing the node does too;
+   - and clears the turn (undraining the node) when the node in turn gave no word from its
+     updater for `drainMaxMinutes` plus `healthSeconds` before it was told to restart, or did not
+     pass the turn on long after it was healthy;
+   - when the next node has not taken its turn for `drainMaxMinutes` plus `healthSeconds`
+     (`since`, or its last question outside the window): it is lost, its updater is off, or it
+     runs the release from another commit, so its updater never asks.
+   The position stays. `seiji cluster update resume` gives the node at `position` its turn
+   again; `abort` ends the rollout. A paused or aborted row's node in turn lets go of the turn
+   and undrains, unless its restart is under way.
 
 A single host without a cluster uses the same root updater: the daemon answers "yes" when it has
 no lease, and the updater checks the window from its own config.

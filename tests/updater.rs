@@ -391,6 +391,7 @@ async fn a_daemon_with_an_active_lease_defers_the_update() {
         commit: COMMIT.into(),
         schema: seiji::release::Schema { expands_to: 4, requires_at_least: 0 },
         skipped: None,
+        outside_window: false,
     };
     let answer = updater::ask(&w.config.question_socket, &question).await.unwrap();
     assert_eq!(answer, Answer { active_leases: 1, draining: false, may_restart: false, wait: None });
