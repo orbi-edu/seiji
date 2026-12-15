@@ -360,13 +360,13 @@ impl SeijiMcp {
     #[tool(description = "Your device-minute budget for this month, limits, and the devices you hold.")]
     async fn budget_status(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
-        Ok(self.pool.budget(&user).map_or_else(fail, |b| json(&b)))
+        Ok(self.pool.budget(&user).await.map_or_else(fail, |b| json(&b)))
     }
 
     #[tool(description = "Platforms and device models this host offers, with current occupancy.")]
     async fn list_device_models(&self, ctx: RequestContext<RoleServer>) -> Result<CallToolResult, McpError> {
         caller(&ctx)?;
-        Ok(self.pool.models().map_or_else(fail, |m| json(&m)))
+        Ok(self.pool.models().await.map_or_else(fail, |m| json(&m)))
     }
 
     #[tool(
@@ -421,7 +421,7 @@ impl SeijiMcp {
         let user = caller(&ctx)?;
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id)?;
+            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
             self.pool.device_op(&user, lease, DeviceOp::Uninstall { bundle_id: bundle_id.clone() }).await?;
             anyhow::Ok(format!("uninstalled {bundle_id}"))
         }
@@ -438,7 +438,7 @@ impl SeijiMcp {
         let user = caller(&ctx)?;
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id)?;
+            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
             let op = DeviceOp::Launch { bundle_id, arguments: args.arguments, restart: args.restart.unwrap_or(true) };
             self.pool.device_op(&user, lease, op).await
         }
@@ -455,7 +455,7 @@ impl SeijiMcp {
         let user = caller(&ctx)?;
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id)?;
+            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
             self.pool.device_op(&user, lease, DeviceOp::Terminate { bundle_id: bundle_id.clone() }).await?;
             anyhow::Ok(format!("terminated {bundle_id}"))
         }
@@ -517,7 +517,7 @@ impl SeijiMcp {
                 ops.push(DeviceOp::Location(Some((l.latitude, l.longitude))));
             }
             for p in args.permissions {
-                let bundle_id = self.pool.app_or_default(&user, lease, p.bundle_id)?;
+                let bundle_id = self.pool.app_or_default(&user, lease, p.bundle_id).await?;
                 ops.push(DeviceOp::Privacy { action: p.action, service: p.service, bundle_id });
             }
             if let Some(b) = args.react_native_bundler {
@@ -526,7 +526,7 @@ impl SeijiMcp {
                 {
                     anyhow::bail!("react_native_bundler.location must be host:port, e.g. 127.0.0.1:52314");
                 }
-                let bundle_id = self.pool.app_or_default(&user, lease, b.bundle_id)?;
+                let bundle_id = self.pool.app_or_default(&user, lease, b.bundle_id).await?;
                 ops.push(DeviceOp::Bundler { bundle_id, location: b.location });
             }
             let mut scratch = None;
@@ -571,7 +571,7 @@ impl SeijiMcp {
         let user = caller(&ctx)?;
         let lease = args.lease_id.as_deref();
         let r = async {
-            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id)?;
+            let bundle_id = self.pool.app_or_default(&user, lease, args.bundle_id).await?;
             let payload = serde_json::to_vec(&args.payload)?;
             if payload.len() > MAX_PUSH_PAYLOAD {
                 anyhow::bail!("payload is {} bytes; APNs allows {MAX_PUSH_PAYLOAD}", payload.len());
@@ -635,7 +635,7 @@ impl SeijiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
-        let r = self.pool.create_viewer(&user, args.lease_id.as_deref(), args.control);
+        let r = self.pool.create_viewer(&user, args.lease_id.as_deref(), args.control).await;
         Ok(r.map_or_else(fail, |link| json(&link)))
     }
 
@@ -713,7 +713,7 @@ impl SeijiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
-        let r = self.pool.list_runs(&user, args.status.as_deref(), args.tag.as_deref(), args.limit.unwrap_or(20));
+        let r = self.pool.list_runs(&user, args.status.as_deref(), args.tag.as_deref(), args.limit.unwrap_or(20)).await;
         Ok(r.map_or_else(fail, |runs| json(&runs)))
     }
 
@@ -726,7 +726,7 @@ impl SeijiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
-        Ok(match self.pool.run_manifest(&user, &args.run_id) {
+        Ok(match self.pool.run_manifest(&user, &args.run_id).await {
             Ok((m, _)) => text(head(&serde_json::to_string_pretty(&m).unwrap_or_default(), MAX_TEXT)),
             Err(e) => fail(e),
         })
@@ -742,7 +742,7 @@ impl SeijiMcp {
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
         let r = async {
-            let (path, bytes) = self.pool.run_file(&user, &args.run_id, &args.path)?;
+            let (path, bytes) = self.pool.run_file(&user, &args.run_id, &args.path).await?;
             let kind = evidence::content_type(&args.path);
             let url = format!("{}/files/{}", self.pool.run_url(&args.run_id), args.path);
             if kind.starts_with("image/") {
@@ -777,11 +777,12 @@ impl SeijiMcp {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
-        let r = (|| {
-            let (manifest, dir) = self.pool.run_manifest(&user, &args.run_id)?;
+        let r = async {
+            let (manifest, dir) = self.pool.run_manifest(&user, &args.run_id).await?;
             let (_, sha) = evidence::sha256_file(&dir.join(evidence::MANIFEST))?;
             anyhow::Ok(evidence::markdown(&manifest, &self.pool.run_url(&args.run_id), &sha))
-        })();
+        }
+        .await;
         Ok(r.map_or_else(fail, text))
     }
 

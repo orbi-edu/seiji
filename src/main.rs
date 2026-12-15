@@ -273,8 +273,8 @@ fn main() -> Result<()> {
             println!("next: seiji user add {name}");
             Ok(())
         }
-        Cmd::User { config, cmd } => user_cmd(&Config::load(&config.config)?, cmd),
-        Cmd::Usage { config, month } => usage(&Config::load(&config.config)?, month.as_deref()),
+        Cmd::User { config, cmd } => runtime()?.block_on(user_cmd(&Config::load(&config.config)?, cmd)),
+        Cmd::Usage { config, month } => runtime()?.block_on(usage(&Config::load(&config.config)?, month.as_deref())),
         Cmd::Serve(config) => runtime()?.block_on(serve(Config::load(&config.config)?)),
         Cmd::Doctor { config, user, platform } => {
             runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
@@ -303,7 +303,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
 }
 
-fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
+async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
     let store = Store::open(&config.db_path())?;
     match cmd {
         UserCmd::Add { name, quota } => {
@@ -318,7 +318,7 @@ fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
                 }
                 IsolationMode::Shared => None,
             };
-            let (user, token) = store.add_user(&name, os_user.as_deref(), quota, config.seats)?;
+            let (user, token) = store.add_user(&name, os_user.as_deref(), quota, config.seats).await?;
             println!("user {} added", user.name);
             println!("token (shown once): {token}");
         }
@@ -327,7 +327,7 @@ fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
                 "{:<16} {:<20} {:>10} {:>5} {:>9} {:>6} {:>6}  status",
                 "name", "os account", "min/mo", "conc", "lease-min", "idle", "builds"
             );
-            for u in store.users()? {
+            for u in store.users().await? {
                 let budget = if u.quota.monthly_unlimited {
                     "unlimited".to_string()
                 } else {
@@ -345,24 +345,26 @@ fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
                     if u.disabled { "disabled" } else { "active" }
                 );
             }
-            println!("seats: {}/{}", store.users()?.len(), config.seats);
+            println!("seats: {}/{}", store.users().await?.len(), config.seats);
         }
         UserCmd::Set { name, quota } => {
-            let user = store.user_by_name(&name)?.with_context(|| format!("no user {name:?}"))?;
-            store.set_quota(&name, quota.apply(user.quota)?)?;
+            let user = store.user_by_name(&name).await?.with_context(|| format!("no user {name:?}"))?;
+            store.set_quota(&name, quota.apply(user.quota)?).await?;
             println!("updated {name}");
         }
         UserCmd::Disable { name } => {
-            store.set_disabled(&name, true)?;
+            store.set_disabled(&name, true).await?;
             println!("disabled {name}; held devices are released within {}s", pool::REAP_INTERVAL.as_secs());
         }
         UserCmd::Enable { name } => {
-            store.set_disabled(&name, false)?;
+            store.set_disabled(&name, false).await?;
             println!("enabled {name}");
         }
-        UserCmd::RotateToken { name } => println!("new token for {name} (shown once): {}", store.rotate_token(&name)?),
+        UserCmd::RotateToken { name } => {
+            println!("new token for {name} (shown once): {}", store.rotate_token(&name).await?)
+        }
         UserCmd::Remove { name } => {
-            let id = store.remove_user(&name)?;
+            let id = store.remove_user(&name).await?;
             for kind in ["apps", "runs"] {
                 let dir = config.data_dir.join(kind).join(id.to_string());
                 if dir.exists() {
@@ -375,14 +377,14 @@ fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
     Ok(())
 }
 
-fn usage(config: &Config, month: Option<&str>) -> Result<()> {
+async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
     let store = Store::open(&config.db_path())?;
     let t = now();
     let (from, to) = match month {
         Some(m) => parse_month(m)?,
         None => month_window(t),
     };
-    let rows = store.usage(from, to, t)?;
+    let rows = store.usage(from, to, t).await?;
     println!("month {}", pool::month_label(from));
     println!("{:<16} {:>10} {:>10} {:>6} {:>7}  est. USD", "user", "used min", "quota", "used%", "leases");
     let (mut total_min, mut total_usd) = (0.0, 0.0);
@@ -488,7 +490,7 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
     init_tracing();
     let config = Arc::new(config);
     let store = Store::open(&config.db_path())?;
-    let user = store.user_by_name(name)?.with_context(|| format!("no user {name:?}"))?;
+    let user = store.user_by_name(name).await?.with_context(|| format!("no user {name:?}"))?;
     let runner = Arc::new(Runner::new(&config)?);
     let devices = HostDevices::new(config.clone(), runner.clone());
     let account = account_for(&config, &user)?;
@@ -546,7 +548,8 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
             Platform::Ios => None,
             Platform::Android => {
                 let used: HashSet<u16> = store
-                    .active_leases()?
+                    .active_leases()
+                    .await?
                     .iter()
                     .flat_map(|l| [l.console_port, l.console_port.map(|p| p + 1)])
                     .flatten()

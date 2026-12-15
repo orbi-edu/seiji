@@ -29,8 +29,8 @@ async fn put_limits(url: &str, token: &str, user_id: i64, body: &Value) -> reqwe
 #[tokio::test]
 async fn me_reflects_admin_status() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    let bob_token = add_user(&env, "bob", QUOTA);
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    let bob_token = add_user(&env, "bob", QUOTA).await;
 
     let alice_me = get_me(&env.url, &alice_token).await;
     assert_eq!(alice_me["is_admin"], true);
@@ -48,8 +48,8 @@ async fn me_reflects_admin_status() {
 #[tokio::test]
 async fn admin_endpoints_deny_unauthenticated_and_non_admin() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    let bob_token = add_user(&env, "bob", QUOTA);
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    let bob_token = add_user(&env, "bob", QUOTA).await;
 
     // No token -> 401.
     let no_token = http().get(format!("{}/v1/admin/users", env.url)).send().await.unwrap();
@@ -72,7 +72,7 @@ async fn admin_endpoints_deny_unauthenticated_and_non_admin() {
     let bob_list = get_admin_users(&env.url, &bob_token).await;
     assert_eq!(bob_list.status(), 403);
 
-    let alice_user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let alice_user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let bob_put = put_limits(
         &env.url,
         &bob_token,
@@ -92,8 +92,8 @@ async fn admin_endpoints_deny_unauthenticated_and_non_admin() {
 #[tokio::test]
 async fn admin_lists_users_with_capacity_and_usage() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    add_user(&env, "bob", QUOTA);
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    add_user(&env, "bob", QUOTA).await;
 
     let resp: Value = get_admin_users(&env.url, &alice_token).await.json().await.unwrap();
     let users = resp["users"].as_array().unwrap();
@@ -125,9 +125,9 @@ async fn admin_lists_users_with_capacity_and_usage() {
 #[tokio::test]
 async fn admin_updates_limits_and_persists() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    add_user(&env, "bob", QUOTA);
-    let bob = env.pool.store.user_by_name("bob").unwrap().unwrap();
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    add_user(&env, "bob", QUOTA).await;
+    let bob = env.pool.store.user_by_name("bob").await.unwrap().unwrap();
 
     let resp = put_limits(
         &env.url,
@@ -147,7 +147,7 @@ async fn admin_updates_limits_and_persists() {
     assert_eq!(body["idle_minutes"], 10);
 
     // Persisted to the database.
-    let bob_after = env.pool.store.user_by_name("bob").unwrap().unwrap();
+    let bob_after = env.pool.store.user_by_name("bob").await.unwrap().unwrap();
     assert_eq!(bob_after.quota.monthly_minutes, 9600);
     assert!(bob_after.quota.monthly_unlimited);
     assert_eq!(bob_after.quota.max_concurrent, 3);
@@ -164,14 +164,14 @@ async fn admin_updates_limits_and_persists() {
     )
     .await;
     assert_eq!(resp.json::<Value>().await.unwrap()["max_builds"], Value::Null);
-    assert_eq!(env.pool.store.user_by_name("bob").unwrap().unwrap().quota.max_builds, None);
+    assert_eq!(env.pool.store.user_by_name("bob").await.unwrap().unwrap().quota.max_builds, None);
 }
 
 #[tokio::test]
 async fn admin_update_rejects_bad_input_and_unknown_user() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    let alice = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    let alice = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
 
     // Missing field.
     let r = put_limits(&env.url, &alice_token, alice.id, &json!({"monthly_minutes": 100})).await;
@@ -241,7 +241,7 @@ async fn unlimited_budget_admits_and_meters_usage() {
         max_builds: None,
     };
     let env = setup(2).await;
-    let token = add_user(&env, "alice", unlimited);
+    let token = add_user(&env, "alice", unlimited).await;
     let c = client(&env, &token).await;
 
     // monthlyMinutes is 0 but unlimited=true, so admission succeeds.
@@ -255,8 +255,8 @@ async fn unlimited_budget_admits_and_meters_usage() {
         rusqlite::params![t - 120, lease["lease_id"].as_str().unwrap()],
     )
     .unwrap();
-    let user = env.pool.store.user_by_token(&token).unwrap().unwrap();
-    assert_eq!(env.pool.store.used_seconds(user.id, t - 120, t, t).unwrap(), 120);
+    let user = env.pool.store.user_by_token(&token).await.unwrap().unwrap();
+    assert_eq!(env.pool.store.used_seconds(user.id, t - 120, t, t).await.unwrap(), 120);
 
     // budget_status shows unlimited with null remaining.
     let status = ok_json(&call(&c, "budget_status", json!({})).await);
@@ -278,7 +278,7 @@ async fn zero_budget_without_unlimited_blocks_admission() {
         max_builds: None,
     };
     let env = setup(2).await;
-    let token = add_user(&env, "alice", zero);
+    let token = add_user(&env, "alice", zero).await;
     let c = client(&env, &token).await;
 
     let r = call(&c, "acquire_device", json!({"platform": "ios"})).await;
@@ -299,8 +299,8 @@ async fn unlimited_preserves_concurrency_and_capacity() {
         max_builds: None,
     };
     let env = setup(1).await; // capacity = 1
-    let token = add_user(&env, "alice", unlimited);
-    let bob_token = add_user(&env, "bob", unlimited);
+    let token = add_user(&env, "alice", unlimited).await;
+    let bob_token = add_user(&env, "bob", unlimited).await;
     let c = client(&env, &token).await;
     let bc = client(&env, &bob_token).await;
 
@@ -328,7 +328,7 @@ async fn reaper_skips_budget_for_unlimited_but_enforces_lease_duration() {
         max_builds: None,
     };
     let env = setup(2).await;
-    let token = add_user(&env, "alice", unlimited);
+    let token = add_user(&env, "alice", unlimited).await;
     let c = client(&env, &token).await;
 
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
@@ -343,7 +343,7 @@ async fn reaper_skips_budget_for_unlimited_but_enforces_lease_duration() {
 
     // Reaper should NOT release for budget (unlimited) but SHOULD release for max_lease_duration.
     env.pool.reap().await.unwrap();
-    let ended = env.pool.store.lease(id).unwrap().unwrap();
+    let ended = env.pool.store.lease(id).await.unwrap().unwrap();
     assert_eq!(ended.end_reason.as_deref(), Some("max_lease_duration"));
 }
 
@@ -358,7 +358,7 @@ async fn reaper_releases_idle_unlimited_leases() {
         max_builds: None,
     };
     let env = setup(2).await;
-    let token = add_user(&env, "alice", unlimited);
+    let token = add_user(&env, "alice", unlimited).await;
     let c = client(&env, &token).await;
 
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
@@ -373,7 +373,7 @@ async fn reaper_releases_idle_unlimited_leases() {
     }
 
     env.pool.reap().await.unwrap();
-    let ended = env.pool.store.lease(id).unwrap().unwrap();
+    let ended = env.pool.store.lease(id).await.unwrap().unwrap();
     assert_eq!(ended.end_reason.as_deref(), Some("idle"));
 }
 
@@ -416,9 +416,9 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
     // Set alice to unlimited + concurrency 3 + 7 builds via the store (simulating admin PUT).
     {
         let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).unwrap();
-        let alice = store.user_by_name("alice").unwrap().unwrap();
+        let alice = store.user_by_name("alice").await.unwrap().unwrap();
         assert_eq!(alice.quota.max_builds, None, "a new user follows maxBuildsPerUser");
-        store.set_admin_limits(alice.id, 9600, true, 3, Some(7)).unwrap();
+        store.set_admin_limits(alice.id, 9600, true, 3, Some(7)).await.unwrap();
     }
 
     // Run the real CLI: `seiji user set alice --max-lease-minutes 60 --idle-minutes 15 --config <path>`
@@ -432,7 +432,7 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
 
     // Verify the database: budget, unlimited, concurrency, builds preserved; time limits updated.
     let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).unwrap();
-    let alice = store.user_by_name("alice").unwrap().unwrap();
+    let alice = store.user_by_name("alice").await.unwrap().unwrap();
     assert_eq!(alice.quota.monthly_minutes, 9600, "monthly_minutes not preserved");
     assert!(alice.quota.monthly_unlimited, "monthly_unlimited not preserved");
     assert_eq!(alice.quota.max_concurrent, 3, "max_concurrent not preserved");
@@ -448,15 +448,15 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
             .output()
             .unwrap()
     };
-    let max_builds = || store.user_by_name("alice").unwrap().unwrap().quota.max_builds;
+    let max_builds = async || store.user_by_name("alice").await.unwrap().unwrap().quota.max_builds;
     assert!(seiji(&["user", "set", "alice", "--max-builds", "4"]).status.success());
-    assert_eq!(max_builds(), Some(4));
+    assert_eq!(max_builds().await, Some(4));
     let list = String::from_utf8(seiji(&["user", "list"]).stdout).unwrap();
     assert!(list.lines().any(|l| l.starts_with("alice") && l.split_whitespace().nth(6) == Some("4")), "{list}");
     assert!(!seiji(&["user", "set", "alice", "--max-builds", "0"]).status.success());
-    assert_eq!(max_builds(), Some(4));
+    assert_eq!(max_builds().await, Some(4));
     assert!(seiji(&["user", "set", "alice", "--max-builds", "default"]).status.success());
-    assert_eq!(max_builds(), None);
+    assert_eq!(max_builds().await, None);
 }
 
 // ---- migration ----
@@ -549,7 +549,7 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
     let store = Store::open(&db_path).unwrap();
 
     // Token authentication survives: lookup by the real token finds the user.
-    let authed = store.user_by_token(real_token).unwrap();
+    let authed = store.user_by_token(real_token).await.unwrap();
     assert!(authed.is_some(), "token authentication must survive migration");
     let user = authed.unwrap();
     assert_eq!(user.name, "legacy");
@@ -559,20 +559,20 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
     assert_eq!(user.quota.max_builds, None, "existing rows follow maxBuildsPerUser");
 
     // Lease/usage history survives.
-    let lease = store.lease("l_oldlease0001").unwrap();
+    let lease = store.lease("l_oldlease0001").await.unwrap();
     assert!(lease.is_some(), "lease history must survive migration");
-    let used = store.used_seconds(user.id, 0, i64::MAX, seiji::store::now()).unwrap();
+    let used = store.used_seconds(user.id, 0, i64::MAX, seiji::store::now()).await.unwrap();
     assert!(used > 0, "usage must survive migration: got {used}");
 
     // Set unlimited and a build limit on the legacy user.
-    store.set_admin_limits(user.id, 9600, true, 5, Some(30)).unwrap();
-    let updated = store.user_by_name("legacy").unwrap().unwrap();
+    store.set_admin_limits(user.id, 9600, true, 5, Some(30)).await.unwrap();
+    let updated = store.user_by_name("legacy").await.unwrap().unwrap();
     assert!(updated.quota.monthly_unlimited);
 
     // Close and reopen: the column and updated unlimited state persist.
     drop(store);
     let store2 = Store::open(&db_path).unwrap();
-    let reopened = store2.user_by_name("legacy").unwrap().unwrap();
+    let reopened = store2.user_by_name("legacy").await.unwrap().unwrap();
     assert!(reopened.quota.monthly_unlimited, "unlimited must persist across reopen");
     assert_eq!(reopened.quota.monthly_minutes, 9600);
     assert_eq!(reopened.quota.max_concurrent, 5);
@@ -587,7 +587,7 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
         idle_minutes: 10,
         max_builds: None,
     };
-    let (new_user, _token) = store2.add_user("new-user", None, quota, 10).unwrap();
+    let (new_user, _token) = store2.add_user("new-user", None, quota, 10).await.unwrap();
     assert!(new_user.quota.monthly_unlimited);
 }
 
@@ -604,7 +604,7 @@ async fn large_finite_budget_admits_without_overflow() {
         max_builds: None,
     };
     let env = setup(2).await;
-    let token = add_user(&env, "alice", big);
+    let token = add_user(&env, "alice", big).await;
     let c = client(&env, &token).await;
 
     // Should admit: huge budget, zero usage, no overflow.

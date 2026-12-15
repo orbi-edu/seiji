@@ -1,10 +1,10 @@
 //! SQLite persistence: users, leases (the usage ledger) and uploaded apps.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::config::{Platform, Quota};
@@ -111,7 +111,193 @@ pub struct UsageRow {
 }
 
 pub struct Store {
-    conn: Mutex<Connection>,
+    db: Sqlite,
+}
+
+// ---- request API ----
+
+/// One SQL statement with positional parameters (`?1`, `?2`, …).
+pub(crate) struct Stmt {
+    sql: String,
+    params: Vec<Value>,
+}
+
+impl Stmt {
+    fn new(sql: impl Into<String>, params: Vec<Value>) -> Self {
+        Self { sql: sql.into(), params }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<i64> for Value {
+    fn from(v: i64) -> Self {
+        Value::Integer(v)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(v: bool) -> Self {
+        Value::Integer(v as i64)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(v: &str) -> Self {
+        Value::Text(v.to_owned())
+    }
+}
+
+impl From<String> for Value {
+    fn from(v: String) -> Self {
+        Value::Text(v)
+    }
+}
+
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Value::Null, Into::into)
+    }
+}
+
+/// Result rows of one statement; columns by index.
+#[derive(Debug, Default)]
+pub(crate) struct Rows {
+    rows: Vec<Vec<Value>>,
+}
+
+/// Outcome of one statement in an `execute` request.
+#[derive(Debug)]
+pub(crate) struct Exec {
+    rows_affected: u64,
+    #[allow(dead_code)] // read by later steps; kept to match the shared request API
+    last_insert_id: i64,
+    /// Rows of a `RETURNING` clause.
+    returning: Rows,
+}
+
+type Row = [Value];
+
+fn i64_at(r: &Row, i: usize) -> Result<i64> {
+    match r.get(i) {
+        Some(Value::Integer(v)) => Ok(*v),
+        other => bail!("column {i}: expected an integer, got {other:?}"),
+    }
+}
+
+fn opt_i64_at(r: &Row, i: usize) -> Result<Option<i64>> {
+    match r.get(i) {
+        Some(Value::Null) => Ok(None),
+        _ => i64_at(r, i).map(Some),
+    }
+}
+
+fn text_at(r: &Row, i: usize) -> Result<String> {
+    match r.get(i) {
+        Some(Value::Text(v)) => Ok(v.clone()),
+        other => bail!("column {i}: expected text, got {other:?}"),
+    }
+}
+
+fn opt_text_at(r: &Row, i: usize) -> Result<Option<String>> {
+    match r.get(i) {
+        Some(Value::Null) => Ok(None),
+        _ => text_at(r, i).map(Some),
+    }
+}
+
+/// The SQLite backend: one connection behind a mutex, used only on blocking threads.
+struct Sqlite {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl rusqlite::ToSql for Value {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, ValueRef};
+        Ok(ToSqlOutput::Borrowed(match self {
+            Value::Null => ValueRef::Null,
+            Value::Integer(v) => ValueRef::Integer(*v),
+            Value::Real(v) => ValueRef::Real(*v),
+            Value::Text(v) => ValueRef::Text(v.as_bytes()),
+            Value::Blob(v) => ValueRef::Blob(v),
+        }))
+    }
+}
+
+fn read_rows(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<Rows> {
+    use rusqlite::types::ValueRef;
+    let n = rows.as_ref().map_or(0, |s| s.column_count());
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let mut row = Vec::with_capacity(n);
+        for i in 0..n {
+            row.push(match r.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(v) => Value::Integer(v),
+                ValueRef::Real(v) => Value::Real(v),
+                ValueRef::Text(v) => Value::Text(String::from_utf8_lossy(v).into_owned()),
+                ValueRef::Blob(v) => Value::Blob(v.to_vec()),
+            });
+        }
+        out.push(row);
+    }
+    Ok(Rows { rows: out })
+}
+
+fn run_stmt(conn: &Connection, stmt: &Stmt) -> rusqlite::Result<Exec> {
+    let mut prepared = conn.prepare(&stmt.sql)?;
+    let params = rusqlite::params_from_iter(stmt.params.iter());
+    let returning = if prepared.column_count() > 0 {
+        read_rows(prepared.query(params)?)?
+    } else {
+        prepared.execute(params)?;
+        Rows::default()
+    };
+    Ok(Exec { rows_affected: conn.changes(), last_insert_id: conn.last_insert_rowid(), returning })
+}
+
+impl Sqlite {
+    async fn with_conn<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let conn = self.conn.clone();
+        let out = tokio::task::spawn_blocking(move || f(&mut conn.lock().expect("store mutex poisoned")))
+            .await
+            .context("store thread failed")??;
+        Ok(out)
+    }
+
+    async fn query(&self, stmt: Stmt) -> Result<Rows> {
+        self.with_conn(move |conn| {
+            let mut prepared = conn.prepare(&stmt.sql)?;
+            read_rows(prepared.query(rusqlite::params_from_iter(stmt.params.iter()))?)
+        })
+        .await
+    }
+
+    /// Runs `stmts` in order. With `transaction` they run in one IMMEDIATE transaction that rolls
+    /// back on the first error.
+    async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
+        self.with_conn(move |conn| {
+            if transaction {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let out = stmts.iter().map(|s| run_stmt(&tx, s)).collect::<rusqlite::Result<_>>()?;
+                tx.commit()?;
+                Ok(out)
+            } else {
+                stmts.iter().map(|s| run_stmt(conn, s)).collect()
+            }
+        })
+        .await
+    }
 }
 
 const SCHEMA: &str = r#"
@@ -173,40 +359,56 @@ CREATE INDEX IF NOT EXISTS runs_user ON runs(user_id, started_at);
 const USER_COLS: &str = "id, name, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, disabled, max_builds";
 const LEASE_COLS: &str = "id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at, ended_at, end_reason";
 
-fn user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+fn user_row(r: &Row) -> Result<User> {
     Ok(User {
-        id: r.get(0)?,
-        name: r.get(1)?,
-        os_user: r.get(2)?,
+        id: i64_at(r, 0)?,
+        name: text_at(r, 1)?,
+        os_user: opt_text_at(r, 2)?,
         quota: Quota {
-            monthly_minutes: r.get(3)?,
-            monthly_unlimited: r.get::<_, i64>(4)? != 0,
-            max_concurrent: r.get(5)?,
-            max_lease_minutes: r.get(6)?,
-            idle_minutes: r.get(7)?,
-            max_builds: r.get(9)?,
+            monthly_minutes: i64_at(r, 3)?,
+            monthly_unlimited: i64_at(r, 4)? != 0,
+            max_concurrent: i64_at(r, 5)?,
+            max_lease_minutes: i64_at(r, 6)?,
+            idle_minutes: i64_at(r, 7)?,
+            max_builds: opt_i64_at(r, 9)?,
         },
-        disabled: r.get::<_, i64>(8)? != 0,
+        disabled: i64_at(r, 8)? != 0,
     })
 }
 
-fn lease_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
-    let platform: String = r.get(2)?;
-    let status: String = r.get(7)?;
+fn lease_row(r: &Row) -> Result<Lease> {
     Ok(Lease {
-        id: r.get(0)?,
-        user_id: r.get(1)?,
-        platform: Platform::parse(&platform).unwrap_or(Platform::Ios),
-        model: r.get(3)?,
-        device_id: r.get(4)?,
-        driver_port: r.get::<_, i64>(5)? as u16,
-        console_port: r.get::<_, Option<i64>>(6)?.map(|p| p as u16),
-        status: LeaseStatus::parse(&status),
-        started_at: r.get(8)?,
-        last_activity_at: r.get(9)?,
-        ended_at: r.get(10)?,
-        end_reason: r.get(11)?,
+        id: text_at(r, 0)?,
+        user_id: i64_at(r, 1)?,
+        platform: Platform::parse(&text_at(r, 2)?).unwrap_or(Platform::Ios),
+        model: text_at(r, 3)?,
+        device_id: opt_text_at(r, 4)?,
+        driver_port: i64_at(r, 5)? as u16,
+        console_port: opt_i64_at(r, 6)?.map(|p| p as u16),
+        status: LeaseStatus::parse(&text_at(r, 7)?),
+        started_at: i64_at(r, 8)?,
+        last_activity_at: i64_at(r, 9)?,
+        ended_at: opt_i64_at(r, 10)?,
+        end_reason: opt_text_at(r, 11)?,
     })
+}
+
+fn app_row(r: &Row) -> Result<App> {
+    Ok(App {
+        id: text_at(r, 0)?,
+        user_id: i64_at(r, 1)?,
+        filename: text_at(r, 2)?,
+        path: text_at(r, 3)?,
+        size: i64_at(r, 4)?,
+    })
+}
+
+fn decode<T>(rows: Rows, f: fn(&Row) -> Result<T>) -> Result<Vec<T>> {
+    rows.rows.iter().map(|r| f(r)).collect()
+}
+
+fn first<T>(rows: Rows, f: fn(&Row) -> Result<T>) -> Result<Option<T>> {
+    rows.rows.first().map(|r| f(r)).transpose()
 }
 
 /// Billable seconds of all leases of `user_id` that overlap `[from, to)`, clipped to the window.
@@ -241,85 +443,97 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self { db: Sqlite { conn: Arc::new(Mutex::new(conn)) } })
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().expect("store mutex poisoned")
+    async fn query(&self, sql: impl Into<String>, params: Vec<Value>) -> Result<Rows> {
+        self.db.query(Stmt::new(sql, params)).await
+    }
+
+    /// Runs one write statement on its own.
+    async fn execute_one(&self, sql: impl Into<String>, params: Vec<Value>) -> Result<Exec> {
+        let mut out = self.db.execute(vec![Stmt::new(sql, params)], false).await?;
+        Ok(out.pop().expect("one result per statement"))
     }
 
     // ---- users ----
 
     /// Creates a user and returns its plaintext token (shown once). Enforces the seat limit.
-    pub fn add_user(&self, name: &str, os_user: Option<&str>, quota: Quota, seats: i64) -> Result<(User, String)> {
-        let conn = self.conn();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+    pub async fn add_user(
+        &self,
+        name: &str,
+        os_user: Option<&str>,
+        quota: Quota,
+        seats: i64,
+    ) -> Result<(User, String)> {
+        let count = i64_at(&self.query("SELECT COUNT(*) FROM users", vec![]).await?.rows[0], 0)?;
         if count >= seats {
             bail!("all {seats} seats are taken; raise `seats` in the config or remove a user");
         }
         let token = new_token();
-        conn.execute(
-            "INSERT INTO users (name, token_hash, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, max_builds, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                name,
-                hash_token(&token),
-                os_user,
-                quota.monthly_minutes,
-                quota.monthly_unlimited as i64,
-                quota.max_concurrent,
-                quota.max_lease_minutes,
-                quota.idle_minutes,
-                quota.max_builds,
-                now()
-            ],
-        )
-        .with_context(|| format!("adding user {name:?}"))?;
-        let user = conn.query_row(
-            &format!("SELECT {USER_COLS} FROM users WHERE id = ?1"),
-            [conn.last_insert_rowid()],
-            user_row,
-        )?;
+        let mut out = self
+            .db
+            .execute(
+                vec![Stmt::new(
+                    format!(
+                        "INSERT INTO users (name, token_hash, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, max_builds, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING {USER_COLS}"
+                    ),
+                    vec![
+                        name.into(),
+                        hash_token(&token).into(),
+                        os_user.into(),
+                        quota.monthly_minutes.into(),
+                        quota.monthly_unlimited.into(),
+                        quota.max_concurrent.into(),
+                        quota.max_lease_minutes.into(),
+                        quota.idle_minutes.into(),
+                        quota.max_builds.into(),
+                        now().into(),
+                    ],
+                )],
+                true,
+            )
+            .await
+            .with_context(|| format!("adding user {name:?}"))?;
+        let user = first(out.pop().expect("one result").returning, user_row)?.context("inserted user missing")?;
         Ok((user, token))
     }
 
-    pub fn user_by_token(&self, token: &str) -> Result<Option<User>> {
-        Ok(self
-            .conn()
-            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE token_hash = ?1"), [hash_token(token)], user_row)
-            .optional()?)
+    pub async fn user_by_token(&self, token: &str) -> Result<Option<User>> {
+        let rows =
+            self.query(format!("SELECT {USER_COLS} FROM users WHERE token_hash = ?1"), vec![hash_token(token).into()]);
+        first(rows.await?, user_row)
     }
 
-    pub fn user_by_name(&self, name: &str) -> Result<Option<User>> {
-        Ok(self
-            .conn()
-            .query_row(&format!("SELECT {USER_COLS} FROM users WHERE name = ?1"), [name], user_row)
-            .optional()?)
+    pub async fn user_by_name(&self, name: &str) -> Result<Option<User>> {
+        first(self.query(format!("SELECT {USER_COLS} FROM users WHERE name = ?1"), vec![name.into()]).await?, user_row)
     }
 
-    pub fn user_by_id(&self, id: i64) -> Result<Option<User>> {
-        Ok(self.conn().query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), [id], user_row).optional()?)
+    pub async fn user_by_id(&self, id: i64) -> Result<Option<User>> {
+        first(self.query(format!("SELECT {USER_COLS} FROM users WHERE id = ?1"), vec![id.into()]).await?, user_row)
     }
 
-    pub fn users(&self) -> Result<Vec<User>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("SELECT {USER_COLS} FROM users ORDER BY name"))?;
-        Ok(stmt.query_map([], user_row)?.collect::<rusqlite::Result<_>>()?)
+    pub async fn users(&self) -> Result<Vec<User>> {
+        decode(self.query(format!("SELECT {USER_COLS} FROM users ORDER BY name"), vec![]).await?, user_row)
     }
 
-    pub fn set_quota(&self, name: &str, quota: Quota) -> Result<()> {
-        let n = self.conn().execute(
-            "UPDATE users SET monthly_minutes = ?2, monthly_unlimited = ?3, max_concurrent = ?4, max_lease_minutes = ?5, idle_minutes = ?6, max_builds = ?7 WHERE name = ?1",
-            params![
-                name,
-                quota.monthly_minutes,
-                quota.monthly_unlimited as i64,
-                quota.max_concurrent,
-                quota.max_lease_minutes,
-                quota.idle_minutes,
-                quota.max_builds
-            ],
-        )?;
+    pub async fn set_quota(&self, name: &str, quota: Quota) -> Result<()> {
+        let n = self
+            .execute_one(
+                "UPDATE users SET monthly_minutes = ?2, monthly_unlimited = ?3, max_concurrent = ?4, max_lease_minutes = ?5, idle_minutes = ?6, max_builds = ?7 WHERE name = ?1",
+                vec![
+                    name.into(),
+                    quota.monthly_minutes.into(),
+                    quota.monthly_unlimited.into(),
+                    quota.max_concurrent.into(),
+                    quota.max_lease_minutes.into(),
+                    quota.idle_minutes.into(),
+                    quota.max_builds.into(),
+                ],
+            )
+            .await?
+            .rows_affected;
         if n == 0 {
             bail!("no user {name:?}");
         }
@@ -327,7 +541,7 @@ impl Store {
     }
 
     /// Updates only the admin-editable limits (budget, unlimited flag, concurrency, builds).
-    pub fn set_admin_limits(
+    pub async fn set_admin_limits(
         &self,
         id: i64,
         monthly_minutes: i64,
@@ -335,27 +549,36 @@ impl Store {
         max_concurrent: i64,
         max_builds: Option<i64>,
     ) -> Result<bool> {
-        let n = self.conn().execute(
-            "UPDATE users SET monthly_minutes = ?2, monthly_unlimited = ?3, max_concurrent = ?4, max_builds = ?5 WHERE id = ?1",
-            params![id, monthly_minutes, monthly_unlimited as i64, max_concurrent, max_builds],
-        )?;
+        let n = self
+            .execute_one(
+                "UPDATE users SET monthly_minutes = ?2, monthly_unlimited = ?3, max_concurrent = ?4, max_builds = ?5 WHERE id = ?1",
+                vec![id.into(), monthly_minutes.into(), monthly_unlimited.into(), max_concurrent.into(), max_builds.into()],
+            )
+            .await?
+            .rows_affected;
         Ok(n > 0)
     }
 
-    pub fn set_disabled(&self, name: &str, disabled: bool) -> Result<()> {
-        let n =
-            self.conn().execute("UPDATE users SET disabled = ?2 WHERE name = ?1", params![name, disabled as i64])?;
+    pub async fn set_disabled(&self, name: &str, disabled: bool) -> Result<()> {
+        let n = self
+            .execute_one("UPDATE users SET disabled = ?2 WHERE name = ?1", vec![name.into(), disabled.into()])
+            .await?
+            .rows_affected;
         if n == 0 {
             bail!("no user {name:?}");
         }
         Ok(())
     }
 
-    pub fn rotate_token(&self, name: &str) -> Result<String> {
+    pub async fn rotate_token(&self, name: &str) -> Result<String> {
         let token = new_token();
         let n = self
-            .conn()
-            .execute("UPDATE users SET token_hash = ?2 WHERE name = ?1", params![name, hash_token(&token)])?;
+            .execute_one(
+                "UPDATE users SET token_hash = ?2 WHERE name = ?1",
+                vec![name.into(), hash_token(&token).into()],
+            )
+            .await?
+            .rows_affected;
         if n == 0 {
             bail!("no user {name:?}");
         }
@@ -363,243 +586,250 @@ impl Store {
     }
 
     /// Deletes a user and its history; returns its id. Refuses while the user holds devices.
-    pub fn remove_user(&self, name: &str) -> Result<i64> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let id: i64 = tx
-            .query_row("SELECT id FROM users WHERE name = ?1", [name], |r| r.get(0))
-            .optional()?
-            .with_context(|| format!("no user {name:?}"))?;
-        let active: i64 =
-            tx.query_row("SELECT COUNT(*) FROM leases WHERE user_id = ?1 AND status != 'ended'", [id], |r| r.get(0))?;
+    pub async fn remove_user(&self, name: &str) -> Result<i64> {
+        let rows = self.query("SELECT id FROM users WHERE name = ?1", vec![name.into()]).await?;
+        let id = first(rows, |r| i64_at(r, 0))?.with_context(|| format!("no user {name:?}"))?;
+        let rows =
+            self.query("SELECT COUNT(*) FROM leases WHERE user_id = ?1 AND status != 'ended'", vec![id.into()]).await?;
+        let active = i64_at(&rows.rows[0], 0)?;
         if active > 0 {
             bail!("{name:?} holds {active} device(s); disable the user and wait for them to be released");
         }
-        tx.execute("DELETE FROM apps WHERE user_id = ?1", [id])?;
-        tx.execute("DELETE FROM runs WHERE user_id = ?1", [id])?;
-        tx.execute("DELETE FROM leases WHERE user_id = ?1", [id])?;
-        tx.execute("DELETE FROM users WHERE id = ?1", [id])?;
-        tx.commit()?;
+        let delete = |sql: &str| Stmt::new(sql, vec![id.into()]);
+        self.db
+            .execute(
+                vec![
+                    delete("DELETE FROM apps WHERE user_id = ?1"),
+                    delete("DELETE FROM runs WHERE user_id = ?1"),
+                    delete("DELETE FROM leases WHERE user_id = ?1"),
+                    delete("DELETE FROM users WHERE id = ?1"),
+                ],
+                true,
+            )
+            .await?;
         Ok(id)
     }
 
     // ---- usage ----
 
-    pub fn used_seconds(&self, user_id: i64, from: i64, to: i64, now: i64) -> Result<i64> {
-        Ok(self.conn().query_row(USAGE_SQL, params![from, to, now, user_id], |r| r.get(0))?)
+    async fn usage_of(&self, user_id: i64, from: i64, to: i64, now: i64) -> Result<(i64, i64)> {
+        let rows = self.query(USAGE_SQL, vec![from.into(), to.into(), now.into(), user_id.into()]).await?;
+        let r = &rows.rows[0];
+        Ok((i64_at(r, 0)?, i64_at(r, 1)?))
     }
 
-    pub fn usage(&self, from: i64, to: i64, now: i64) -> Result<Vec<UsageRow>> {
-        let users = self.users()?;
-        let conn = self.conn();
-        let mut stmt = conn.prepare(USAGE_SQL)?;
-        users
-            .into_iter()
-            .map(|user| {
-                let (used_seconds, leases) =
-                    stmt.query_row(params![from, to, now, user.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                Ok(UsageRow { user, used_seconds, leases })
-            })
-            .collect()
+    pub async fn used_seconds(&self, user_id: i64, from: i64, to: i64, now: i64) -> Result<i64> {
+        Ok(self.usage_of(user_id, from, to, now).await?.0)
+    }
+
+    pub async fn usage(&self, from: i64, to: i64, now: i64) -> Result<Vec<UsageRow>> {
+        let mut out = Vec::new();
+        for user in self.users().await? {
+            let (used_seconds, leases) = self.usage_of(user.id, from, to, now).await?;
+            out.push(UsageRow { user, used_seconds, leases });
+        }
+        Ok(out)
     }
 
     // ---- leases ----
 
-    pub fn insert_lease(&self, lease: &Lease) -> Result<()> {
-        self.conn().execute(
+    pub async fn insert_lease(&self, lease: &Lease) -> Result<()> {
+        self.execute_one(
             "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                lease.id,
-                lease.user_id,
-                lease.platform.as_str(),
-                lease.model,
-                lease.device_id,
-                lease.driver_port as i64,
-                lease.console_port.map(|p| p as i64),
-                lease.status.as_str(),
-                lease.started_at,
-                lease.last_activity_at
+            vec![
+                lease.id.clone().into(),
+                lease.user_id.into(),
+                lease.platform.as_str().into(),
+                lease.model.clone().into(),
+                lease.device_id.clone().into(),
+                (lease.driver_port as i64).into(),
+                lease.console_port.map(|p| p as i64).into(),
+                lease.status.as_str().into(),
+                lease.started_at.into(),
+                lease.last_activity_at.into(),
             ],
-        )?;
+        )
+        .await?;
         Ok(())
     }
 
     /// The idle clock starts when the device is usable, not at admission.
-    pub fn mark_ready(&self, id: &str, device_id: &str, at: i64) -> Result<()> {
-        self.conn().execute(
+    pub async fn mark_ready(&self, id: &str, device_id: &str, at: i64) -> Result<()> {
+        self.execute_one(
             "UPDATE leases SET status = 'ready', device_id = ?2, last_activity_at = ?3 WHERE id = ?1 AND status = 'booting'",
-            params![id, device_id, at],
-        )?;
+            vec![id.into(), device_id.into(), at.into()],
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn set_device_id(&self, id: &str, device_id: &str) -> Result<()> {
-        self.conn().execute("UPDATE leases SET device_id = ?2 WHERE id = ?1", params![id, device_id])?;
+    pub async fn set_device_id(&self, id: &str, device_id: &str) -> Result<()> {
+        self.execute_one("UPDATE leases SET device_id = ?2 WHERE id = ?1", vec![id.into(), device_id.into()]).await?;
         Ok(())
     }
 
-    pub fn touch_lease(&self, id: &str, at: i64) -> Result<()> {
-        self.conn()
-            .execute("UPDATE leases SET last_activity_at = ?2 WHERE id = ?1 AND status != 'ended'", params![id, at])?;
+    pub async fn touch_lease(&self, id: &str, at: i64) -> Result<()> {
+        self.execute_one(
+            "UPDATE leases SET last_activity_at = ?2 WHERE id = ?1 AND status != 'ended'",
+            vec![id.into(), at.into()],
+        )
+        .await?;
         Ok(())
     }
 
     /// Ends a lease. Returns false if it had already ended. A lease that never booted is not billed.
-    pub fn end_lease(&self, id: &str, reason: &str, at: i64, billable: bool) -> Result<bool> {
-        let n = self.conn().execute(
-            "UPDATE leases SET status = 'ended', ended_at = ?2, end_reason = ?3, billable = ?4 WHERE id = ?1 AND status != 'ended'",
-            params![id, at, reason, billable as i64],
-        )?;
+    pub async fn end_lease(&self, id: &str, reason: &str, at: i64, billable: bool) -> Result<bool> {
+        let n = self
+            .execute_one(
+                "UPDATE leases SET status = 'ended', ended_at = ?2, end_reason = ?3, billable = ?4 WHERE id = ?1 AND status != 'ended'",
+                vec![id.into(), at.into(), reason.into(), billable.into()],
+            )
+            .await?
+            .rows_affected;
         Ok(n > 0)
     }
 
-    pub fn lease(&self, id: &str) -> Result<Option<Lease>> {
-        Ok(self
-            .conn()
-            .query_row(&format!("SELECT {LEASE_COLS} FROM leases WHERE id = ?1"), [id], lease_row)
-            .optional()?)
+    pub async fn lease(&self, id: &str) -> Result<Option<Lease>> {
+        first(self.query(format!("SELECT {LEASE_COLS} FROM leases WHERE id = ?1"), vec![id.into()]).await?, lease_row)
     }
 
-    pub fn active_leases(&self) -> Result<Vec<Lease>> {
-        let conn = self.conn();
-        let mut stmt =
-            conn.prepare(&format!("SELECT {LEASE_COLS} FROM leases WHERE status != 'ended' ORDER BY started_at"))?;
-        Ok(stmt.query_map([], lease_row)?.collect::<rusqlite::Result<_>>()?)
+    pub async fn active_leases(&self) -> Result<Vec<Lease>> {
+        let rows =
+            self.query(format!("SELECT {LEASE_COLS} FROM leases WHERE status != 'ended' ORDER BY started_at"), vec![]);
+        decode(rows.await?, lease_row)
     }
 
     // ---- apps ----
 
-    pub fn count_apps(&self, user_id: i64) -> Result<i64> {
-        Ok(self.conn().query_row("SELECT COUNT(*) FROM apps WHERE user_id = ?1", [user_id], |r| r.get(0))?)
+    pub async fn count_apps(&self, user_id: i64) -> Result<i64> {
+        let rows = self.query("SELECT COUNT(*) FROM apps WHERE user_id = ?1", vec![user_id.into()]).await?;
+        i64_at(&rows.rows[0], 0)
     }
 
-    pub fn insert_app(&self, app: &App) -> Result<()> {
-        self.conn().execute(
+    pub async fn insert_app(&self, app: &App) -> Result<()> {
+        self.execute_one(
             "INSERT INTO apps (id, user_id, filename, path, size, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![app.id, app.user_id, app.filename, app.path, app.size, now()],
-        )?;
+            vec![
+                app.id.clone().into(),
+                app.user_id.into(),
+                app.filename.clone().into(),
+                app.path.clone().into(),
+                app.size.into(),
+                now().into(),
+            ],
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT id, user_id, filename, path, size FROM apps WHERE id = ?1 AND user_id = ?2",
-                params![id, user_id],
-                |r| {
-                    Ok(App { id: r.get(0)?, user_id: r.get(1)?, filename: r.get(2)?, path: r.get(3)?, size: r.get(4)? })
-                },
-            )
-            .optional()?)
+    pub async fn app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
+        let rows = self.query(
+            "SELECT id, user_id, filename, path, size FROM apps WHERE id = ?1 AND user_id = ?2",
+            vec![id.into(), user_id.into()],
+        );
+        first(rows.await?, app_row)
     }
 
     /// Removes and returns the user's app `id`; `None` when the user has no such app.
-    pub fn take_app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "DELETE FROM apps WHERE id = ?1 AND user_id = ?2 RETURNING id, user_id, filename, path, size",
-                params![id, user_id],
-                |r| {
-                    Ok(App { id: r.get(0)?, user_id: r.get(1)?, filename: r.get(2)?, path: r.get(3)?, size: r.get(4)? })
-                },
-            )
-            .optional()?)
+    pub async fn take_app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
+        let out = self.execute_one(
+            "DELETE FROM apps WHERE id = ?1 AND user_id = ?2 RETURNING id, user_id, filename, path, size",
+            vec![id.into(), user_id.into()],
+        );
+        first(out.await?.returning, app_row)
     }
 
     /// Removes and returns the apps that arrived before `before`.
-    pub fn take_apps_before(&self, before: i64) -> Result<Vec<App>> {
-        let conn = self.conn();
-        let mut stmt =
-            conn.prepare("DELETE FROM apps WHERE created_at < ?1 RETURNING id, user_id, filename, path, size")?;
-        let apps = stmt
-            .query_map([before], |r| {
-                Ok(App { id: r.get(0)?, user_id: r.get(1)?, filename: r.get(2)?, path: r.get(3)?, size: r.get(4)? })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(apps)
+    pub async fn take_apps_before(&self, before: i64) -> Result<Vec<App>> {
+        let out = self.execute_one(
+            "DELETE FROM apps WHERE created_at < ?1 RETURNING id, user_id, filename, path, size",
+            vec![before.into()],
+        );
+        decode(out.await?.returning, app_row)
     }
 
     // ---- runs ----
 
-    pub fn insert_run(&self, run: &RunRow) -> Result<()> {
-        self.conn().execute(
+    pub async fn insert_run(&self, run: &RunRow) -> Result<()> {
+        self.execute_one(
             "INSERT INTO runs (id, user_id, lease_id, kind, name, tags, status, started_at, summary)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                run.id,
-                run.user_id,
-                run.lease_id,
-                run.kind,
-                run.name,
-                serde_json::to_string(&run.tags)?,
-                run.status,
-                run.started_at,
-                run.summary
+            vec![
+                run.id.clone().into(),
+                run.user_id.into(),
+                run.lease_id.clone().into(),
+                run.kind.clone().into(),
+                run.name.clone().into(),
+                serde_json::to_string(&run.tags)?.into(),
+                run.status.clone().into(),
+                run.started_at.into(),
+                run.summary.clone().into(),
             ],
-        )?;
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn finish_run(&self, id: &str, status: &str, ended_at: i64, bytes: i64, summary: &str) -> Result<()> {
-        self.conn().execute(
+    pub async fn finish_run(&self, id: &str, status: &str, ended_at: i64, bytes: i64, summary: &str) -> Result<()> {
+        self.execute_one(
             "UPDATE runs SET status = ?2, ended_at = ?3, bytes = ?4, summary = ?5 WHERE id = ?1",
-            params![id, status, ended_at, bytes, summary],
-        )?;
+            vec![id.into(), status.into(), ended_at.into(), bytes.into(), summary.into()],
+        )
+        .await?;
         Ok(())
     }
 
-    pub fn run(&self, id: &str, user_id: i64) -> Result<Option<RunRow>> {
-        Ok(self
-            .conn()
-            .query_row(
-                &format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1 AND user_id = ?2"),
-                params![id, user_id],
-                run_row,
-            )
-            .optional()?)
+    pub async fn run(&self, id: &str, user_id: i64) -> Result<Option<RunRow>> {
+        let rows = self.query(
+            format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1 AND user_id = ?2"),
+            vec![id.into(), user_id.into()],
+        );
+        first(rows.await?, run_row)
     }
 
     /// Newest first. `tag` matches one element of the run's tags.
-    pub fn runs(&self, user_id: i64, status: Option<&str>, tag: Option<&str>, limit: i64) -> Result<Vec<RunRow>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {RUN_COLS} FROM runs WHERE user_id = ?1
-               AND (?2 IS NULL OR status = ?2)
-               AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = ?3))
-             ORDER BY started_at DESC LIMIT ?4"
-        ))?;
-        Ok(stmt.query_map(params![user_id, status, tag, limit], run_row)?.collect::<rusqlite::Result<_>>()?)
+    pub async fn runs(&self, user_id: i64, status: Option<&str>, tag: Option<&str>, limit: i64) -> Result<Vec<RunRow>> {
+        let rows = self.query(
+            format!(
+                "SELECT {RUN_COLS} FROM runs WHERE user_id = ?1
+                   AND (?2 IS NULL OR status = ?2)
+                   AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(runs.tags) WHERE json_each.value = ?3))
+                 ORDER BY started_at DESC LIMIT ?4"
+            ),
+            vec![user_id.into(), status.into(), tag.into(), limit.into()],
+        );
+        decode(rows.await?, run_row)
     }
 
-    pub fn evidence_bytes(&self, user_id: i64) -> Result<i64> {
-        Ok(self
-            .conn()
-            .query_row("SELECT COALESCE(SUM(bytes), 0) FROM runs WHERE user_id = ?1", [user_id], |r| r.get(0))?)
+    pub async fn evidence_bytes(&self, user_id: i64) -> Result<i64> {
+        let rows = self.query("SELECT COALESCE(SUM(bytes), 0) FROM runs WHERE user_id = ?1", vec![user_id.into()]);
+        i64_at(&rows.await?.rows[0], 0)
     }
 
     /// Removes and returns the runs that ended before `before`.
-    pub fn take_runs_before(&self, before: i64) -> Result<Vec<RunRow>> {
-        let conn = self.conn();
-        let mut stmt = conn
-            .prepare(&format!("DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?1 RETURNING {RUN_COLS}"))?;
-        Ok(stmt.query_map([before], run_row)?.collect::<rusqlite::Result<_>>()?)
+    pub async fn take_runs_before(&self, before: i64) -> Result<Vec<RunRow>> {
+        let out = self.execute_one(
+            format!("DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?1 RETURNING {RUN_COLS}"),
+            vec![before.into()],
+        );
+        decode(out.await?.returning, run_row)
     }
 
     /// After a restart no run is still executing: marks them `error` and returns them.
-    pub fn fail_running_runs(&self, at: i64) -> Result<Vec<RunRow>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "UPDATE runs SET status = 'error', ended_at = ?1, summary = 'server restarted during the run'
-             WHERE status = 'running' RETURNING {RUN_COLS}"
-        ))?;
-        Ok(stmt.query_map([at], run_row)?.collect::<rusqlite::Result<_>>()?)
+    pub async fn fail_running_runs(&self, at: i64) -> Result<Vec<RunRow>> {
+        let out = self.execute_one(
+            format!(
+                "UPDATE runs SET status = 'error', ended_at = ?1, summary = 'server restarted during the run'
+                 WHERE status = 'running' RETURNING {RUN_COLS}"
+            ),
+            vec![at.into()],
+        );
+        decode(out.await?.returning, run_row)
     }
 
-    pub fn set_run_bytes(&self, id: &str, bytes: i64) -> Result<()> {
-        self.conn().execute("UPDATE runs SET bytes = ?2 WHERE id = ?1", params![id, bytes])?;
+    pub async fn set_run_bytes(&self, id: &str, bytes: i64) -> Result<()> {
+        self.execute_one("UPDATE runs SET bytes = ?2 WHERE id = ?1", vec![id.into(), bytes.into()]).await?;
         Ok(())
     }
 }
@@ -625,19 +855,18 @@ pub struct RunRow {
 
 const RUN_COLS: &str = "id, user_id, lease_id, kind, name, tags, status, started_at, ended_at, bytes, summary";
 
-fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
-    let tags: String = r.get(5)?;
+fn run_row(r: &Row) -> Result<RunRow> {
     Ok(RunRow {
-        id: r.get(0)?,
-        user_id: r.get(1)?,
-        lease_id: r.get(2)?,
-        kind: r.get(3)?,
-        name: r.get(4)?,
-        tags: serde_json::from_str(&tags).unwrap_or_default(),
-        status: r.get(6)?,
-        started_at: r.get(7)?,
-        ended_at: r.get(8)?,
-        bytes: r.get(9)?,
-        summary: r.get(10)?,
+        id: text_at(r, 0)?,
+        user_id: i64_at(r, 1)?,
+        lease_id: text_at(r, 2)?,
+        kind: text_at(r, 3)?,
+        name: opt_text_at(r, 4)?,
+        tags: serde_json::from_str(&text_at(r, 5)?).unwrap_or_default(),
+        status: text_at(r, 6)?,
+        started_at: i64_at(r, 7)?,
+        ended_at: opt_i64_at(r, 8)?,
+        bytes: i64_at(r, 9)?,
+        summary: opt_text_at(r, 10)?,
     })
 }

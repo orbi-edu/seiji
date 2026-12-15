@@ -397,8 +397,8 @@ pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     Env { _dir: dir, pool, fake, url, shutdown }
 }
 
-pub fn add_user(env: &Env, name: &str, quota: Quota) -> String {
-    env.pool.store.add_user(name, None, quota, env.pool.config.seats).unwrap().1
+pub async fn add_user(env: &Env, name: &str, quota: Quota) -> String {
+    env.pool.store.add_user(name, None, quota, env.pool.config.seats).await.unwrap().1
 }
 
 pub async fn client(env: &Env, token: &str) -> RunningService<RoleClient, ClientConfig> {
