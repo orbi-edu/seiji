@@ -26,7 +26,7 @@ Read these documents before you change a component:
 | `src/forward.rs`, `seiji forward`, `/v1/leases/{lease_id}/forward` | [docs/apps.md](docs/apps.md), [docs/security.md](docs/security.md#tunnels-seiji-forward), [docs/mcp.md](docs/mcp.md#get-v1leaseslease_idforward) |
 | Config keys | [docs/configuration.md](docs/configuration.md) |
 | CLI commands or flags | [docs/cli.md](docs/cli.md) |
-| Install steps, `deploy/` | [docs/install.md](docs/install.md) |
+| Install steps, `deploy/`, `Dockerfile` | [docs/install.md](docs/install.md) |
 | Tests | [docs/testing.md](docs/testing.md) |
 
 The documents are part of the interface. If your change makes a document wrong, change the
@@ -65,7 +65,8 @@ document in the same commit.
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist. |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files). |
+| `Dockerfile`, `.dockerignore` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, and the image on GHCR). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands

@@ -1,0 +1,7 @@
+# The image build needs Cargo.toml, Cargo.lock, build.rs and src/ only. .git stays out: the
+# build gets the commit from the SEIJI_COMMIT build argument.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/

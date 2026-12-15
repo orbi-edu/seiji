@@ -1683,7 +1683,7 @@ Returns the user that the token belongs to, its quota, how long builds are kept,
 
 `is_admin` is `true` when the user's name is in `adminUsers` ([configuration.md](configuration.md#adminusers)). Clients use it to show or hide the admin UI; the server enforces permission on every admin request.
 
-`server.commit` is the full git commit the server is built from, or `null` for a build outside a git checkout. [`seiji update`](cli.md#seiji-update) brings the CLI and the Tern plugin to it.
+`server.commit` is the full git commit the server is built from, or `null` for a build outside a git checkout without `SEIJI_COMMIT`. [`seiji update`](cli.md#seiji-update) brings the CLI and the Tern plugin to it.
 
 ### `GET /v1/admin/users`
 

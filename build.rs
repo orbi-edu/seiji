@@ -1,6 +1,8 @@
-//! Records the git commit Seiji is built from: `SEIJI_COMMIT` (the full SHA, unset outside a git
-//! checkout) and `SEIJI_VERSION` (`<version> (<short SHA>)`, for `seiji --version`). The server
-//! reports the commit in `GET /v1/me`, and `seiji update` brings the CLI and the Tern plugin to it.
+//! Records the git commit Seiji is built from: `SEIJI_COMMIT` (the full SHA, unset when unknown)
+//! and `SEIJI_VERSION` (`<version> (<short SHA>)`, for `seiji --version`). The commit comes from
+//! `git rev-parse HEAD`, or, outside a git checkout (the container image build), from the
+//! `SEIJI_COMMIT` environment variable. The server reports the commit in `GET /v1/me`, and
+//! `seiji update` brings the CLI and the Tern plugin to it.
 
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +18,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=SEIJI_COMMIT");
     // Build again when HEAD moves: a checkout, a commit, a pull.
     let head_ref = git(&["symbolic-ref", "-q", "HEAD"]);
     for name in ["HEAD", "packed-refs"].into_iter().chain(head_ref.as_deref()) {
@@ -26,7 +29,9 @@ fn main() {
         }
     }
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
-    match git(&["rev-parse", "HEAD"]) {
+    let commit = git(&["rev-parse", "HEAD"])
+        .or_else(|| std::env::var("SEIJI_COMMIT").ok().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()));
+    match commit {
         Some(commit) => {
             println!("cargo:rustc-env=SEIJI_COMMIT={commit}");
             println!("cargo:rustc-env=SEIJI_VERSION={version} ({})", &commit[..commit.len().min(10)]);
