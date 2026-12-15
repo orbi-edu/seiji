@@ -268,6 +268,81 @@ async fn idle_leases_are_released_and_failed_boots_are_free() {
     assert!((15 * 60..15 * 60 + 5).contains(&used), "{used}");
 }
 
+/// Counts every write of `last_activity_at` from now on; read it with [`activity_writes`].
+async fn count_activity_writes(env: &Env) {
+    env.db.exec("CREATE TABLE activity_writes (lease_id TEXT NOT NULL)", json!([])).await;
+    env.db
+        .exec(
+            "CREATE TRIGGER count_activity AFTER UPDATE OF last_activity_at ON leases
+             BEGIN INSERT INTO activity_writes (lease_id) VALUES (new.id); END",
+            json!([]),
+        )
+        .await;
+}
+
+async fn activity_writes(env: &Env) -> i64 {
+    env.db.query_i64("SELECT COUNT(*) FROM activity_writes", json!([])).await
+}
+
+#[tokio::test]
+async fn a_burst_of_operations_writes_the_activity_once() {
+    let env = setup(2).await;
+    let c = client(&env, &add_user(&env, "alice", QUOTA).await).await;
+    let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let id = lease["lease_id"].as_str().unwrap();
+    count_activity_writes(&env).await;
+
+    // Each call records activity before and after; well within 30 s, the store gets it once.
+    for _ in 0..20 {
+        assert!(!is_err(&call(&c, "take_screenshot", json!({})).await));
+    }
+    assert_eq!(activity_writes(&env).await, 1);
+    env.pool.reap().await.unwrap();
+    assert_eq!(env.pool.store.lease(id).await.unwrap().unwrap().end_reason, None);
+
+    // The end writes what the store lacks, at most once more.
+    assert!(!is_err(&call(&c, "release_device", json!({})).await));
+    assert!(activity_writes(&env).await <= 2);
+}
+
+#[tokio::test]
+async fn the_idle_check_counts_activity_the_store_has_not_got_yet() {
+    let env = setup(2).await;
+    let c = client(&env, &add_user(&env, "alice", QUOTA).await).await;
+    let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let id = lease["lease_id"].as_str().unwrap();
+    assert!(!is_err(&call(&c, "take_screenshot", json!({})).await));
+    // The store says 11 minutes without activity (limit 10); the home node knows of the call.
+    env.db.exec("UPDATE leases SET last_activity_at = ?1 WHERE id = ?2", json!([now() - 11 * 60, id])).await;
+    env.pool.reap().await.unwrap();
+    assert_eq!(env.pool.store.lease(id).await.unwrap().unwrap().end_reason, None, "the call counts");
+}
+
+#[tokio::test]
+async fn a_restart_bills_up_to_the_last_activity_written() {
+    let env = setup(2).await;
+    let token = add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    let c = client(&env, &token).await;
+    let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
+    let id = lease["lease_id"].as_str().unwrap();
+    assert!(!is_err(&call(&c, "take_screenshot", json!({})).await));
+    // The last activity written: 100 s ago, on a lease 200 s old.
+    let t = now();
+    env.db
+        .exec("UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3", json!([t - 200, t - 100, id]))
+        .await;
+    // Calls since then live only in the home node's memory, which a crash loses.
+    assert!(!is_err(&call(&c, "take_screenshot", json!({})).await));
+    env.pool.recover().await.unwrap();
+
+    let ended = env.pool.store.lease(id).await.unwrap().unwrap();
+    assert_eq!(ended.end_reason.as_deref(), Some("server_restart"));
+    assert_eq!(ended.ended_at, Some(t - 100));
+    let (from, to) = seiji::store::month_window(t);
+    assert_eq!(env.pool.store.used_seconds(user.id, from, to, now()).await.unwrap(), 100);
+}
+
 #[tokio::test]
 async fn expired_builds_are_deleted() {
     let env = setup(2).await;

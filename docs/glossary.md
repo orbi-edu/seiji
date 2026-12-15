@@ -4,6 +4,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 
 | Term | Meaning |
 |---|---|
+| **Activity** | A lease operation, viewer use or an open tunnel on a lease. The home node keeps it in memory for the idle check and writes it to `last_activity_at` at most every 30 s and when the lease ends. |
 | **Admin** | A user whose name is in `adminUsers` in the config. Through the admin HTTP endpoints, which `seiji user`, `seiji usage` and `seiji cluster` call with `--remote`, admins can add, remove, disable and enable users, rotate their tokens and change their quotas, read usage, drain nodes, change the model catalog, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
 | **adb** | The Android Debug Bridge (`<android.sdkRoot>/platform-tools/adb`); all emulators on the host share one adb server on port 5037, because Maestro hardcodes that port. |
 | **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency, the node's state and the node's capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
@@ -47,7 +48,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Placement** | The choice of a new lease's home node by the node that receives `acquire_device`: `active` nodes with a fresh heartbeat that run the model and carry the asked labels, the most free slots first, then by id; a node's refusal goes on to the next one. |
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |
-| **Reaper** | The 15 s loop in `seiji serve` that releases leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
+| **Reaper** | The 15 s loop in each node's `seiji serve` that releases the node's own leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
 | **Release key** | The ed25519 key pair in minisign format that signs release manifests. The public key is `release/signing.pub`, pinned in the binary; the secret key is only in the GitHub environment `release`. |
 | **Release manifest** | `release-manifest.json` of a release, signed with the release key: version, commit, channel, schema range, `updates_from`, host requirements, and every file with its URL, size and SHA-256. Not the run manifest. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |

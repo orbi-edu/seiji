@@ -237,7 +237,7 @@ sequenceDiagram
   P->>P: lock evidence_gate, read the budgets reserved in evidence_reserved
   P->>S: evidence_bytes(user): kept plus reserved below evidence.maxBytesPerUser
   P->>P: reserve the run byte budget in evidence_reserved, unlock evidence_gate
-  P->>P: resolve own ready lease, lock op lock, touch_lease
+  P->>P: resolve own ready lease, lock op lock, record activity
   P->>P: mkdir dataDir/runs/USER/RUN/steps (daemon account)
   P->>R: mkdir -p RUN/steps, create RUN/.started (tenant dir, as tenant)
   P->>S: insert_run(status running)
@@ -271,7 +271,7 @@ sequenceDiagram
     P->>E: close_run_with_error: error manifest of the files that exist
     P->>S: finish_run(error, ended_at, bytes, verdict)
   end
-  P->>S: touch_lease, then unlock op lock
+  P->>P: record activity, then unlock op lock
   P->>P: release the reserved budget
   P-->>A: summary, manifest_sha256, JPEG if failed or error, or the recording error
 ```
@@ -486,6 +486,8 @@ A new row starts `active`. A heartbeat keeps the state, so `seiji cluster drain`
 
 A node acts only on its own leases: admission counts its capacity and picks ports among its own active leases, and the reaper, recovery and shutdown end only leases whose `node_id` is the node's. Several nodes can so share one database; the test harness runs several in one process ([testing.md](testing.md#start_nodes)). Requests on another node's lease go to that node ([Routing a request to its lease](#routing-a-request-to-its-lease)).
 
+The home node keeps each lease's activity in its runtime (`LeaseRuntime`), and the reaper's idle check reads it there with the op lock. `Pool::record_activity` writes `last_activity_at` only when the last write is 30 s old (`ACTIVITY_WRITE_EVERY`); a release writes the activity the store lacks before it ends the lease. A failed write is logged and the next activity tries again. Lease operations, viewer streams and input, and `seiji forward` tunnels record activity this way (`Pool::touch` for the last two).
+
 The row also carries each platform's `defaultModel` when the node offers it (`"default_model"` next to `"models"`), so a node without one of its own, a control node, can place a lease without a `model`, and its `bootTimeoutSeconds` (`"boot_timeout_seconds"`), which another node that asks it for a boot waits out.
 
 With `cluster.nodeApi`, `seiji serve` also starts the node API after the first heartbeat ([security.md](security.md#the-cluster-ca-and-the-node-api)). It reads the deny list (`revoked_certs`) before it listens, then every 5 s; a failed read keeps the last list. Other nodes reach it on the node's `cluster.advertise` addresses. Without the section, no node API runs.
@@ -552,7 +554,7 @@ The writes that are not sent again take an unknown outcome so (a strong read see
 | `console_port` | INTEGER | Android console port. NULL for iOS. |
 | `status` | TEXT NOT NULL | `booting`, `ready` or `ended`. |
 | `started_at` | INTEGER NOT NULL | Admission time. Billing starts here. |
-| `last_activity_at` | INTEGER NOT NULL | The time the device became ready, or the start or end of the last lease operation. |
+| `last_activity_at` | INTEGER NOT NULL | The time the device became ready, or the last activity the home node wrote: at most every 30 s and at the end ([Nodes and the heartbeat](#nodes-and-the-heartbeat)). |
 | `ended_at` | INTEGER | End time. NULL while active. |
 | `end_reason` | TEXT | One of the end reasons in [concepts.md](concepts.md#leases). |
 | `billable` | INTEGER NOT NULL DEFAULT 1 | 0 for `boot_failed`. |
@@ -658,7 +660,7 @@ Every `seiji` command except the root helpers sets the umask to `077`, so the fi
 The in-memory state (op locks, cancellation tokens, installed apps, emulator and capture processes, viewer tickets, viewer sessions and streams) does not survive a restart. So `seiji serve` ends every lease and every run of this node that was active before it starts to listen. Leases and runs of other nodes are not touched. `Pool::recover`:
 
 1. `fail_running_runs`: every run of this node's leases that is still `running` becomes `error`, with `ended_at` now. `close_run_with_error` then writes its manifest: the verdict "server restarted during the run", the warning "the server restarted during the run; only files written before that are kept", the files that exist in the daemon run dir, and their bytes, which count against the quota. The tenant run dir was never copied; it goes with the lease dir in step 2. `get_run` and the downloads work as for any finished run, and the reaper deletes the run at retention.
-2. For each lease of this node that is not `ended`: end it with `server_restart`, billed up to its last recorded activity (`ended_at` = the later of `last_activity_at` and `started_at`), then destroy its device when the owner and the owner's account still resolve. The destroy deletes the lease dir, with the tenant run dirs in it. The time while `seiji serve` was down is not billed.
+2. For each lease of this node that is not `ended`: end it with `server_restart`, billed up to its last written activity (`ended_at` = the later of `last_activity_at` and `started_at`; up to 30 s before the true last activity), then destroy its device when the owner and the owner's account still resolve. The destroy deletes the lease dir, with the tenant run dirs in it. The time while `seiji serve` was down is not billed.
 3. For each distinct account (each tenant account, or the one daemon account under `shared`): list the simulators and delete every one whose name starts with `seiji-`. This removes devices that a crash left behind, including those of `seiji doctor`.
 
 Then `seiji serve` starts the node's heartbeat ([Nodes and the heartbeat](#nodes-and-the-heartbeat)), starts the reaper, builds the router and binds `listen.host:listen.port`.

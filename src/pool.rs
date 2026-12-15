@@ -18,6 +18,9 @@ use crate::maestro::Maestro;
 use crate::store::{App, Lease, LeaseStatus, NodeRefused, Store, User, month_label, month_window, now};
 
 pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
+/// The home node writes a lease's activity to the store at most this often (seconds), and when
+/// the lease ends. The idle check reads it from memory.
+pub const ACTIVITY_WRITE_EVERY: i64 = 30;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) struct LeaseRuntime {
@@ -29,6 +32,15 @@ pub(crate) struct LeaseRuntime {
     end_reason: StdMutex<Option<String>>,
     /// The app installed last on this lease: default target for launches, logs and crash reports.
     pub(crate) app: StdMutex<Option<InstalledApp>>,
+    /// The lease's last activity on this node, and the last activity written to the store.
+    activity: StdMutex<Activity>,
+}
+
+/// Unix seconds; 0 until this node records or writes any.
+#[derive(Default)]
+struct Activity {
+    last: i64,
+    written: i64,
 }
 
 pub struct Pool {
@@ -385,6 +397,7 @@ impl Pool {
                 cancel: CancellationToken::new(),
                 end_reason: StdMutex::new(None),
                 app: StdMutex::new(None),
+                activity: StdMutex::new(Activity::default()),
             });
             // Hold the op lock and publish the runtime before `admit` makes the lease visible:
             // a release or the reaper that finds the lease then waits for the boot to finish or
@@ -477,6 +490,9 @@ impl Pool {
             None => None,
         };
         let Some(lease) = self.store.lease(lease_id).await? else { return Ok(false) };
+        if let Some(rt) = &rt {
+            self.write_pending_activity(lease_id, rt).await;
+        }
         // Resolve the owner first: once the lease has ended, nothing would retry the deletion.
         let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
         let ctx = self.ctx(&lease, self.account(&user)?);
@@ -562,15 +578,60 @@ impl Pool {
         if rt.cancel.is_cancelled() {
             bail!("lease {} was released", lease.id);
         }
-        self.store.touch_lease(&lease.id, now()).await?;
+        self.record_activity(&lease.id, &rt).await;
         let ctx = self.ctx(&lease, self.account(&user)?);
         let result = f(ctx, lease.clone(), rt.cancel.clone(), rt.clone()).await;
         if fail_if_released && rt.cancel.is_cancelled() {
             let ended = self.store.lease(&lease.id).await?.and_then(|l| l.end_reason).unwrap_or_default();
             bail!("lease {} was released during the operation ({ended})", lease.id);
         }
-        self.store.touch_lease(&lease.id, now()).await?;
+        self.record_activity(&lease.id, &rt).await;
         result
+    }
+
+    /// Records activity now on lease `lease_id` of this node: a viewer, a tunnel. A lease without
+    /// a runtime here is ending or lives on another node, and records nothing.
+    pub(crate) async fn touch(&self, lease_id: &str) {
+        if let Some(rt) = self.runtime_of(lease_id) {
+            self.record_activity(lease_id, &rt).await;
+        }
+    }
+
+    /// Records activity now in the lease's runtime, which the idle check reads. The store gets it
+    /// only when its last write is [`ACTIVITY_WRITE_EVERY`] seconds old, so a burst of operations
+    /// writes once; the rest waits for the next write or the lease's end. A runtime whose lease
+    /// is ending writes nothing.
+    async fn record_activity(&self, lease_id: &str, rt: &LeaseRuntime) {
+        let (before, at) = {
+            let mut a = rt.activity.lock().expect("activity mutex");
+            a.last = a.last.max(now());
+            if rt.cancel.is_cancelled() || a.last - a.written < ACTIVITY_WRITE_EVERY {
+                return;
+            }
+            // Claimed before the write, so two operations at once write once.
+            let at = a.last;
+            (std::mem::replace(&mut a.written, at), at)
+        };
+        if let Err(e) = self.store.touch_lease(lease_id, at).await {
+            tracing::warn!(lease = %lease_id, "writing the lease's activity: {e:#}");
+            let mut a = rt.activity.lock().expect("activity mutex");
+            if a.written == at {
+                a.written = before;
+            }
+        }
+    }
+
+    /// Writes the activity the store does not have yet, as the lease ends.
+    async fn write_pending_activity(&self, lease_id: &str, rt: &LeaseRuntime) {
+        let pending = {
+            let a = rt.activity.lock().expect("activity mutex");
+            (a.last > a.written).then_some(a.last)
+        };
+        if let Some(at) = pending
+            && let Err(e) = self.store.touch_lease(lease_id, at).await
+        {
+            tracing::warn!(lease = %lease_id, "writing the lease's activity: {e:#}");
+        }
     }
 
     /// The caller's lease, checked for ownership and readiness, without taking its op lock.
@@ -761,8 +822,13 @@ impl Pool {
         let (from, to) = month_window(t);
         for lease in self.store.active_leases_on(&self.config.node().node_id).await? {
             let Some(user) = self.store.user_by_id(lease.user_id).await? else { continue };
-            let busy =
-                self.runtime.lock().expect("runtime mutex").get(&lease.id).is_some_and(|rt| rt.op.try_lock().is_err());
+            let (busy, active_at) = match self.runtime_of(&lease.id) {
+                Some(rt) => (rt.op.try_lock().is_err(), rt.activity.lock().expect("activity mutex").last),
+                None => (false, 0),
+            };
+            // This node's activity in memory is newer than the store's, which lags it by up to
+            // `ACTIVITY_WRITE_EVERY`.
+            let last_activity = lease.last_activity_at.max(active_at);
             let used = self.store.used_seconds(user.id, from, to, t).await?;
             let reason = if user.disabled {
                 Some("user_disabled")
@@ -770,10 +836,7 @@ impl Pool {
                 Some("budget_exhausted")
             } else if t - lease.started_at >= user.quota.max_lease_minutes * 60 {
                 Some("max_lease_duration")
-            } else if lease.status == LeaseStatus::Ready
-                && !busy
-                && t - lease.last_activity_at >= user.quota.idle_minutes * 60
-            {
+            } else if lease.status == LeaseStatus::Ready && !busy && t - last_activity >= user.quota.idle_minutes * 60 {
                 Some("idle")
             } else {
                 None

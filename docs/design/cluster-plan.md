@@ -59,7 +59,7 @@
 | C5 | done | | Schema 5: `revoked_certs`. `src/ca.rs` (`init`, `node_request`, `sign_node`, `peer_identity`), `src/node_api.rs` (`start`, `Client`, `Peer`, `/node/v1/ping`), config `cluster.nodeApi` (`listen`, `caFile`, `certFile`, `keyFile`); see [C5 notes](#c5-cluster-ca-and-the-node-api) |
 | C6 | not started | | |
 | C7 | done | | `src/routing.rs`: placement (`Pool::acquire`), `home_of`/`on_peer`; node API `POST /node/v1/leases/{id}/boot` and `…/call` (`LeaseOp`, `LeaseTool`, `Answer`); the home node runs the admission; forward `307`; `dial_order`; see [C7 notes](#c7-placement-and-routing) |
-| C8 | not started | | |
+| C8 | done | | Activity in `LeaseRuntime` (`Pool::record_activity`, `Pool::touch`); `last_activity_at` written at most every 30 s (`ACTIVITY_WRITE_EVERY`) and at release; the idle check takes the later of memory and store; see [C8 notes](#c8-activity-on-the-home-node-split-reaper) |
 | C9 | not started | | |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | done | #58 | `/v1/admin/…` for users (add, remove, quota, disable/enable, token), usage, nodes (list, drain, undrain), models; `--remote` on `seiji user`, `usage`, `cluster nodes\|drain\|undrain\|models`. Join-token endpoints come with C6, rollouts with the updater steps. See [C11 notes](#c11-admin-api-and-a-remote-cli) |
@@ -555,6 +555,27 @@ Behaviour does not change.
 - **Tests:** the reaper tests per node; at most one activity write per 30 s in a burst;
   `server_restart` still bills to the last activity written.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - `LeaseRuntime.activity` holds `last` (newest activity on this node) and `written` (newest
+    written). `Pool::record_activity` sets `last` and writes `touch_lease(last)` only when
+    `last - written >= ACTIVITY_WRITE_EVERY` (30 s); `written` is claimed before the write, so two
+    operations at once write once, and restored when the write fails (logged, not an error of the
+    operation any more). Both start at 0, so the first activity after ready always writes.
+    `with_lease` records before and after; the viewer (stream start, every 60 s, last viewer
+    leaving, input every 5 s) and `seiji forward` (every 60 s) call `Pool::touch(lease_id)`, which
+    finds the runtime; no runtime (ending, or not this node's lease) records nothing. A cancelled
+    runtime updates `last` but never writes.
+  - At release, `end_and_delete` writes `last` when it is newer than `written`, after it holds
+    the op lock and before `end_lease`. Leases ended without a runtime here (another node's
+    `end_lease`, recovery) end at the stored value.
+  - Idle: the reaper uses `max(leases.last_activity_at, runtime.last)`. So tests that move
+    `last_activity_at` back still work when no operation ran since ready, and an operation that is
+    not written yet counts.
+  - Billing: `server_restart` (and C9's `worker_lost`) end at the written activity, at most 30 s
+    before the true one: the user is billed less, never more (concepts.md).
+  - The reaper already took only the node's leases (`active_leases_on`, C4); unchanged. Build and
+    run retention still runs in each reaper pass on every node: **C9** moves it to claims.
+  - Tests: `tests/e2e.rs` counts writes with a trigger (`count_activity_writes`) on both backends.
 
 ### C9. Lost nodes and cluster jobs, with no leader
 

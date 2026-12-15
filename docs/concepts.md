@@ -85,7 +85,7 @@ stateDiagram-v2
 
 A release of a `booting` lease (by `release_device`, the reaper or the shutdown) cancels the boot. The lease ends with the reason of the release and is billed, so an acquire followed by a release during the boot is not free. `acquire_device` then returns "the lease was released while the device booted". Only a real failure of create or boot gives `boot_failed`.
 
-A `server_restart` lease ends at its last recorded activity (`last_activity_at`, or `started_at` if that is later), because the time of the crash is unknown. The time while `seiji serve` was down is not billed.
+A `server_restart` lease ends at its last written activity (`last_activity_at`, or `started_at` if that is later), because the time of the crash is unknown. The time while `seiji serve` was down is not billed. The home node writes activity at most every 30 s (see [The reaper](#the-reaper)), so this end can be up to 30 s earlier than the true last activity: the user is billed less, never more.
 
 The lease result of `acquire_device` and `budget_status` has `ends_at_latest` (`started_at + maxLeaseMinutes × 60`) and `idle_release_minutes`. [mcp.md](mcp.md) gives the fields.
 
@@ -219,13 +219,14 @@ The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
 | 1 | `user_disabled` | the user is disabled | `booting` and `ready` |
 | 2 | `budget_exhausted` | `monthlyUnlimited` is false and the user's used seconds of the month ≥ `monthlyMinutes × 60` | `booting` and `ready` |
 | 3 | `max_lease_duration` | now − `started_at` ≥ `maxLeaseMinutes × 60` | `booting` and `ready` |
-| 4 | `idle` | now − `last_activity_at` ≥ `idleMinutes × 60`, and no operation runs on the lease | `ready` only |
+| 4 | `idle` | now − the last activity ≥ `idleMinutes × 60`, and no operation runs on the lease | `ready` only |
 
 - When the budget is used up, every active lease of the user ends in the same pass.
 - A `booting` lease that the reaper releases ends with the reaper's reason and is billed (see [Leases](#leases)).
 - A release cancels the operation that runs on the lease. A running Maestro flow or `xcodebuild` is killed. A run then stops its steps, but still collects its evidence before the release deletes the device (see [Runs and evidence](#runs-and-evidence)).
 - A running operation is never idle. The reaper skips the idle check while the lease's [op lock](#one-maestro-process-per-device) is held.
-- Activity means a lease operation (see the `ready` state in [Leases](#leases)). Each one sets `last_activity_at` before it starts and after it ends. `budget_status`, `list_device_models`, `list_runs`, `get_run`, `get_run_artifact`, `export_evidence` and `cheat_sheet` do not count.
+- Activity means a lease operation (see the `ready` state in [Leases](#leases)). Each one records activity before it starts and after it ends. `budget_status`, `list_device_models`, `list_runs`, `get_run`, `get_run_artifact`, `export_evidence` and `cheat_sheet` do not count.
+- The lease's home node keeps its activity in memory, and the idle check reads it there. The node writes it to `last_activity_at` at most every 30 s and when the lease ends, so a burst of operations costs one store write. The idle check takes the later of the two.
 - The idle clock starts when the device is ready: the boot sets `last_activity_at` when it ends.
 
 ## Builds and retention
@@ -404,7 +405,7 @@ A lease remembers the app that `install_app` installed last on it: its file name
 
 Runs do not change billing. A run happens inside a lease, and the lease is what is billed, by the minute, whether a run executes or not. Evidence counts against the evidence quota only, never against the budget.
 
-- A run is a lease operation: it sets `last_activity_at` before and after, and the reaper never releases a lease for `idle` while a run holds the op lock.
+- A run is a lease operation: it records activity before and after, and the reaper never releases a lease for `idle` while a run holds the op lock.
 - A run does not extend the lease. `maxLeaseMinutes`, the budget and a disabled user still release the lease during a run, and the run ends `cancelled`.
 - Evidence stays after the lease ends and costs no device-minutes.
 
