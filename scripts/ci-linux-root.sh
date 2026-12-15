@@ -36,13 +36,15 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 ok() { echo "ok: $*"; }
 expect_eq() { [ "$1" = "$2" ] || fail "$3: got '$1', want '$2'"; }
-# refused <text the error must contain> <command...>
+# refused <extended regex the error must match> <command...>
 refused() {
     local want=$1 out
     shift
     if out=$("$@" 2>&1); then fail "not refused: $*"; fi
-    case $out in *"$want"*) ;; *) fail "$*: got '$out', want '$want'" ;; esac
+    grep -Eq "$want" <<<"$out" || fail "$*: got '$out', want /$want/"
 }
+# What sudo (and sudo-rs, the default on recent Ubuntu) prints when a command is not allowed.
+sudo_denied="a password is required|I'm afraid I can't do that"
 # The daemon's own path to the helpers: `sudo -n <helper> ...` as the account `seiji`.
 as_daemon() { sudo -u seiji -- sudo -n "$helper" "$@"; }
 
@@ -114,12 +116,12 @@ expect_eq "$(as_daemon exec-as seiji-citest -- /bin/pwd)" /home/seiji-citest "de
 expect_eq "$(as_daemon exec-as seiji-citest --cwd /tmp -- /bin/pwd)" /tmp "--cwd"
 ok "exec-as clears the environment and starts in the home"
 
-refused "a password is required" as_daemon exec-as seiji-citest -- /usr/bin/sudo -n /usr/bin/true
+refused "$sudo_denied" as_daemon exec-as seiji-citest -- /usr/bin/sudo -n /usr/bin/true
 refused "Permission denied" as_daemon exec-as seiji-citest -- /bin/ls /home/seiji-citest2
 refused "Permission denied" sudo -u seiji -- /bin/ls /home/seiji-citest
-refused "must run as root (through sudo)" sudo -u seiji -- "$helper" exec-as seiji-citest -- /usr/bin/id
-refused "a password is required" sudo -u seiji -- sudo -n "$helper" exec-drop seiji-citest -- /usr/bin/id
-refused "a password is required" sudo -u seiji -- sudo -n "$helper" tenant provision citest
+refused "must run as root \(through sudo\)" sudo -u seiji -- "$helper" exec-as seiji-citest -- /usr/bin/id
+refused "$sudo_denied" sudo -u seiji -- sudo -n "$helper" exec-drop seiji-citest -- /usr/bin/id
+refused "$sudo_denied" sudo -u seiji -- sudo -n "$helper" tenant provision citest
 ok "the tenant cannot regain root or read another home; the daemon has no other root command"
 
 # kill-as.
