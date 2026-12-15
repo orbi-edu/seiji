@@ -12,7 +12,7 @@ use serde_json::json;
 
 use common::db::{Fault, Rqlited, TestDb, Tls, rqlite_available};
 use seiji::config::{Platform, Quota, StoreKind};
-use seiji::store::{Lease, LeaseStatus, RunRow, Store, parse_month};
+use seiji::store::{Lease, LeaseStatus, RunRow, SCHEMA_VERSION, Store, parse_month};
 
 const QUOTA: Quota = Quota {
     monthly_minutes: 60,
@@ -95,6 +95,7 @@ on_both_backends!(
     a_user_with_an_active_lease_is_not_removed,
     databases_from_before_schema_versions_open_and_migrate_once,
     a_database_from_before_nodes_gets_nodes_models_and_lease_homes,
+    two_nodes_that_start_with_a_newer_schema_migrate_once,
 );
 
 async fn two_admissions_for_the_last_slot_give_one_lease(backend: Backend) {
@@ -272,14 +273,42 @@ async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Ba
             let legacy = store.user_by_name("legacy").await.unwrap().unwrap();
             assert_eq!((legacy.quota.monthly_minutes, legacy.quota.monthly_unlimited), (1200, false));
             assert_eq!(legacy.quota.max_builds, None);
-            assert_eq!(schema_version(&db).await, 5);
+            assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
         }
     }
 
     // Two processes that create a database at once both open it.
     let (_dir, db) = fresh(backend).await;
     tokio::join!(db.open(), db.open());
-    assert_eq!(schema_version(&db).await, 5);
+    assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
+}
+
+/// The columns of the retention claims, which the newest migration adds.
+const CLAIM_COLUMNS: &str = "SELECT
+    (SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name IN ('node_id', 'deleting_by', 'deleting_at'))
+  + (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('deleting_by', 'deleting_at'))";
+
+async fn two_nodes_that_start_with_a_newer_schema_migrate_once(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    db.open().await;
+    assert_eq!(db.query_i64(CLAIM_COLUMNS, json!([])).await, 5);
+    // The database as the release before left it: without the newest migration.
+    db.exec_batch(&format!(
+        "ALTER TABLE apps DROP COLUMN node_id; ALTER TABLE apps DROP COLUMN deleting_by;
+         ALTER TABLE apps DROP COLUMN deleting_at; ALTER TABLE runs DROP COLUMN deleting_by;
+         ALTER TABLE runs DROP COLUMN deleting_at;
+         UPDATE meta SET value = {} WHERE key = 'schema_version'",
+        SCHEMA_VERSION - 1
+    ))
+    .await;
+    assert_eq!(db.query_i64(CLAIM_COLUMNS, json!([])).await, 0);
+
+    // Two nodes of the new release start at once: one runs the migration, the other finds the
+    // version raised. A second run would fail on the columns it adds.
+    let (a, b) = tokio::join!(db.open(), db.open());
+    assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
+    assert_eq!(db.query_i64(CLAIM_COLUMNS, json!([])).await, 5);
+    assert_eq!(a.schema_version().await.unwrap(), b.schema_version().await.unwrap());
 }
 
 /// The schema C2 left: version 3, with ports unique across all active leases.
@@ -300,7 +329,7 @@ async fn a_database_from_before_nodes_gets_nodes_models_and_lease_homes(backend:
     )
     .await;
     let store = db.open().await;
-    assert_eq!(schema_version(&db).await, 5);
+    assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
     // The lease from before nodes belongs to the single host.
     assert_eq!(store.lease("l_old").await.unwrap().unwrap().node_id, "local");
     assert!(store.nodes().await.unwrap().is_empty());

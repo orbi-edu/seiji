@@ -776,6 +776,14 @@ impl Config {
         }
     }
 
+    /// How long a boot of `platform` may take on this host; 0 without the platform.
+    pub fn boot_timeout_seconds(&self, platform: Platform) -> u64 {
+        match platform {
+            Platform::Ios => self.ios.as_ref().map_or(0, |c| c.boot_timeout_seconds),
+            Platform::Android => self.android.as_ref().map_or(0, |c| c.boot_timeout_seconds),
+        }
+    }
+
     /// This node: the `cluster` section, or the single host `local` with the defaults.
     pub fn node(&self) -> &Cluster {
         self.cluster.as_ref().unwrap_or(&SINGLE_HOST)

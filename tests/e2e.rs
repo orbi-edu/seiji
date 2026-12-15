@@ -343,6 +343,41 @@ async fn a_restart_bills_up_to_the_last_activity_written() {
     assert_eq!(env.pool.store.used_seconds(user.id, from, to, now()).await.unwrap(), 100);
 }
 
+/// A `booting` lease that no boot runs for: what an admission leaves when its undo cannot reach
+/// the store. Before the fix it stayed `booting`, and billed, until `maxLeaseMinutes`.
+#[tokio::test]
+async fn a_booting_lease_that_no_boot_runs_for_ends_unbilled() {
+    let env = setup(2).await;
+    add_user(&env, "alice", Quota { max_concurrent: 2, ..QUOTA }).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    let t = now();
+    let stuck = |id: &str, age: i64, port: u16| Lease {
+        id: id.into(),
+        user_id: user.id,
+        platform: Platform::Ios,
+        model: "iphone-16".into(),
+        device_id: None,
+        driver_port: port,
+        console_port: None,
+        status: LeaseStatus::Booting,
+        started_at: t - age,
+        last_activity_at: t - age,
+        ended_at: None,
+        end_reason: None,
+        node_id: "local".into(),
+    };
+    // The boot timeout is 180 s; the reaper gives a boot 5 minutes more to end its own lease.
+    env.pool.store.admit(&stuck("l_stuck", 181 + 300, 1), 2).await.unwrap();
+    env.pool.store.admit(&stuck("l_young", 179 + 300, 2), 2).await.unwrap();
+    env.pool.reap().await.unwrap();
+
+    let ended = env.pool.store.lease("l_stuck").await.unwrap().unwrap();
+    assert_eq!(ended.end_reason.as_deref(), Some("boot_failed"));
+    let billable = env.db.query_i64("SELECT billable FROM leases WHERE id = 'l_stuck'", json!([])).await;
+    assert_eq!(billable, 0);
+    assert_eq!(env.pool.store.lease("l_young").await.unwrap().unwrap().status, LeaseStatus::Booting);
+}
+
 #[tokio::test]
 async fn expired_builds_are_deleted() {
     let env = setup(2).await;

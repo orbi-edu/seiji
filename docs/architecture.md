@@ -488,6 +488,19 @@ A node acts only on its own leases: admission counts its capacity and picks port
 
 The home node keeps each lease's activity in its runtime (`LeaseRuntime`), and the reaper's idle check reads it there with the op lock. `Pool::record_activity` writes `last_activity_at` only when the last write is 30 s old (`ACTIVITY_WRITE_EVERY`); a release writes the activity the store lacks before it ends the lease. A failed write is logged and the next activity tries again. Lease operations, viewer streams and input, and `seiji forward` tunnels record activity this way (`Pool::touch` for the last two).
 
+In a cluster, every node runs the jobs that have no leader ([concepts.md](concepts.md#lost-nodes)), each a conditional write, so they are safe from many nodes at once:
+
+| Job | Where | What |
+|---|---|---|
+| Lost nodes | `Pool::end_lost_nodes`, every 15 s (`cluster::spawn_jobs`) | `mark_lost_nodes`: `UPDATE nodes SET state = 'lost' WHERE state IN ('active', 'draining') AND heartbeat_at < unixepoch() - :lost RETURNING id`; then `end_lease(…, 'worker_lost')` for each active lease of a `lost` node, at `max(last_activity_at, started_at)`, billed |
+| Leases ended elsewhere | `Pool::sweep_ended`, every 15 s | for each runtime of this node whose lease row is `ended`: cancel it and delete the device it holds |
+| Fence | the heartbeat task | after `cluster.workerLostSeconds` without a successful heartbeat, `Pool::fence` stops every runtime (`worker_lost`), deletes the devices they hold, and admission refuses (`this node cannot write to the store`); nothing goes to the store |
+| Rejoin | the heartbeat task, after each good heartbeat | a node that is `lost` or fenced ends its active leases as `worker_lost` (`end_own_leases_lost`), sweeps, then `rejoin`: `UPDATE nodes SET state = 'active' WHERE id = :me AND state = 'lost'` |
+| Retention | the reaper, hourly plus up to 10 minutes at random (each pass on a single host) | `claim_expired_apps`/`claim_expired_runs`: `UPDATE … SET deleting_by = :me, deleting_at = unixepoch() WHERE <due> AND <on this node's disk> AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600) RETURNING …`, then the files, then `delete_claimed_*` |
+| Stuck boots | the reaper, every 15 s | a `booting` lease of this node without a runtime, older than the platform's boot timeout plus 5 minutes, ends `boot_failed`, unbilled |
+
+A runtime holds its ready device (`LeaseRuntime::device`) until one caller takes it: a release, the sweep, the fence, or the node giving up its leases. So each device is deleted once, and the fence needs no store read to find it. A boot in progress deletes its own device.
+
 The row also carries each platform's `defaultModel` when the node offers it (`"default_model"` next to `"models"`), so a node without one of its own, a control node, can place a lease without a `model`, and its `bootTimeoutSeconds` (`"boot_timeout_seconds"`), which another node that asks it for a boot waits out.
 
 With `cluster.nodeApi`, `seiji serve` also starts the node API after the first heartbeat ([security.md](security.md#the-cluster-ca-and-the-node-api)). It reads the deny list (`revoked_certs`) before it listens, then every 5 s; a failed read keeps the last list. Other nodes reach it on the node's `cluster.advertise` addresses. Without the section, no node API runs.
@@ -507,7 +520,7 @@ Both backends take the same two calls, `query` (one statement) and `execute` (st
 | A transactional request | one `IMMEDIATE` SQLite transaction | `POST /db/execute?transaction`: one Raft entry, all statements apply or none |
 | Reads | the same connection | `POST /db/query?level=weak`: the leader answers once it has checked that it still leads. A read can miss a write only while the leadership moves, which is enough because every decision runs inside a write. After a write whose outcome is unknown, `level=strong` (through the Raft log) tells whether it applied. The foreign-key check at open uses `level=none`, so each host checks its own `rqlited` |
 | Values | SQLite's own types | JSON with `blob_array`: a BLOB is an array of bytes; a number is an INTEGER unless the column's declared type has REAL affinity, or it has a fraction |
-| Retries | none needed | for up to 5 s. A read again after a connection error, a lost answer, a `503`, or a `200` with a top-level `error` (a follower whose forwarding to the leader failed). A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. A `4xx` is a plain error: rqlite did not run the write. Any other failure (a lost answer, a `200` with a top-level `error`, another `5xx`) may come after the write applied: its outcome is unknown. A write that has the same effect when it applies twice (the `UPDATE`s that set fixed values, the heartbeat, the catalog upsert, the migrations) goes again like a read |
+| Retries | none needed | for up to 5 s. A read again after a connection error, a lost answer, a `503`, or a `200` with a top-level `error` (a follower whose forwarding to the leader failed). A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. A `4xx` is a plain error: rqlite did not run the write. Any other failure (a lost answer, a `200` with a top-level `error`, another `5xx`) may come after the write applied: its outcome is unknown. A write that has the same effect when it applies twice (the `UPDATE`s that set fixed values, the heartbeat, the catalog upsert, the migrations, `mark_lost_nodes`, `rejoin`, the retention claims and deletes) goes again like a read. A claim or `mark_lost_nodes` sent again returns only what it changed itself; claimed items are taken over after 10 minutes, and the lost-node job ends the leases of every `lost` node, not only those it marked |
 | Without a transaction | stops at the first failed statement | runs the statements after a failed one too, so the store sends one statement per request without a transaction |
 
 The writes that are not sent again take an unknown outcome so (a strong read sees every write that applied):
@@ -519,7 +532,7 @@ The writes that are not sent again take an unknown outcome so (a strong read see
 | `add_user`, `rotate_token` | the new token's hash tells whether the write applied; if it did, the token is shown |
 | `insert_app`, `insert_run` | the new id tells whether the insert applied |
 | `remove_model` | a model that is gone counts as removed |
-| `remove_user`, `take_app`, `take_apps_before`, `take_runs_before` | an error. If the delete applied, a second `seiji user remove` says `no user`, and the files of the deleted rows stay on disk |
+| `remove_user`, `take_app` | an error. If the delete applied, a second `seiji user remove` says `no user`, and the files of the deleted rows stay on disk |
 | `seed_models`, `fail_running_runs` | an error, so `seiji serve` stops; the next start fills an empty catalog and fails the runs still `running`. Runs that the lost update already failed keep the manifest they had |
 | `/db/load` (`seiji cluster import`) | an error; a second import says whether rqlite is still empty |
 
@@ -572,8 +585,11 @@ Indexes: `leases_user (user_id, started_at)`, the partial indexes `leases_active
 | `path` | TEXT NOT NULL | `<dataDir>/apps/<user id>/<app_id>/<filename>`. |
 | `size` | INTEGER NOT NULL | Bytes. |
 | `created_at` | INTEGER NOT NULL | Arrival time. Retention counts from here. |
+| `node_id` | TEXT NOT NULL DEFAULT 'local' | The node whose disk holds the file: the node that received the upload or made the download. |
+| `deleting_by` | TEXT | The node that claimed the build for retention. |
+| `deleting_at` | INTEGER | When it claimed it, by the database clock. |
 
-A user keeps at most its `maxBuilds` (or `maxBuildsPerUser` when `users.max_builds` is NULL) rows in `apps` at a time. The reaper (`take_apps_before`) and `DELETE /v1/apps/{app_id}` (`take_app`, only the caller's row) delete the row first and then `<dataDir>/apps/<user id>/<app_id>/`.
+A user keeps at most its `maxBuilds` (or `maxBuildsPerUser` when `users.max_builds` is NULL) rows in `apps` at a time. Retention claims the row (`claim_expired_apps`, only on the node in `node_id`), deletes `<dataDir>/apps/<user id>/<app_id>/`, then the row (`delete_claimed_apps`). `DELETE /v1/apps/{app_id}` (`take_app`, only the caller's row) deletes the row first and then the directory.
 
 The `leases` table is the only source of usage. `seiji usage`, `budget_status`, admission and the reaper all compute usage with the same query ([concepts.md](concepts.md#the-month-window)).
 
@@ -592,8 +608,10 @@ The `leases` table is the only source of usage. `seiji usage`, `budget_status`, 
 | `ended_at` | INTEGER | End time. NULL while `running`. Retention counts from here. |
 | `bytes` | INTEGER NOT NULL DEFAULT 0 | Size of the daemon run dir at the end, also for runs closed with `error`. The sum over a user's rows, plus the budgets reserved by the user's running runs, is the evidence that counts against `evidence.maxBytesPerUser`. |
 | `summary` | TEXT | The verdict. |
+| `deleting_by` | TEXT | The node that claimed the run for retention. |
+| `deleting_at` | INTEGER | When it claimed it, by the database clock. |
 
-Index: `runs_user (user_id, started_at)`. The files of a run are in `<dataDir>/runs/<user id>/<run id>/`. The row is the index of the files: `get_run` and the downloads find a run by id and owner together, and the reaper deletes the row (`take_runs_before`) and then the directory. `seiji user remove` deletes the user's rows and both `<dataDir>/apps/<user id>` and `<dataDir>/runs/<user id>`.
+Index: `runs_user (user_id, started_at)`. The files of a run are in `<dataDir>/runs/<user id>/<run id>/` on the home node of its lease. The row is the index of the files: `get_run` and the downloads find a run by id and owner together. Retention claims the row on that node (`claim_expired_runs`), deletes the directory, then the row (`delete_claimed_runs`). `seiji user remove` deletes the user's rows and both `<dataDir>/apps/<user id>` and `<dataDir>/runs/<user id>`.
 
 ### `nodes`
 
@@ -604,11 +622,11 @@ Index: `runs_user (user_id, started_at)`. The files of a run are in `<dataDir>/r
 | `public_url` | TEXT NOT NULL | `cluster.publicUrl`, else `listen.publicUrl`, else empty. |
 | `capabilities` | TEXT NOT NULL | JSON: role, platforms with capacity and offered models, host facts, labels, isolation, viewer WebRTC ([Nodes and the heartbeat](#nodes-and-the-heartbeat)). |
 | `commit_sha` | TEXT NOT NULL | The binary's commit, or `unknown`. |
-| `state` | TEXT NOT NULL | `active` or `draining`; `lost` comes with the lost-node job of a later step. |
+| `state` | TEXT NOT NULL | `active`, `draining`, or `lost` (set by the lost-node job, cleared when the node rejoins). |
 | `heartbeat_at` | INTEGER NOT NULL | The last heartbeat, by the database clock. |
 | `started_at` | INTEGER NOT NULL | When the node's `seiji serve` started. |
 
-The node writes its own row at every heartbeat; `seiji cluster drain` and `undrain` change only `state`.
+The node writes its own row at every heartbeat and keeps its state; `seiji cluster drain` and `undrain`, the lost-node job and the rejoin change only `state`.
 
 ### `models`
 

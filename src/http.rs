@@ -111,7 +111,8 @@ async fn store_upload(pool: &Pool, user: &User, filename: &str, body: Body) -> R
         path: path.to_string_lossy().into_owned(),
         size: size as i64,
     };
-    pool.store.insert_app(&app).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let node = &pool.config.node().node_id;
+    pool.store.insert_app(&app, node).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     Ok(app)
 }
 

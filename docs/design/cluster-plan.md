@@ -60,7 +60,7 @@
 | C6 | not started | | |
 | C7 | done | | `src/routing.rs`: placement (`Pool::acquire`), `home_of`/`on_peer`; node API `POST /node/v1/leases/{id}/boot` and `…/call` (`LeaseOp`, `LeaseTool`, `Answer`); the home node runs the admission; forward `307`; `dial_order`; see [C7 notes](#c7-placement-and-routing) |
 | C8 | done | | Activity in `LeaseRuntime` (`Pool::record_activity`, `Pool::touch`); `last_activity_at` written at most every 30 s (`ACTIVITY_WRITE_EVERY`) and at release; the idle check takes the later of memory and store; see [C8 notes](#c8-activity-on-the-home-node-split-reaper) |
-| C9 | not started | | |
+| C9 | done | | Schema 6 (retention claims, `apps.node_id`). `Pool::end_lost_nodes`, `sweep_ended`, `fence`, `retention`; `cluster::spawn_jobs`; the heartbeat fences and rejoins; stuck `booting` leases end `boot_failed`; `worker_lost` documented; see [C9 notes](#c9-lost-nodes-and-cluster-jobs-with-no-leader) |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | done | #58 | `/v1/admin/…` for users (add, remove, quota, disable/enable, token), usage, nodes (list, drain, undrain), models; `--remote` on `seiji user`, `usage`, `cluster nodes\|drain\|undrain\|models`. Join-token endpoints come with C6, rollouts with the updater steps. See [C11 notes](#c11-admin-api-and-a-remote-cli) |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
@@ -587,6 +587,64 @@ Behaviour does not change.
   once as `worker_lost`; two nodes running retention delete each item once; two nodes migrate
   once; a node that cannot write ends only its own leases.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - Schema 6 (the migration after `revoked_certs`; renumber at merge if another step added one):
+    `apps.node_id` (default `local`), `apps`/`runs` `deleting_by`, `deleting_at`.
+    `Store::insert_app(app, node_id)`; `take_apps_before`/`take_runs_before` are gone.
+  - Lost nodes (`Pool::end_lost_nodes` in `cluster.rs`, every 15 s from `cluster::spawn_jobs`,
+    only with a `cluster` section): `Store::mark_lost_nodes(lost_after)` marks only `active` and
+    `draining` nodes, so an operator's state (C6's `pending`, `removed`) is never overwritten and
+    a `removed` node never comes back through `lost`. Then `end_lease(…, "worker_lost",
+    max(last_activity_at, started_at), true)` for every active lease of every `lost` node
+    (`active_leases_of_lost_nodes`), not only those this call marked, so a node that died between
+    the two steps leaves nothing behind. Placement already skips non-`active` nodes, and
+    `node_active` refuses admission on a `lost` one.
+  - Devices: `LeaseRuntime::device` holds the ready device's `DeviceCtx` (set right after the
+    boot, before `mark_ready`) until one caller takes it (`take_device`): `end_and_delete`, the
+    sweep, the fence, `end_own_leases_lost`. A boot in progress keeps deleting its own device.
+    `end_and_delete` now deletes a taken device also when its `end_lease` finds the lease ended
+    elsewhere. AGENTS.md 4.4 names the new exception: the home node deletes the device of a lease
+    another node ended. `admit_here`'s failure path deletes the device before it returns the
+    `end_lease` error (it used to skip the delete when the store failed).
+  - `Pool::sweep_ended` (every 15 s, and at rejoin): every runtime whose lease row is `ended`
+    is cancelled and its device deleted. This closes the C7 note (an answer the home node wrote
+    into a dead connection: the asking node's `end_unanswered_boot` ends the ready lease, the
+    home node's sweep deletes the device) and leases ended as `worker_lost`.
+  - Fence: the heartbeat task keeps the time of its last good beat; after `workerLostSeconds`
+    without one (cluster only) it spawns `Pool::fence`: sets `fenced`, stops every runtime
+    (`worker_lost`), deletes the devices they hold, no store call. Admission checks `fenced`
+    after it publishes the runtime (`NodeRefused("this node cannot write to the store")`), so a
+    fence that starts then still finds the runtime. Every node fences when the store's majority
+    is lost (cluster.md Failures says so now).
+  - Rejoin (decision): after every good heartbeat, a node reads its own state
+    (`Store::node_state`). When it is `lost`, or the node is fenced, it ends its own active leases
+    as `worker_lost` at their written activity (`end_own_leases_lost`; also the case of a whole
+    cluster without a majority, where no node marked another), sweeps, then
+    `Store::rejoin`: `UPDATE nodes SET state = 'active' WHERE id = ? AND state = 'lost'`, and
+    unfences. So `lost` always means "its leases are lost": a node never resumes a lease it had
+    before the loss, and another node's stale end of it is a no-op. The same runs once after the
+    first heartbeat at start. A drain does not survive `lost` (documented). The heartbeat upsert
+    itself still keeps the state.
+  - Retention (decision): only the node that holds the files claims an item: `apps.node_id`, and
+    for runs the home node of their lease (`leases.node_id`, no new column). Builds and runs of
+    a node that is gone stay until it returns. **C10:** with S3, drop the holder condition from
+    `claim_expired_apps`/`claim_expired_runs` (any node claims), keep the claim columns. Cadence:
+    `Pool::retention` runs from `reap` when due: every pass on a single host (unchanged), hourly
+    plus `rand::random_range(0..600)` s in a cluster (`RETENTION_INTERVAL`, `RETENTION_JITTER`).
+    Claims and the claimed-row deletes are idempotent writes; a claim sent again returns nothing,
+    and its items wait out the 10 minutes.
+  - Stuck boots: the reaper ends a `booting` lease of its node without a runtime once it is older
+    than `Config::boot_timeout_seconds(platform)` + `STUCK_BOOT_GRACE` (300 s), as `boot_failed`
+    unbilled. The grace covers the C3b caveat (a release takes the runtime before the boot it
+    cancels stops).
+  - Migrations were already guarded (C2); `tests/store.rs` now drops the newest migration's
+    columns, lowers the version and opens two stores at once. The store tests use
+    `SCHEMA_VERSION` instead of a number.
+  - Tests make one node's heartbeats fail with a trigger (`cut_heartbeat` in `tests/cluster.rs`)
+    and move `heartbeat_at` back; the harness is unchanged (it starts the heartbeat, not
+    `spawn_jobs`; tests call the jobs).
+  - Open: a release whose store read fails after it took the runtime leaves the device until a
+    restart (as before); `seiji cluster status` does not count `lost` nodes yet.
 
 ### C10. Builds and evidence in S3
 

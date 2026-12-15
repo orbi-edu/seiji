@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ use crate::store::{Store, now};
 /// A node's state in `nodes.state`.
 pub const ACTIVE: &str = "active";
 pub const DRAINING: &str = "draining";
+/// No heartbeat for `cluster.workerLostSeconds`: another node marked it, and ended its leases.
+pub const LOST: &str = "lost";
 
 /// What a catalog model is on its platform.
 #[derive(Debug, Clone, PartialEq)]
@@ -202,10 +204,7 @@ impl Pool {
         let models = self.offered(platform);
         let default_model =
             self.config.default_model(platform).filter(|d| models.iter().any(|m| m == d)).map(String::from);
-        let boot_timeout_seconds = match platform {
-            Platform::Ios => self.config.ios.as_ref().map_or(0, |c| c.boot_timeout_seconds),
-            Platform::Android => self.config.android.as_ref().map_or(0, |c| c.boot_timeout_seconds),
-        };
+        let boot_timeout_seconds = self.config.boot_timeout_seconds(platform);
         PlatformCaps { capacity: self.config.capacity(platform), models, default_model, boot_timeout_seconds }
     }
 
@@ -253,6 +252,45 @@ impl Pool {
             })
             .await
     }
+
+    /// The lost-node job, which every node of a cluster runs every 15 s: marks `lost` the nodes
+    /// whose heartbeat is older than `cluster.workerLostSeconds` by the database clock, then ends
+    /// every active lease of a lost node as `worker_lost`, billed up to its last written
+    /// activity. Both steps are conditional writes, so nodes that run it at once mark each node
+    /// and end each lease once. The home node deletes the devices when it is back
+    /// ([`Pool::sweep_ended`]). Returns how many leases this call ended.
+    pub async fn end_lost_nodes(&self) -> Result<usize> {
+        let lost_after = self.config.node().worker_lost_seconds;
+        for node in self.store.mark_lost_nodes(lost_after as i64).await? {
+            tracing::warn!(node = %node, "node lost: no heartbeat for {lost_after}s");
+        }
+        let mut ended = 0;
+        for lease in self.store.active_leases_of_lost_nodes().await? {
+            let at = lease.last_activity_at.max(lease.started_at);
+            if self.store.end_lease(&lease.id, "worker_lost", at, true).await? {
+                tracing::warn!(lease = %lease.id, node = %lease.node_id, "lease ended: its node is lost");
+                ended += 1;
+            }
+        }
+        Ok(ended)
+    }
+
+    /// After a heartbeat that the store took: a node that the cluster marked `lost`, or that
+    /// fenced itself, gives up its leases as `worker_lost`, deletes the devices of leases that
+    /// ended elsewhere, and becomes `active` again, unless an operator gave it another state.
+    async fn rejoin_if_lost(&self) -> Result<()> {
+        let me = &self.config.node().node_id;
+        let lost = self.store.node_state(me).await?.as_deref() == Some(LOST);
+        if !lost && !self.fenced() {
+            return Ok(());
+        }
+        let ended = self.end_own_leases_lost().await?;
+        let deleted = self.sweep_ended().await?;
+        let active = lost && self.store.rejoin(me).await?;
+        self.unfence();
+        tracing::warn!(ended, deleted, active, "back in touch with the store: this node's earlier leases are lost");
+        Ok(())
+    }
 }
 
 /// Puts the config's `ios.models` and `android.models` into the catalog. On a single host (no
@@ -281,19 +319,40 @@ pub async fn start(pool: &Arc<Pool>, shutdown: CancellationToken) -> Result<()> 
     let host = pool.devices.host_facts().await;
     let started_at = now();
     pool.beat(&host, started_at).await.context("writing the node's first heartbeat")?;
+    let in_cluster = pool.config.cluster.is_some();
+    if in_cluster && let Err(e) = pool.rejoin_if_lost().await {
+        tracing::warn!("rejoining the cluster: {e:#}");
+    }
+    let lost_after = Duration::from_secs(pool.config.node().worker_lost_seconds);
     let pool = pool.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(pool.config.node().heartbeat_seconds));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.tick().await;
+        let mut written = Instant::now();
         loop {
             tokio::select! {
                 _ = tick.tick() => {
                     if let Err(e) = pool.refresh_catalog().await {
                         tracing::warn!("reading the model catalog: {e:#}");
                     }
-                    if let Err(e) = pool.beat(&host, started_at).await {
-                        tracing::warn!("heartbeat: {e:#}");
+                    match pool.beat(&host, started_at).await {
+                        Ok(()) => {
+                            written = Instant::now();
+                            if in_cluster && let Err(e) = pool.rejoin_if_lost().await {
+                                tracing::warn!("rejoining the cluster: {e:#}");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("heartbeat: {e:#}");
+                            // The cluster ends this node's leases after `workerLostSeconds`
+                            // without a heartbeat; this node stops them by then. On its own task,
+                            // so the heartbeat goes on while running operations stop.
+                            if in_cluster && written.elapsed() >= lost_after && !pool.fenced() {
+                                let pool = pool.clone();
+                                tokio::spawn(async move { pool.fence().await });
+                            }
+                        }
                     }
                 }
                 _ = shutdown.cancelled() => return,
@@ -301,4 +360,29 @@ pub async fn start(pool: &Arc<Pool>, shutdown: CancellationToken) -> Result<()> 
         }
     });
     Ok(())
+}
+
+/// Runs the lost-node job ([`Pool::end_lost_nodes`]) and the sweep of leases that ended elsewhere
+/// ([`Pool::sweep_ended`]) every 15 s until `shutdown`, on a node of a cluster.
+pub fn spawn_jobs(pool: &Arc<Pool>, shutdown: CancellationToken) {
+    if pool.config.cluster.is_none() {
+        return;
+    }
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(crate::pool::REAP_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Err(e) = pool.end_lost_nodes().await {
+                        tracing::warn!("lost nodes: {e:#}");
+                    }
+                    if let Err(e) = pool.sweep_ended().await {
+                        tracing::warn!("devices of leases that ended elsewhere: {e:#}");
+                    }
+                }
+                _ = shutdown.cancelled() => return,
+            }
+        }
+    });
 }

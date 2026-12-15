@@ -71,6 +71,13 @@ Useful log lines:
 | `closing a failed run: <cause>` (`run`) | Seiji could not write the `error` manifest of a run whose evidence recording failed. |
 | `deleting expired evidence: <cause>` (`run`) | The reaper could not delete a run directory. |
 | `shutting down: releasing devices` | Graceful stop. |
+| `writing the lease's activity: <cause>` (`lease`) | The home node could not write a lease's activity; the next activity tries again ([concepts.md](concepts.md#the-reaper)). |
+| `ended a booting lease that no boot runs for` (`lease`) | The reaper ended a lease stuck `booting` without a boot, unbilled `boot_failed`. |
+| `node lost: no heartbeat for <n>s` (`node`) | This node marked another node `lost` ([concepts.md](concepts.md#lost-nodes)). |
+| `lease ended: its node is lost` (`lease`, `node`) | This node ended a lease of a lost node as `worker_lost`. |
+| `no store write for cluster.workerLostSeconds: stopping this node's leases` (`leases`) | This node fenced itself: its heartbeats failed for `workerLostSeconds`. Check the store (`seiji cluster status`) and the network to it. |
+| `back in touch with the store: this node's earlier leases are lost` (`ended`, `deleted`, `active`) | A lost or fenced node writes again: it ended its leases, deleted their devices and, with `active=true`, rejoined. |
+| `deleted the device of a lease that ended elsewhere` (`lease`, `reason`) | Another node ended a lease of this node; this node deleted its device. |
 
 Seiji has no command that lists active leases. Read them from the database:
 
@@ -452,7 +459,7 @@ Without `predicate`, `get_logs` uses the installed app's process and subsystem. 
 
 | Message | Cause |
 |---|---|
-| `lease <lease id> was released during the operation (<end reason>)` | The lease ended while the tool ran: `budget_exhausted`, `max_lease_duration`, `user_disabled` or `server_shutdown`. The operation was cancelled. |
+| `lease <lease id> was released during the operation (<end reason>)` | The lease ended while the tool ran: `budget_exhausted`, `max_lease_duration`, `user_disabled`, `server_shutdown` or, in a cluster, `worker_lost` (its home node lost the store). The operation was cancelled. |
 | `lease <lease id> was released` | The lease ended just before the operation started. |
 | `lease is being released` | Release is in progress. |
 | `lease <lease id> is still booting` | `acquire_device` has not returned yet. |

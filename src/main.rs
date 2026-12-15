@@ -779,6 +779,7 @@ async fn serve(config: Config) -> Result<()> {
         tracing::info!("node API listening on https://{addr}/node/v1/");
     }
     pool.spawn_reaper(shutdown.clone());
+    cluster::spawn_jobs(&pool, shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
     // No Nagle: a viewer's small messages (pongs, replies) and the tail of each frame go out at
