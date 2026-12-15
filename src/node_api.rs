@@ -36,7 +36,7 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::ca;
-use crate::cluster::NodeRow;
+use crate::cluster::{ACTIVE, DRAINING, NodeRow};
 use crate::config::{Config, NodeApi, Platform};
 use crate::mcp::LeaseTool;
 use crate::pool::{Pool, valid_lease_id};
@@ -183,17 +183,43 @@ pub async fn start(
 }
 
 fn router(pool: Arc<Pool>) -> Router {
+    let leases = Router::new()
+        .route("/node/v1/leases/{id}/boot", post(boot))
+        .route("/node/v1/leases/{id}/call", post(call))
+        .route_layer(axum::middleware::from_fn_with_state(pool.clone(), admitted_peer));
     Router::new()
         .route("/node/v1/ping", get(ping))
         .route("/node/v1/renew", post(crate::join::renew))
-        .route("/node/v1/leases/{id}/boot", post(boot))
-        .route("/node/v1/leases/{id}/call", post(call))
+        .merge(leases)
         .layer(axum::middleware::from_fn(check_version))
         .with_state(pool)
 }
 
 async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer>) -> Json<Ping> {
     Json(Ping { node: pool.config.node().node_id.clone(), version: env!("CARGO_PKG_VERSION").into(), peer: peer.node })
+}
+
+/// Lets only a peer whose node row is `active` or `draining` reach the lease routes: a node that
+/// waits for approval (`pending`), a `removed` node and a node without a row act for no user,
+/// whatever certificate they hold. Reads the row at each request, so an approval or a removal
+/// counts at once.
+async fn admitted_peer(
+    State(pool): State<Arc<Pool>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match pool.store.node_state(&peer.node).await {
+        Ok(Some(state)) if state == ACTIVE || state == DRAINING => next.run(req).await,
+        Ok(state) => {
+            let state = state.unwrap_or_else(|| "not in the cluster".into());
+            tracing::info!(peer = %peer.node, %state, "node API: refused a lease request");
+            let message = format!("node {:?} is {state}; only an active or draining node may act on leases", peer.node);
+            (StatusCode::FORBIDDEN, message).into_response()
+        }
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, format!("reading the state of node {:?}: {e:#}", peer.node))
+            .into_response(),
+    }
 }
 
 /// `POST /node/v1/leases/{id}/boot`. The boot runs on its own task: it finishes even when the

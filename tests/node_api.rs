@@ -92,3 +92,72 @@ async fn only_nodes_of_the_cluster_ca_that_are_not_revoked_get_through() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()[HEADER], VERSION);
 }
+
+#[tokio::test]
+async fn only_active_or_draining_nodes_act_on_leases() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = ca::init(&dir.path().join("ca")).unwrap();
+    let root = &cluster.root_cert;
+    let (server, _) = node_cert(&cluster, root, dir.path(), "mac-a", &["127.0.0.1"]);
+    let api =
+        json!({ "listen": "127.0.0.1:0", "caFile": root, "certFile": server.cert_file, "keyFile": server.key_file });
+    let nodes =
+        start_nodes(vec![(json!({ "cluster": { "nodeId": "mac-a", "nodeApi": api } }), FakeDevices::default())]).await;
+    let a = &nodes.nodes[0];
+    let addr = a.node_api.unwrap().to_string();
+    let store = &a.pool.store;
+    let alice = store.add_user("alice", None, QUOTA, 3).await.unwrap().0;
+    for id in ["mac-b", "mac-p", "mac-r"] {
+        let beat = seiji::cluster::Beat {
+            id: id.into(),
+            advertise: vec![],
+            public_url: String::new(),
+            capabilities: Default::default(),
+            commit: "c".into(),
+            started_at: 0,
+        };
+        store.heartbeat(&beat).await.unwrap();
+    }
+    // As enrollment with an approval token and `seiji cluster remove` leave them.
+    nodes.db.exec("UPDATE nodes SET state = 'pending' WHERE id = 'mac-p'", json!([])).await;
+    nodes.db.exec("UPDATE nodes SET state = 'removed' WHERE id = 'mac-r'", json!([])).await;
+
+    let boot = json!({ "user_id": alice.id, "platform": "ios", "model": "iphone-16" });
+    let screenshot = json!({ "user_id": alice.id, "op": { "op": "screenshot" } });
+    let post = |node: &str, path: &str, body: &serde_json::Value| {
+        let (peer, _) = node_cert(&cluster, root, dir.path(), node, &[]);
+        bare_client(&peer)
+            .post(format!("https://{addr}/node/v1/leases/{path}"))
+            .header(HEADER, VERSION)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    // A pending, a removed and an unknown node hold valid certificates, yet boot nothing and
+    // reach no lease; they may still ping.
+    for (node, state) in [("mac-p", "pending"), ("mac-r", "removed"), ("mac-z", "not in the cluster")] {
+        for (path, body) in [("l_00000000000a/boot", &boot), ("l_00000000000a/call", &screenshot)] {
+            let res = post(node, path, body).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{node} {path}");
+            let text = res.text().await.unwrap();
+            assert!(text.contains(&format!("node \"{node}\" is {state}")), "{text}");
+        }
+    }
+    assert_eq!(a.fake.created.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let (pending, _) = node_cert(&cluster, root, dir.path(), "mac-p", &[]);
+    assert_eq!(Client::new(&pending).unwrap().ping(&addr).await.unwrap().peer, "mac-p");
+
+    // An active node boots a lease on mac-a and calls it.
+    let res = post("mac-b", "l_00000000000b/boot", &boot).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_str(&res.text().await.unwrap()).unwrap();
+    assert_eq!(answer["ok"]["lease_id"], "l_00000000000b", "{answer}");
+    assert_eq!(a.fake.created.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let res = post("mac-b", "l_00000000000b/call", &screenshot).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Approval counts at the next request.
+    nodes.cli(&["cluster", "approve", "mac-p"]).unwrap();
+    let res = post("mac-p", "l_00000000000b/call", &screenshot).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}

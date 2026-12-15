@@ -1692,6 +1692,11 @@ impl Store {
         decode(self.query(format!("SELECT {NODE_COLS} FROM nodes ORDER BY id"), vec![]).await?, node_row)
     }
 
+    /// The state of node `id`, or `None` without a row.
+    pub async fn node_state(&self, id: &str) -> Result<Option<String>> {
+        first(self.query("SELECT state FROM nodes WHERE id = ?1", vec![id.into()]).await?, |r| text_at(r, 0))
+    }
+
     /// Drains a node or undrains it: sets the state of an `active` or `draining` node. Returns
     /// false when there is no such node, or when it is `pending` or `removed`.
     pub async fn set_node_state(&self, id: &str, state: &str) -> Result<bool> {

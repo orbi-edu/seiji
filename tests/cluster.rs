@@ -300,14 +300,17 @@ async fn a_pending_node_gets_no_lease_until_approved() {
     let table = nodes.cli(&["cluster", "nodes"]).unwrap();
     assert!(line(&table, "mac-b").contains(" pending "), "{table}");
 
-    // A pending node is no candidate, not even for the leases it receives itself.
+    // A pending node is no candidate: the leases that mac-a receives stay on mac-a.
     let none = BTreeMap::new();
     for _ in 0..2 {
-        assert_eq!(b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap().node, "mac-a");
+        assert_eq!(a.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap().node, "mac-a");
     }
-    let full = b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap_err();
+    let full = a.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap_err();
     assert_eq!(full.to_string(), "host is full: 2/2 ios devices in use; try again later");
     assert_eq!(b.fake.created.load(Ordering::SeqCst), 0, "no device on the pending node");
+    // Nor does it act for a user on another node: mac-a refuses its boot request.
+    let refused = b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap_err();
+    assert!(format!("{refused:#}").contains(r#"node "mac-b" is pending"#), "{refused:#}");
 
     assert!(nodes.cli(&["cluster", "approve", "mac-b"]).unwrap().starts_with("node mac-b is approved"));
     assert_eq!(b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap().node, "mac-b");

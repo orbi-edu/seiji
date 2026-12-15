@@ -520,11 +520,15 @@ milestone graph, C6 is done when both are.
   - **With C7 (merged):** both sides of `node_api.rs` are kept (`/node/v1/renew` next to the
     lease routes). Placement (`Pool::live_nodes`) takes only `active` nodes, and a node's own
     admission asserts `node_active`, so a `pending` or `removed` node gets no lease
-    (`tests/cluster.rs` `a_pending_node_gets_no_lease_until_approved`). The node API does not check
-    node states: a `pending` node with its certificate can still call `/node/v1/leases/…`; C8/C9
-    can refuse calls from a node that is not `active`. A `node_api::Client` built once keeps the
-    old certificate after a renewal; rebuild it after `join::renew_now` (or per call) before the
-    old one expires.
+    (`tests/cluster.rs` `a_pending_node_gets_no_lease_until_approved`). The lease routes of the
+    node API (`/node/v1/leases/{id}/boot` and `…/call`) sit behind `admitted_peer`, a route layer
+    that reads the caller's row (`Store::node_state`) at each request and answers `403` unless it
+    is `active` or `draining`; `ping` and `renew` stay open to a `pending` node
+    (`tests/node_api.rs` `only_active_or_draining_nodes_act_on_leases`). A new lease route goes
+    into that sub-router. The node's store access (rqlite) is not gated by its state: C6b decides
+    whether a pending node may reach rqlite. A `node_api::Client` built once keeps the old
+    certificate after a renewal; rebuild it after `join::renew_now` (or per call) before the old
+    one expires.
 
 #### C6b. Starting and joining a host
 
