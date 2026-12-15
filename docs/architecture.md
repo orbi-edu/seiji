@@ -61,8 +61,9 @@ flowchart LR
 | Tunnel | `seiji forward`: admits a tunnel for the caller's `ready` lease (`forward.enabled`, `forward.maxPerLease`), listens on a new port on `127.0.0.1`, and carries each connection to it over the WebSocket in OPEN, DATA and CLOSE frames. Touches the lease every 60 s and closes with it. The client end dials only its one local port. | `src/forward.rs` |
 | `Pool` | Admission, acquire and release, lease operations under the op lock, budget and models views, downloads, the reaper, recovery and shutdown. Holds the admission lock, the in-memory runtime of each lease (op lock, cancellation token, installed app), and the model catalog as this node last read it with the models its host runs. | `src/pool.rs` |
 | Node | This host as a cluster node: the catalog types, `refresh_catalog` (reads the `models` table and, when it changed, asks `Devices::runnable_models`), the capabilities, and the heartbeat task that fills an empty catalog from the config and writes the node's `nodes` row. | `src/cluster.rs` |
-| Admin operations | What `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain` and `models` do, for both the CLI on the store's host and the admin API that `--remote` calls: the checks, the store calls, the messages, and the listings both print from. A refusal is an `AdminError` that names its HTTP status. | `src/admin.rs` |
-| Node API | With `cluster.nodeApi`: `/node/v1/…` between nodes, on its own listener. `tokio-rustls` TLS 1.3 with a required client certificate, chained to the cluster root (`WebPkiClientVerifier`) and checked against the deny list at every handshake; each handshake runs on its own task, and the verified connections feed `axum::serve` through a listener whose address is the peer (`ConnectInfo<Peer>`: node id and serial from the certificate). A middleware refuses a request without `Seiji-Node-Api: 1` with `400` and puts the header on every response. Routes: `GET /node/v1/ping` → `{node, version, peer}`. `node_api::Client` is the other end: `reqwest` with the node's certificate, only the root trusted, the header on every request. | `src/node_api.rs` |
+| Admin operations | What `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` do, for both the CLI on the store's host and the admin API that `--remote` calls: the checks, the store calls, the messages, and the listings both print from. A refusal is an `AdminError` that names its HTTP status. | `src/admin.rs` |
+| Node API | With `cluster.nodeApi`: `/node/v1/…` between nodes, on its own listener. `tokio-rustls` TLS 1.3 with a required client certificate, chained to the cluster root (`WebPkiClientVerifier`) and checked against the deny list at every handshake; each handshake runs on its own task, and the verified connections feed `axum::serve` through a listener whose address is the peer (`ConnectInfo<Peer>`: node id and serial from the certificate). A middleware refuses a request without `Seiji-Node-Api: 1` with `400` and puts the header on every response. The server's certificate comes from `ServerIdentity`, which reads `certFile` and `keyFile` again when they change, so a renewed certificate needs no restart. Routes: `GET /node/v1/ping` → `{node, version, peer}`; `POST /node/v1/renew` (in `src/join.rs`). `node_api::Client` is the other end: `reqwest` with the node's certificate, only the root trusted, the header on every request. | `src/node_api.rs` |
+| Enrollment | With `cluster.enrollment` (a control node): `POST /node/v1/enroll` on a listener of its own, TLS 1.3 without client certificates, showing the node's certificate and then the root. A join token buys a node certificate in one store request (`Store::enroll`). `join::enroll` is the client that a joining host runs: it pins the root's SHA-256 (`PinnedRoot`). `join::start_renewal` renews this node's certificate when less than 10 days are left. | `src/join.rs` |
 | Cluster CA | `seiji cluster ca init` (root and enrollment CA, `rcgen`), and the functions enrollment builds on: `node_request` (key pair and certificate request), `sign_node` (a node certificate from the enrollment CA) and `peer_identity` (node id and serial of a verified certificate). | `src/ca.rs` |
 | Runs | The `Pool` methods for runs: `record` and `record_locked` (quota, run dirs, captures, engine, crash collection, failure screenshot, copy, manifest), the engines `actions`, `flow` and `xctest`, the device tools (`device_op`, `logs`), and `list_runs`, `run_manifest`, `run_file`, `run_url`. | `src/runs.rs` |
 | Actions | The `run_actions` step model: the `Action` enum and its arguments, `Selector`, validation limits, `execute` (the step loop), `render_tree` (the one-line-per-node tree of `inspect_screen` and failure trees) and `redacted`. | `src/actions.rs` |
@@ -460,7 +461,9 @@ A new row starts `active`. A heartbeat keeps the state, so `seiji cluster drain`
 
 A node acts only on its own leases: admission counts its capacity and picks ports among its own active leases, and the reaper, recovery and shutdown end only leases whose `node_id` is the node's. Several nodes can so share one database; the test harness runs several in one process ([testing.md](testing.md#start_nodes)). Placement across nodes and routing a request to another node's lease come in later steps ([design/cluster.md](design/cluster.md)).
 
-With `cluster.nodeApi`, `seiji serve` also starts the node API after the first heartbeat ([security.md](security.md#the-cluster-ca-and-the-node-api)). It reads the deny list (`revoked_certs`) before it listens, then every 5 s; a failed read keeps the last list. Other nodes reach it on the node's `cluster.advertise` addresses. Without the section, no node API runs.
+With `cluster.nodeApi`, `seiji serve` also starts the node API after the first heartbeat ([security.md](security.md#the-cluster-ca-and-the-node-api)). It reads the deny list (`revoked_certs`) and its certificate files before it listens, then every 5 s (the files only when they changed); a failed read keeps the last list or certificate. Other nodes reach it on the node's `cluster.advertise` addresses. Without the section, no node API runs. With `cluster.enrollment` it then starts the enrollment endpoint ([security.md](security.md#joining-a-cluster)), and on every node with `cluster.nodeApi` the hourly renewal check.
+
+Node states: `active` takes leases; `draining` takes none, and its leases run to their end (`seiji cluster drain`, `undrain`); `pending` takes none until `seiji cluster approve` (a node that joined with a token that needs approval); `removed` takes none, and its certificates are on the deny list (`seiji cluster remove`). Admission takes a lease only on an `active` node, or on a node without a row. Drain and undrain change only `active` and `draining` nodes.
 
 ## Data model
 
@@ -598,7 +601,35 @@ The model catalog. `seiji serve` writes the config's models into it ([Nodes and 
 | `node_id` | TEXT NOT NULL | The node the certificate named. |
 | `revoked_at` | INTEGER NOT NULL | When it was revoked. |
 
-The deny list. `Store::revoke_cert` adds a serial once; every node's node API refuses a certificate on the list at its next handshake.
+The deny list. `Store::revoke_cert` adds a serial once; `Store::remove_node` adds every serial of the node's `node_certs`; every node's node API refuses a certificate on the list at its next handshake.
+
+### `join_tokens`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | TEXT PRIMARY KEY | 12 hex characters: the `<id>` of `sjn_<id>_<secret>`. |
+| `secret_hash` | TEXT NOT NULL | SHA-256 (hex) of the `<secret>`. The secret itself is never stored. |
+| `role` | TEXT NOT NULL | `device` or `control`: what the node becomes. |
+| `voter` | INTEGER NOT NULL | 1: the node joins Raft as a voter; 0: as a read-only replica. |
+| `labels` | TEXT NOT NULL | The node's labels, a JSON object. |
+| `uses_left` | INTEGER NOT NULL | How many more hosts may join with it. |
+| `expires_at` | INTEGER NOT NULL | After this, no host joins with it. |
+| `approval_required` | INTEGER NOT NULL | 1: the node joins `pending`. |
+| `created_by` | TEXT NOT NULL | The admin user who made it, or `local`. |
+| `created_at` | INTEGER NOT NULL | When it was made. |
+
+`Store::enroll` takes one use, in the request that checks the token (assertion `join_token_valid`) and the node id (`node_id_free`), writes the node's row and records its certificate. `seiji cluster token revoke` deletes the row.
+
+### `node_certs`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `serial` | TEXT PRIMARY KEY | The serial of a certificate issued to a node, as in `revoked_certs`. |
+| `node_id` | TEXT NOT NULL | The node it names (indexed). |
+| `not_after` | INTEGER NOT NULL | When it expires. |
+| `issued_at` | INTEGER NOT NULL | When it was issued. |
+
+Every certificate the enrollment endpoint or a renewal issues, so that `seiji cluster remove` revokes them all.
 
 ### `meta`
 

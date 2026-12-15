@@ -1,6 +1,7 @@
 //! Persistence: users, leases (the usage ledger), uploaded apps, runs, nodes and the model catalog,
 //! in a SQLite file or in rqlite. Both backends run the same statements.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,8 +10,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
-use crate::cluster::{Beat, CatalogModel, ModelSpec, NodeRow};
-use crate::config::{self, Config, Platform, Quota, StoreKind};
+use crate::cluster::{Beat, CatalogModel, HostFacts, ModelSpec, NodeRow};
+use crate::config::{self, Config, Platform, Quota, Role, StoreKind};
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock before 1970").as_secs() as i64
@@ -127,6 +128,61 @@ pub struct RevokedCert {
     pub serial: String,
     pub node_id: String,
     pub revoked_at: i64,
+}
+
+/// The start of every join token: `sjn_<id>_<secret>`.
+pub const JOIN_TOKEN_PREFIX: &str = "sjn_";
+
+/// A new join token's id: 12 lowercase hex characters.
+pub fn join_token_id() -> String {
+    hex::encode(rand::random::<[u8; 6]>())
+}
+
+/// The id of a join token (`sjn_<id>_<secret>`), or the id itself.
+pub fn join_token_id_of(token_or_id: &str) -> &str {
+    match token_or_id.strip_prefix(JOIN_TOKEN_PREFIX).and_then(|t| t.split_once('_')) {
+        Some((id, _)) => id,
+        None => token_or_id,
+    }
+}
+
+/// A row of `join_tokens`, without its secret: what a host that joins with it becomes.
+#[derive(Debug, Clone)]
+pub struct JoinToken {
+    pub id: String,
+    pub role: Role,
+    /// The node joins Raft as a voter; else as a read-only replica.
+    pub voter: bool,
+    pub labels: BTreeMap<String, String>,
+    pub uses_left: i64,
+    pub expires_at: i64,
+    /// The node starts `pending` and takes no lease until an admin approves it.
+    pub approval_required: bool,
+    /// The admin user who made it, or `local` for the CLI on the store's host.
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+/// What [`Store::enroll`] writes.
+pub struct Enroll<'a> {
+    pub token: &'a str,
+    pub node_id: &'a str,
+    pub advertise: &'a [String],
+    pub host: &'a HostFacts,
+    /// The serial of the node's new certificate.
+    pub serial: &'a str,
+    pub not_after: i64,
+    pub at: i64,
+}
+
+/// What the join token of an enrollment said.
+#[derive(Debug, Clone)]
+pub struct Joined {
+    pub role: Role,
+    pub voter: bool,
+    pub labels: BTreeMap<String, String>,
+    /// The node is `pending` until approved.
+    pub approval_required: bool,
 }
 
 pub struct Store {
@@ -271,7 +327,7 @@ impl std::fmt::Display for CheckFailed {
 impl std::error::Error for CheckFailed {}
 
 /// The name of the assertion that refused `err`'s request, if an assertion did.
-fn failed_check(err: &anyhow::Error) -> Option<&str> {
+pub(crate) fn failed_check(err: &anyhow::Error) -> Option<&str> {
     err.downcast_ref::<CheckFailed>().map(|c| c.0.as_str())
 }
 
@@ -695,6 +751,20 @@ impl Rqlite {
         }
     }
 
+    /// Removes node `id` from the Raft cluster.
+    async fn remove(&self, id: &str) -> Result<()> {
+        let url = format!("{}/remove", self.url);
+        let body = serde_json::to_vec(&serde_json::json!({ "id": id }))?;
+        let sent = self.http.delete(&url).header(reqwest::header::CONTENT_TYPE, "application/json").body(body).send();
+        let res = sent.await.with_context(|| format!("asking rqlite at {} to remove node {id:?}", self.url))?;
+        let status = res.status();
+        if !status.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            bail!("rqlite at {} did not remove node {id:?}: {status}: {}", self.url, text.trim());
+        }
+        Ok(())
+    }
+
     /// The rqlite cluster's nodes as rqlite's `/nodes` reports them, non-voters included.
     async fn nodes(&self) -> Result<Vec<RaftNode>> {
         #[derive(serde::Deserialize)]
@@ -908,6 +978,24 @@ const MIGRATIONS: &[&[&str]] = &[
     ],
     // The deny list: node certificates no node accepts any more, by serial.
     &["CREATE TABLE revoked_certs (serial TEXT PRIMARY KEY, node_id TEXT NOT NULL, revoked_at INTEGER NOT NULL)"],
+    // Enrollment: join tokens (only the secret's SHA-256) and every certificate issued to a node,
+    // so that removing a node revokes them all.
+    &[
+        "CREATE TABLE join_tokens (
+  id TEXT PRIMARY KEY,
+  secret_hash TEXT NOT NULL,
+  role TEXT NOT NULL,
+  voter INTEGER NOT NULL,
+  labels TEXT NOT NULL,
+  uses_left INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  approval_required INTEGER NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+)",
+        "CREATE TABLE node_certs (serial TEXT PRIMARY KEY, node_id TEXT NOT NULL, not_after INTEGER NOT NULL, issued_at INTEGER NOT NULL)",
+        "CREATE INDEX node_certs_node ON node_certs(node_id)",
+    ],
 ];
 
 /// The schema version this build migrates a database to: the number of [`MIGRATIONS`].
@@ -932,6 +1020,22 @@ fn insert_lease(lease: &Lease) -> Stmt {
             lease.node_id.clone().into(),
         ],
     )
+}
+
+/// The statement that records a certificate issued to `node_id`.
+fn insert_node_cert(node_id: &str, serial: &str, not_after: i64, at: i64) -> Stmt {
+    Stmt::new(
+        "INSERT INTO node_certs (serial, node_id, not_after, issued_at) VALUES (?1, ?2, ?3, ?4)",
+        vec![serial.into(), node_id.into(), not_after.into(), at.into()],
+    )
+}
+
+fn role_of(s: &str) -> Result<Role> {
+    match s {
+        "device" => Ok(Role::Device),
+        "control" => Ok(Role::Control),
+        other => bail!("unknown node role {other:?}"),
+    }
 }
 
 /// The statement that adds `model` to the catalog.
@@ -1535,11 +1639,187 @@ impl Store {
         decode(self.query(format!("SELECT {NODE_COLS} FROM nodes ORDER BY id"), vec![]).await?, node_row)
     }
 
-    /// Sets a node's state (`active`, `draining`). Returns false when there is no such node.
+    /// Drains a node or undrains it: sets the state of an `active` or `draining` node. Returns
+    /// false when there is no such node, or when it is `pending` or `removed`.
     pub async fn set_node_state(&self, id: &str, state: &str) -> Result<bool> {
-        let out =
-            self.execute_idempotent("UPDATE nodes SET state = ?2 WHERE id = ?1", vec![id.into(), state.into()]).await?;
+        let out = self
+            .execute_idempotent(
+                "UPDATE nodes SET state = ?2 WHERE id = ?1 AND state IN ('active', 'draining')",
+                vec![id.into(), state.into()],
+            )
+            .await?;
         Ok(out.rows_affected > 0)
+    }
+
+    /// Lets a `pending` node take leases. Returns false when there is no pending node `id`.
+    pub async fn approve_node(&self, id: &str) -> Result<bool> {
+        let out = self
+            .execute_idempotent(
+                "UPDATE nodes SET state = 'active' WHERE id = ?1 AND state = 'pending'",
+                vec![id.into()],
+            )
+            .await?;
+        Ok(out.rows_affected > 0)
+    }
+
+    /// Removes a node that holds no active lease, in one request: its state becomes `removed`
+    /// and every certificate issued to it (`node_certs`) goes on the deny list. Refused with the
+    /// assertion `node_found` or `node_idle`. Returns how many serials it newly revoked.
+    pub async fn remove_node(&self, id: &str, at: i64) -> Result<u64> {
+        let mut stmts = assertion("node_found", "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1)", vec![id.into()]);
+        stmts.extend(assertion(
+            "node_idle",
+            "SELECT NOT EXISTS (SELECT 1 FROM leases WHERE node_id = ?1 AND status != 'ended')",
+            vec![id.into()],
+        ));
+        stmts.push(Stmt::new("UPDATE nodes SET state = 'removed' WHERE id = ?1", vec![id.into()]));
+        stmts.push(Stmt::new(
+            "INSERT INTO revoked_certs (serial, node_id, revoked_at)
+             SELECT serial, node_id, ?2 FROM node_certs WHERE node_id = ?1 ON CONFLICT (serial) DO NOTHING",
+            vec![id.into(), at.into()],
+        ));
+        let out = self.db.execute_idempotent(stmts, true).await?;
+        Ok(out.last().map_or(0, |e| e.rows_affected))
+    }
+
+    // ---- join tokens and node certificates ----
+
+    /// Stores a join token; the answer is the token, `sjn_<id>_<secret>`, to show once. Only the
+    /// secret's SHA-256 is stored. `token.id` comes from [`join_token_id`].
+    pub async fn create_join_token(&self, token: &JoinToken) -> Result<String> {
+        use base64::Engine;
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        self.execute_one(
+            "INSERT INTO join_tokens (id, secret_hash, role, voter, labels, uses_left, expires_at, approval_required, created_by, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            vec![
+                token.id.clone().into(),
+                hash_token(&secret).into(),
+                token.role.as_str().into(),
+                token.voter.into(),
+                serde_json::to_string(&token.labels)?.into(),
+                token.uses_left.into(),
+                token.expires_at.into(),
+                token.approval_required.into(),
+                token.created_by.clone().into(),
+                token.created_at.into(),
+            ],
+        )
+        .await?;
+        Ok(format!("{JOIN_TOKEN_PREFIX}{}_{secret}", token.id))
+    }
+
+    /// Every join token, used up and expired ones too, oldest first. No secrets.
+    pub async fn join_tokens(&self) -> Result<Vec<JoinToken>> {
+        let sql = "SELECT id, role, voter, labels, uses_left, expires_at, approval_required, created_by, created_at
+                   FROM join_tokens ORDER BY created_at, rowid";
+        decode(self.query(sql, vec![]).await?, |r| {
+            Ok(JoinToken {
+                id: text_at(r, 0)?,
+                role: role_of(&text_at(r, 1)?)?,
+                voter: i64_at(r, 2)? != 0,
+                labels: serde_json::from_str(&text_at(r, 3)?).context("join token labels")?,
+                uses_left: i64_at(r, 4)?,
+                expires_at: i64_at(r, 5)?,
+                approval_required: i64_at(r, 6)? != 0,
+                created_by: text_at(r, 7)?,
+                created_at: i64_at(r, 8)?,
+            })
+        })
+    }
+
+    /// Deletes a join token, so no host can join with it any more. Returns false when there is
+    /// no such token.
+    pub async fn revoke_join_token(&self, id: &str) -> Result<bool> {
+        let out = self.execute_idempotent("DELETE FROM join_tokens WHERE id = ?1", vec![id.into()]).await?;
+        Ok(out.rows_affected > 0)
+    }
+
+    /// Enrolls a node, in one request: takes one use of the join token (it must exist, match,
+    /// not be expired and have a use left: assertion `join_token_valid`), checks that no node
+    /// that is not `removed` has the id (`node_id_free`), writes the node's row (`pending` when
+    /// the token asks for approval, else `active`) and records its certificate's serial.
+    pub async fn enroll(&self, e: &Enroll<'_>) -> Result<Joined> {
+        let (id, secret) = e.token.strip_prefix(JOIN_TOKEN_PREFIX).and_then(|t| t.split_once('_')).unwrap_or_default();
+        let mut stmts = assertion(
+            "join_token_valid",
+            "SELECT EXISTS (SELECT 1 FROM join_tokens WHERE id = ?1 AND secret_hash = ?2 AND uses_left > 0 AND expires_at > ?3)",
+            vec![id.into(), hash_token(secret).into(), e.at.into()],
+        );
+        stmts.extend(assertion(
+            "node_id_free",
+            "SELECT NOT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND state != 'removed')",
+            vec![e.node_id.into()],
+        ));
+        stmts.push(Stmt::new(
+            "UPDATE join_tokens SET uses_left = uses_left - 1 WHERE id = ?1 RETURNING role, voter, labels, approval_required",
+            vec![id.into()],
+        ));
+        stmts.push(Stmt::new(
+            "INSERT INTO nodes (id, advertise, public_url, capabilities, commit_sha, state, heartbeat_at, started_at)
+             SELECT ?1, ?2, '', json_object('role', role, 'labels', json(labels), 'host', json(?3)), '',
+               CASE WHEN approval_required THEN 'pending' ELSE 'active' END, unixepoch(), 0
+             FROM join_tokens WHERE id = ?4
+             ON CONFLICT (id) DO UPDATE SET advertise = excluded.advertise, public_url = excluded.public_url,
+               capabilities = excluded.capabilities, commit_sha = excluded.commit_sha, state = excluded.state,
+               heartbeat_at = excluded.heartbeat_at, started_at = excluded.started_at",
+            vec![
+                e.node_id.into(),
+                serde_json::to_string(e.advertise)?.into(),
+                serde_json::to_string(e.host)?.into(),
+                id.into(),
+            ],
+        ));
+        stmts.push(insert_node_cert(e.node_id, e.serial, e.not_after, e.at));
+        let joined = |r: &Row| {
+            Ok(Joined {
+                role: role_of(&text_at(r, 0)?)?,
+                voter: i64_at(r, 1)? != 0,
+                labels: serde_json::from_str(&text_at(r, 2)?).context("join token labels")?,
+                approval_required: i64_at(r, 3)? != 0,
+            })
+        };
+        match self.db.execute(stmts, true).await {
+            Ok(out) => first(out.into_iter().nth(6).context("no answer for the join token")?.returning, joined)?
+                .context("the join token is gone"),
+            // When rqlite cannot say whether the request applied, the certificate's row tells.
+            Err(err) => {
+                let sql = "SELECT t.role, t.voter, t.labels, t.approval_required FROM node_certs c, join_tokens t
+                           WHERE c.serial = ?1 AND t.id = ?2";
+                self.applied(err, sql, vec![e.serial.into(), id.into()], joined).await
+            }
+        }
+    }
+
+    /// Records a renewed certificate of `node_id`, in one request: the node must be enrolled and
+    /// not `removed` (assertion `node_enrolled`), and the certificate it renews with
+    /// (`presented`) must not be on the deny list (`cert_not_revoked`).
+    pub async fn renew_cert(
+        &self,
+        node_id: &str,
+        presented: &str,
+        serial: &str,
+        not_after: i64,
+        at: i64,
+    ) -> Result<()> {
+        let mut stmts = assertion(
+            "node_enrolled",
+            "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND state != 'removed')",
+            vec![node_id.into()],
+        );
+        stmts.extend(assertion(
+            "cert_not_revoked",
+            "SELECT NOT EXISTS (SELECT 1 FROM revoked_certs WHERE serial = ?1)",
+            vec![presented.into()],
+        ));
+        stmts.push(insert_node_cert(node_id, serial, not_after, at));
+        match self.db.execute(stmts, true).await {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let sql = "SELECT 1 FROM node_certs WHERE serial = ?1";
+                self.applied(err, sql, vec![serial.into()], |_| Ok(())).await
+            }
+        }
     }
 
     pub async fn schema_version(&self) -> Result<i64> {
@@ -1573,6 +1853,15 @@ impl Store {
         match &self.db {
             Backend::Sqlite(_) => Ok(None),
             Backend::Rqlite(db) => db.nodes().await.map(Some),
+        }
+    }
+
+    /// Removes the rqlite node `id` from the Raft cluster (`DELETE /remove`). Returns false on
+    /// the SQLite file.
+    pub async fn remove_raft_node(&self, id: &str) -> Result<bool> {
+        match &self.db {
+            Backend::Sqlite(_) => Ok(false),
+            Backend::Rqlite(db) => db.remove(id).await.map(|()| true),
         }
     }
 

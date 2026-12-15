@@ -11,8 +11,9 @@ use std::time::Duration;
 use serde_json::json;
 
 use common::db::{Fault, Rqlited, TestDb, Tls, rqlite_available};
-use seiji::config::{Platform, Quota, StoreKind};
-use seiji::store::{Lease, LeaseStatus, RunRow, Store, parse_month};
+use seiji::cluster::{Beat, HostFacts};
+use seiji::config::{Platform, Quota, Role, StoreKind};
+use seiji::store::{Enroll, JoinToken, Lease, LeaseStatus, RunRow, Store, join_token_id, now, parse_month};
 
 const QUOTA: Quota = Quota {
     monthly_minutes: 60,
@@ -94,7 +95,137 @@ on_both_backends!(
     a_user_with_an_active_lease_is_not_removed,
     databases_from_before_schema_versions_open_and_migrate_once,
     a_database_from_before_nodes_gets_nodes_models_and_lease_homes,
+    a_join_token_is_taken_once_and_only_when_valid,
+    a_pending_node_takes_no_lease_and_a_removed_node_loses_its_certificates,
 );
+
+/// A join token with `uses` that expires at `expires_at`.
+async fn join_token(store: &Store, uses: i64, expires_at: i64, approval_required: bool) -> String {
+    let token = JoinToken {
+        id: join_token_id(),
+        role: Role::Device,
+        voter: false,
+        labels: [("site".to_string(), "lab".to_string())].into(),
+        uses_left: uses,
+        expires_at,
+        approval_required,
+        created_by: "test".into(),
+        created_at: now(),
+    };
+    store.create_join_token(&token).await.unwrap()
+}
+
+/// Enrolls `node` with `token` and a certificate `serial`.
+async fn enroll(store: &Store, token: &str, node: &str, serial: &str) -> anyhow::Result<seiji::store::Joined> {
+    let (advertise, host) = (vec!["10.0.0.9:4781".to_string()], HostFacts::default());
+    let e = Enroll {
+        token,
+        node_id: node,
+        advertise: &advertise,
+        host: &host,
+        serial,
+        not_after: now() + 86400,
+        at: now(),
+    };
+    store.enroll(&e).await
+}
+
+fn refused_by(result: anyhow::Result<seiji::store::Joined>, check: &str) {
+    let err = format!("{:#}", result.err().unwrap_or_else(|| panic!("not refused, expected {check}")));
+    assert!(err.contains(&format!("assertion {check} failed")), "{err}");
+}
+
+async fn a_join_token_is_taken_once_and_only_when_valid(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    let store = db.open().await;
+    let token = join_token(&store, 1, now() + 3600, false).await;
+    let (id, secret) = token.strip_prefix("sjn_").unwrap().split_once('_').unwrap();
+    assert_eq!(db.query_i64("SELECT COUNT(*) FROM join_tokens WHERE secret_hash = ?1", json!([secret])).await, 0);
+    let hash = seiji::store::hash_token(secret);
+    assert_eq!(db.query_i64("SELECT COUNT(*) FROM join_tokens WHERE secret_hash = ?1", json!([hash])).await, 1);
+
+    refused_by(enroll(&store, &format!("sjn_{id}_{secret}x"), "n-a", "s0").await, "join_token_valid");
+    let joined = enroll(&store, &token, "n-a", "s1").await.unwrap();
+    assert_eq!((joined.role, joined.voter, joined.approval_required), (Role::Device, false, false));
+    assert_eq!(joined.labels["site"], "lab");
+    refused_by(enroll(&store, &token, "n-b", "s2").await, "join_token_valid");
+    let uses_left = |id: String| {
+        let store = &store;
+        async move { store.join_tokens().await.unwrap().into_iter().find(|t| t.id == id).unwrap().uses_left }
+    };
+    assert_eq!(uses_left(id.to_string()).await, 0);
+    let node = store.nodes().await.unwrap().into_iter().find(|n| n.id == "n-a").unwrap();
+    assert_eq!((node.state.as_str(), node.capabilities.labels["site"].as_str()), ("active", "lab"));
+
+    // An id that a node of the cluster has: refused, and the token keeps its use.
+    let two = join_token(&store, 2, now() + 3600, false).await;
+    refused_by(enroll(&store, &two, "n-a", "s3").await, "node_id_free");
+    assert_eq!(uses_left(seiji::store::join_token_id_of(&two).to_string()).await, 2);
+
+    let expired = join_token(&store, 1, now() - 1, false).await;
+    refused_by(enroll(&store, &expired, "n-c", "s4").await, "join_token_valid");
+    let revoked = join_token(&store, 1, now() + 3600, false).await;
+    let revoked_id = seiji::store::join_token_id_of(&revoked).to_string();
+    assert!(store.revoke_join_token(&revoked_id).await.unwrap());
+    assert!(!store.revoke_join_token(&revoked_id).await.unwrap());
+    refused_by(enroll(&store, &revoked, "n-c", "s5").await, "join_token_valid");
+
+    // Two hosts with one use between them, on two connections at once: one joins.
+    let (a, b) = (db.open().await, db.open().await);
+    for round in 0..10 {
+        let once = join_token(&store, 1, now() + 3600, false).await;
+        let (x, y) = (format!("x{round}"), format!("y{round}"));
+        let (sx, sy) = (format!("sx{round}"), format!("sy{round}"));
+        let (ra, rb) = tokio::join!(enroll(&a, &once, &x, &sx), enroll(&b, &once, &y, &sy));
+        match (ra, rb) {
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => assert!(format!("{e:#}").contains("join_token_valid"), "{e:#}"),
+            (ra, rb) => panic!("round {round}: one host must join, got {:?} and {:?}", ra.is_ok(), rb.is_ok()),
+        }
+    }
+}
+
+async fn a_pending_node_takes_no_lease_and_a_removed_node_loses_its_certificates(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    let store = db.open().await;
+    let uid = user(&store, "alice", QUOTA).await;
+    let token = join_token(&store, 1, now() + 3600, true).await;
+    assert!(enroll(&store, &token, "n-p", "s1").await.unwrap().approval_required);
+    let state = || async { store.nodes().await.unwrap().into_iter().find(|n| n.id == "n-p").unwrap().state };
+    assert_eq!(state().await, "pending");
+
+    let t = mid_month();
+    let mut first = lease("l_1", uid, Platform::Ios, 1, t);
+    first.node_id = "n-p".into();
+    let err = store.admit(&first, 2).await.unwrap_err();
+    assert_eq!(err.to_string(), r#"this host (node "n-p") is pending and takes no new leases; try again later"#);
+    assert!(!store.set_node_state("n-p", "active").await.unwrap(), "undrain does not approve");
+    assert!(store.approve_node("n-p").await.unwrap());
+    assert!(!store.approve_node("n-p").await.unwrap());
+    store.admit(&first, 2).await.unwrap();
+
+    // Renewal records the new serial; removal waits for the lease, then revokes both.
+    store.renew_cert("n-p", "s1", "s2", t + 86400, t).await.unwrap();
+    let err = store.remove_node("n-p", t).await.unwrap_err();
+    assert!(format!("{err:#}").contains("assertion node_idle failed"), "{err:#}");
+    assert!(store.end_lease("l_1", "released", t + 60, true).await.unwrap());
+    assert_eq!(store.remove_node("n-p", t).await.unwrap(), 2);
+    let mut revoked: Vec<String> = store.revoked_certs().await.unwrap().into_iter().map(|r| r.serial).collect();
+    revoked.sort();
+    assert_eq!(revoked, ["s1", "s2"]);
+    assert_eq!(state().await, "removed");
+    let err = store.remove_node("n-gone", t).await.unwrap_err();
+    assert!(format!("{err:#}").contains("assertion node_found failed"), "{err:#}");
+
+    // A removed node renews nothing, takes no lease and its id is free again.
+    let err = store.renew_cert("n-p", "s2", "s3", t + 86400, t).await.unwrap_err();
+    assert!(format!("{err:#}").contains("assertion node_enrolled failed"), "{err:#}");
+    let mut second = lease("l_2", uid, Platform::Ios, 1, t);
+    second.node_id = "n-p".into();
+    assert!(store.admit(&second, 2).await.is_err());
+    let again = join_token(&store, 1, now() + 3600, false).await;
+    enroll(&store, &again, "n-p", "s4").await.unwrap();
+    assert_eq!(state().await, "active");
+}
 
 async fn two_admissions_for_the_last_slot_give_one_lease(backend: Backend) {
     let (_dir, db) = fresh(backend).await;
@@ -245,14 +376,14 @@ async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Ba
             let legacy = store.user_by_name("legacy").await.unwrap().unwrap();
             assert_eq!((legacy.quota.monthly_minutes, legacy.quota.monthly_unlimited), (1200, false));
             assert_eq!(legacy.quota.max_builds, None);
-            assert_eq!(schema_version(&db).await, 5);
+            assert_eq!(schema_version(&db).await, 6);
         }
     }
 
     // Two processes that create a database at once both open it.
     let (_dir, db) = fresh(backend).await;
     tokio::join!(db.open(), db.open());
-    assert_eq!(schema_version(&db).await, 5);
+    assert_eq!(schema_version(&db).await, 6);
 }
 
 /// The schema C2 left: version 3, with ports unique across all active leases.
@@ -273,7 +404,7 @@ async fn a_database_from_before_nodes_gets_nodes_models_and_lease_homes(backend:
     )
     .await;
     let store = db.open().await;
-    assert_eq!(schema_version(&db).await, 5);
+    assert_eq!(schema_version(&db).await, 6);
     // The lease from before nodes belongs to the single host.
     assert_eq!(store.lease("l_old").await.unwrap().unwrap().node_id, "local");
     assert!(store.nodes().await.unwrap().is_empty());
@@ -576,4 +707,40 @@ async fn rqlite_without_foreign_keys_on_the_local_node_is_refused() {
     Store::open_rqlite(&n1.store_config()).await.unwrap();
     let refused = Store::open_rqlite(&n2.store_config()).await.err().expect("a node without -fk was accepted");
     assert!(format!("{refused:#}").contains("runs without foreign keys"), "{refused:#}");
+}
+
+/// `seiji cluster remove` takes the node's Raft node (the same id) out of the rqlite cluster, and
+/// never the last voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_node_takes_it_out_of_raft_but_never_the_last_voter() {
+    if !rqlite_available() {
+        return;
+    }
+    let n1 = Rqlited::start("n1", None).await;
+    let _n2 = Rqlited::start("n2", Some(&n1.raft)).await;
+    let store = Store::open_rqlite(&n1.store_config()).await.unwrap();
+    for id in ["n1", "n2"] {
+        let beat = Beat {
+            id: id.into(),
+            advertise: vec![],
+            public_url: String::new(),
+            capabilities: Default::default(),
+            commit: "c".into(),
+            started_at: 0,
+        };
+        store.heartbeat(&beat).await.unwrap();
+    }
+    let voters = |raft: Vec<seiji::store::RaftNode>| {
+        let mut ids: Vec<String> = raft.into_iter().filter(|n| n.voter).map(|n| n.id).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(voters(store.raft_nodes().await.unwrap().unwrap()), ["n1", "n2"]);
+
+    let done = seiji::admin::remove_node(&store, "n2").await.map_err(|e| e.to_string()).unwrap();
+    assert!(done.message.ends_with("it left the Raft cluster"), "{}", done.message);
+    assert_eq!(voters(store.raft_nodes().await.unwrap().unwrap()), ["n1"]);
+    let refused = seiji::admin::remove_node(&store, "n1").await.err().unwrap().to_string();
+    assert!(refused.contains("last Raft voter"), "{refused}");
+    assert_eq!(store.nodes().await.unwrap()[0].state, "active", "n1 stays");
 }

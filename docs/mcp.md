@@ -1747,15 +1747,15 @@ Lowering `max_concurrent` blocks new acquisitions but does not evict already-hel
 
 ### The admin API of the CLI
 
-These routes do what `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` do on the store's host; the CLI calls them with `--remote` ([cli.md](cli.md#remote-mode)). They run the same code, so the checks and the messages are the same. Each needs a bearer token of a user in `adminUsers`. Users are named in the path by name (`[a-z0-9-]`), not by id as in `PUT /v1/admin/users/{id}/limits`. Bodies are JSON, and an unknown field is an error. A change answers `200` `{"message": "<what the CLI prints>"}`. Every route can answer:
+These routes do what `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove` do on the store's host; the CLI calls them with `--remote` ([cli.md](cli.md#remote-mode)). They run the same code, so the checks and the messages are the same. Each needs a bearer token of a user in `adminUsers`. Users are named in the path by name (`[a-z0-9-]`), not by id as in `PUT /v1/admin/users/{id}/limits`. Bodies are JSON, and an unknown field is an error. A change answers `200` `{"message": "<what the CLI prints>"}`. Every route can answer:
 
 | Status | Body | Cause |
 |---|---|---|
 | `400` | `{"error": "..."}` | A body that is not valid JSON of the route, or a value the command refuses (a bad name, a quota below its minimum, a bad month, a model without its fields) |
 | `401` | plain text | Missing, invalid or disabled token |
 | `403` | `{"error": "admin access required"}` | The caller is not in `adminUsers`. The route changes nothing |
-| `404` | `{"error": "no user \"<name>\""}`, ``{"error": "no node \"<node>\"; see `seiji cluster nodes`"}`` or `{"error": "no model \"<name>\" in the catalog"}` | No such user, node or model |
-| `409` | `{"error": "..."}` | The store refuses: all seats are taken, the name is in use, the user holds devices, or the tenant account of `os_user` isolation is missing |
+| `404` | `{"error": "no user \"<name>\""}`, ``{"error": "no node \"<node>\"; see `seiji cluster nodes`"}``, `{"error": "no model \"<name>\" in the catalog"}` or ``{"error": "no join token \"<id>\"; see `seiji cluster token list`"}`` | No such user, node, model or join token |
+| `409` | `{"error": "..."}` | The store refuses: all seats are taken, the name is in use, the user holds devices, the tenant account of `os_user` isolation is missing, the node is not in the state the change needs, a node to remove holds leases or is the last Raft voter, or the answering node does not enroll nodes |
 | `500` | `{"error": "..."}` | The store failed |
 
 #### `POST /v1/admin/users`
@@ -1806,7 +1806,35 @@ The nodes, as `seiji cluster nodes`:
 
 #### `POST /v1/admin/nodes/{node}/drain` and `…/undrain`
 
-`drain` sets the node to `draining`: it takes no new leases, and its leases run to their end. `undrain` sets it back to `active`. No body.
+`drain` sets the node to `draining`: it takes no new leases, and its leases run to their end. `undrain` sets it back to `active`. No body. A `pending` or `removed` node answers `409`.
+
+#### `POST /v1/admin/nodes/{node}/approve`
+
+Sets a `pending` node to `active`, as [`seiji cluster approve`](cli.md#seiji-cluster-approve). No body. Any other state answers `409` `node <node> is <state>, not pending`.
+
+#### `DELETE /v1/admin/nodes/{node}`
+
+Removes a node, as [`seiji cluster remove`](cli.md#seiji-cluster-remove): refuses the store's last Raft voter (`409`); drains a node that holds leases and answers `409`; else sets it `removed`, puts every certificate issued to it on the deny list and, with rqlite, takes it out of the Raft cluster. No body.
+
+#### `POST /v1/admin/join-tokens`
+
+Makes a join token, as [`seiji cluster token create`](cli.md#seiji-cluster-token). Every field is optional:
+
+```json
+{"role": "device", "voter": true, "labels": {"site": "lab"}, "ttl_seconds": 3600, "uses": 1, "approval_required": false}
+```
+
+`role` is `device` or `control`; `voter: false` makes the node a read-only Raft replica; `ttl_seconds` is 60 to 2592000 (30 days); `uses` is 1 to 100. An empty body takes the defaults above. The answer, with `Cache-Control: no-store`, is the token's row, the token and the join command:
+
+```json
+{"id": "3f9c0a1b2c4d", "role": "device", "voter": true, "labels": {"site": "lab"}, "uses_left": 1, "expires_at": 1797000000, "expired": false, "approval_required": false, "created_by": "alice", "created_at": 1796996400, "token": "sjn_3f9c0a1b2c4d_…", "command": "sudo seiji node join https://control-1.example.internal:4782 --token sjn_3f9c0a1b2c4d_… --ca sha256:…"}
+```
+
+This is the only time the token is shown: the store keeps only the SHA-256 of its secret. A node without `cluster.enrollment` answers `409`.
+
+#### `GET /v1/admin/join-tokens` and `DELETE /v1/admin/join-tokens/{id}`
+
+`GET` lists every join token as `{"tokens": [...]}`, each with the fields of the answer above but no `token` and no `command`. `DELETE` revokes one by its id: no host joins with it any more; nodes that joined with it stay.
 
 #### `GET /v1/admin/models`
 

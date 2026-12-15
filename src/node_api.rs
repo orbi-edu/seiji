@@ -5,9 +5,9 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use axum::extract::connect_info::Connected;
@@ -15,14 +15,16 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::serve::{IncomingStream, Listener};
 use axum::{Json, Router};
 use rustls::client::danger::HandshakeSignatureValid;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{ServerConfig, WebPkiClientVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
@@ -76,7 +78,9 @@ pub async fn start(
     let Some(api) = pool.config.node().node_api.clone() else { return Ok(None) };
     let deny = DenyList::default();
     deny.refresh(&pool.store).await.context("reading the deny list")?;
-    let tls = TlsAcceptor::from(server_config(&api, deny.clone())?);
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let identity = ServerIdentity::load(&api.cert_file, &api.key_file, None, provider.clone())?;
+    let tls = TlsAcceptor::from(server_config(&api, deny.clone(), identity.clone(), provider)?);
     let tcp =
         TcpListener::bind(&api.listen).await.with_context(|| format!("binding the node API on {}", api.listen))?;
     let addr = tcp.local_addr()?;
@@ -93,6 +97,7 @@ pub async fn start(
                     if let Err(e) = deny.refresh(&store).await {
                         tracing::warn!("node API: reading the deny list: {e:#}; the last list stays");
                     }
+                    identity.reload_logged("node API");
                 }
                 _ = stop.cancelled() => return,
             }
@@ -113,7 +118,11 @@ pub async fn start(
 }
 
 fn router(pool: Arc<Pool>) -> Router {
-    Router::new().route("/node/v1/ping", get(ping)).layer(axum::middleware::from_fn(check_version)).with_state(pool)
+    Router::new()
+        .route("/node/v1/ping", get(ping))
+        .route("/node/v1/renew", post(crate::join::renew))
+        .layer(axum::middleware::from_fn(check_version))
+        .with_state(pool)
 }
 
 async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer>) -> Json<Ping> {
@@ -122,7 +131,7 @@ async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer
 
 /// Refuses a request without `Seiji-Node-Api: 1` with `400`, and puts the header on every
 /// response.
-async fn check_version(req: Request, next: Next) -> Response {
+pub(crate) async fn check_version(req: Request, next: Next) -> Response {
     let mut res = match req.headers().get(HEADER) {
         Some(v) if v == VERSION => next.run(req).await,
         Some(v) => (
@@ -277,8 +286,12 @@ impl ClientCertVerifier for DenyListVerifier {
 }
 
 /// TLS 1.3 with this node's certificate; client certificates required, chained to the root.
-fn server_config(api: &NodeApi, deny: DenyList) -> Result<Arc<ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+fn server_config(
+    api: &NodeApi,
+    deny: DenyList,
+    identity: Arc<ServerIdentity>,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<ServerConfig>> {
     let mut roots = RootCertStore::empty();
     for cert in read_certs(&api.ca_file)? {
         roots.add(cert).with_context(|| format!("reading {}", api.ca_file.display()))?;
@@ -286,18 +299,14 @@ fn server_config(api: &NodeApi, deny: DenyList) -> Result<Arc<ServerConfig>> {
     let chain = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .build()
         .with_context(|| format!("no CA certificate in {}", api.ca_file.display()))?;
-    let certs = read_certs(&api.cert_file)?;
-    let key =
-        PrivateKeyDer::from_pem_file(&api.key_file).with_context(|| format!("reading {}", api.key_file.display()))?;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(DenyListVerifier { chain, deny }))
-        .with_single_cert(certs, key)
-        .context("cluster.nodeApi.certFile and keyFile do not match")?;
+        .with_cert_resolver(identity);
     Ok(Arc::new(config))
 }
 
-fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let certs = CertificateDer::pem_file_iter(path)
         .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
         .with_context(|| format!("reading {}", path.display()))?;
@@ -305,6 +314,90 @@ fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
         bail!("no certificate in {}", path.display());
     }
     Ok(certs)
+}
+
+/// The certificate a TLS server of this node shows: `cluster.nodeApi.certFile` and `keyFile`,
+/// read again when either file changes, so a renewed certificate is served without a restart.
+/// A pair that does not match (one file written, the other not yet) keeps the last good one.
+#[derive(Debug)]
+pub(crate) struct ServerIdentity {
+    files: IdentityFiles,
+    current: RwLock<(Stamp, Arc<CertifiedKey>)>,
+}
+
+#[derive(Debug)]
+struct IdentityFiles {
+    cert: PathBuf,
+    key: PathBuf,
+    /// More certificates sent after the chain: the enrollment listener sends the root.
+    extra: Option<PathBuf>,
+    provider: Arc<CryptoProvider>,
+}
+
+/// When and how large each file of a [`ServerIdentity`] was when it was read.
+type Stamp = Vec<Option<(SystemTime, u64)>>;
+
+impl IdentityFiles {
+    fn stamp(&self) -> Stamp {
+        let files = [&self.cert, &self.key].into_iter().chain(self.extra.as_ref());
+        files.map(|f| std::fs::metadata(f).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
+    }
+
+    fn read(&self) -> Result<Arc<CertifiedKey>> {
+        let mut certs = read_certs(&self.cert)?;
+        if let Some(extra) = &self.extra {
+            certs.extend(read_certs(extra)?);
+        }
+        let key = PrivateKeyDer::from_pem_file(&self.key).with_context(|| format!("reading {}", self.key.display()))?;
+        let key = CertifiedKey::from_der(certs, key, &self.provider)
+            .with_context(|| format!("{} and {} do not match", self.cert.display(), self.key.display()))?;
+        Ok(Arc::new(key))
+    }
+}
+
+impl ServerIdentity {
+    pub(crate) fn load(
+        cert: &Path,
+        key: &Path,
+        extra: Option<&Path>,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Arc<Self>> {
+        let files = IdentityFiles {
+            cert: cert.to_path_buf(),
+            key: key.to_path_buf(),
+            extra: extra.map(Path::to_path_buf),
+            provider,
+        };
+        let current = RwLock::new((files.stamp(), files.read()?));
+        Ok(Arc::new(Self { files, current }))
+    }
+
+    /// Reads the files again when they changed since the last good read. Returns true when it
+    /// took a new certificate.
+    pub(crate) fn reload(&self) -> Result<bool> {
+        let stamp = self.files.stamp();
+        if self.current.read().unwrap_or_else(|e| e.into_inner()).0 == stamp {
+            return Ok(false);
+        }
+        let key = self.files.read()?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = (stamp, key);
+        Ok(true)
+    }
+
+    /// [`ServerIdentity::reload`], with a log line for a new certificate or a failure.
+    pub(crate) fn reload_logged(&self, what: &str) {
+        match self.reload() {
+            Ok(true) => tracing::info!("{what}: serving the certificate in {}", self.files.cert.display()),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("{what}: reading the certificate again: {e:#}; the last one stays"),
+        }
+    }
+}
+
+impl ResolvesServerCert for ServerIdentity {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.read().unwrap_or_else(|e| e.into_inner()).1.clone())
+    }
 }
 
 /// A node API client: this node's certificate as its identity, only the cluster root trusted,
@@ -356,5 +449,28 @@ impl Client {
         }
         let body = res.bytes().await.with_context(|| format!("node API at {addr}: reading the ping"))?;
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the ping"))
+    }
+
+    /// `POST /node/v1/renew` on the node at `addr`, a node that holds the enrollment CA: a new
+    /// certificate for this node, for the key of `req`.
+    pub async fn renew(&self, addr: &str, req: &crate::join::RenewRequest) -> Result<crate::join::Renewed> {
+        let body = serde_json::to_vec(req)?;
+        let res = self
+            .http
+            .post(format!("https://{addr}/node/v1/renew"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("node API at {addr}"))?;
+        if res.headers().get(HEADER).is_none_or(|v| v != VERSION) {
+            bail!("node API at {addr}: the answer does not speak node API version {VERSION}");
+        }
+        let status = res.status();
+        if !status.is_success() {
+            bail!("node API at {addr}: {status}: {}", res.text().await.unwrap_or_default());
+        }
+        let body = res.bytes().await.with_context(|| format!("node API at {addr}: reading the renewal"))?;
+        serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the renewal"))
     }
 }

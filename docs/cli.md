@@ -28,7 +28,7 @@
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
 - The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either. `seiji updater` reads only its own [`updater.json`](configuration.md#the-updater-config); its `--config` names that file and has no `-c` and no `SEIJI_CONFIG`.
-- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
+- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -43,7 +43,7 @@
 | `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
 | `seiji updater` | root, started by launchd (`dev.seiji.updater`) or systemd (`seiji-updater.timer`); not in sudoers | It replaces `/usr/local/bin/seiji`, which only root may write. See [`seiji updater`](#seiji-updater). |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
-| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain` and `models` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
+| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
 | `seiji release …` | any account | It reads only the files you name. |
 
@@ -60,7 +60,7 @@ Runs the MCP server. In order, it:
 1. Loads the config and opens `<dataDir>/seiji.db`.
 2. Sets `<dataDir>` and `<dataDir>/run` to mode `0711` and `<dataDir>/run/pids` to mode `1733`.
 3. Recovers this node: closes every run of this node's leases still recorded as `running` with the status `error`, the verdict `server restarted during the run` and a manifest that lists the files written before the restart, whose bytes count against the user's evidence quota. Then it ends every lease of this node still recorded as active with the end reason `server_restart`, billed up to its last recorded activity (not the downtime), and deletes its device: `simctl shutdown` and `simctl delete` for a simulator, `adb -s emulator-<port> emu kill` for an emulator, run as the lease's account. Then it deletes every simulator named `seiji-*` in each user's device set (one pass for all users in shared mode), which covers a crash between `simctl create` and the database write. See [troubleshooting.md](troubleshooting.md#leftover-devices-after-a-crash).
-4. Joins the cluster as its node (`cluster.nodeId`, or `local` without a `cluster` section): puts the config's `ios.models` and `android.models` into the model catalog (on a single host at every start; in a cluster only into an empty catalog, see [concepts.md](concepts.md#the-model-catalog)), asks the host which catalog models it runs (`xcrun simctl list -j devicetypes` and `runtimes`, run as the daemon account; for Android the AVD under `android.avdHome`, and `/dev/kvm` on Linux), reads the host facts (`sw_vers` or `/etc/os-release`, `xcodebuild -version`, `axe --version`), and writes the node's first heartbeat. Then it writes the heartbeat every `cluster.heartbeatSeconds` (5 s by default) and reads the catalog again each time. See [architecture.md](architecture.md#nodes-and-the-heartbeat).
+4. Joins the cluster as its node (`cluster.nodeId`, or `local` without a `cluster` section): puts the config's `ios.models` and `android.models` into the model catalog (on a single host at every start; in a cluster only into an empty catalog, see [concepts.md](concepts.md#the-model-catalog)), asks the host which catalog models it runs (`xcrun simctl list -j devicetypes` and `runtimes`, run as the daemon account; for Android the AVD under `android.avdHome`, and `/dev/kvm` on Linux), reads the host facts (`sw_vers` or `/etc/os-release`, `xcodebuild -version`, `axe --version`), and writes the node's first heartbeat. Then it writes the heartbeat every `cluster.heartbeatSeconds` (5 s by default) and reads the catalog again each time. See [architecture.md](architecture.md#nodes-and-the-heartbeat). With `cluster.nodeApi` it starts the node API (`node API listening on https://<addr>/node/v1/`) and checks every hour whether the node's certificate expires within 10 days, and then renews it ([security.md](security.md#joining-a-cluster)); with `cluster.enrollment` it also starts the enrollment endpoint (`enrollment endpoint listening on https://<addr>/node/v1/enroll`).
 5. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago.
 6. Binds `listen.host:listen.port` and logs `seiji listening on http://<host>:<port>/mcp`.
 
@@ -173,8 +173,8 @@ The store, its schema version, the nodes by state with how many have a heartbeat
 
 ```text
 store           sqlite /usr/local/var/seiji/seiji.db
-schema version  5
-nodes           2: 1 active, 1 draining; 2 with a heartbeat in the last 60s
+schema version  6
+nodes           2: 1 active, 1 draining, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
 
@@ -183,8 +183,8 @@ store           rqlite https://127.0.0.1:4001
 raft leader     control-1
 raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
 raft replicas   -
-schema version  5
-nodes           3: 3 active, 0 draining; 2 with a heartbeat in the last 60s
+schema version  6
+nodes           3: 3 active, 0 draining, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
 
@@ -195,7 +195,63 @@ seiji cluster drain [-c PATH | --remote] <node>
 seiji cluster undrain [-c PATH | --remote] <node>
 ```
 
-`drain` sets the node's state to `draining`: its admission refuses new leases with `this host (node "<node>") is draining and takes no new leases; try again later`, and its leases run to their end. The node's heartbeats keep the state. `undrain` sets it back to `active`. An unknown node fails with `no node "<node>"; see seiji cluster nodes`.
+`drain` sets the node's state to `draining`: its admission refuses new leases with `this host (node "<node>") is draining and takes no new leases; try again later`, and its leases run to their end. The node's heartbeats keep the state. `undrain` sets it back to `active`. An unknown node fails with `no node "<node>"; see seiji cluster nodes`. A `pending` or `removed` node is neither drained nor undrained (`node <node> is pending; only an active or draining node drains and undrains`): approve a pending node with [`seiji cluster approve`](#seiji-cluster-approve).
+
+### `seiji cluster token`
+
+```sh
+seiji cluster token create [-c PATH | --remote] [--role device|control] [--replica] [--labels NAME=VALUE,…] [--ttl 1h] [--uses 1] [--approve]
+seiji cluster token list [-c PATH | --remote]
+seiji cluster token revoke [-c PATH | --remote] <id | token>
+```
+
+A join token lets a new host join the cluster with `seiji node join` ([security.md](security.md#joining-a-cluster)). `create` makes one and prints it once, inside the join command to run on the new host. The store keeps only the SHA-256 of its secret.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--role` | `device` | What the node does: `device` runs devices, `control` runs none. |
+| `--replica` | off | The node joins Raft as a read-only replica; without it, as a voter. |
+| `--labels` | none | The node's labels, `name=value`, comma-separated or repeated. |
+| `--ttl` | `1h` | How long the token works: a number with `s`, `m`, `h` or `d`, from 60 s to 30 days. |
+| `--uses` | `1` | How many hosts may join with it, 1 to 100. |
+| `--approve` | off | The node joins `pending` and takes no lease until [`seiji cluster approve`](#seiji-cluster-approve). |
+
+```text
+join token 3f9c0a1b2c4d: role device, voter, labels site=lab, 1 use(s), expires 2026-12-15 11:00 UTC
+run this on the new host (the token is shown once):
+  sudo seiji node join https://control-1.example.internal:4782 --token sjn_3f9c0a1b2c4d_… --ca sha256:9d1e…
+```
+
+The URL is the [enrollment endpoint](configuration.md#cluster) of the node that makes the token (`cluster.enrollment.url`, or the first `cluster.advertise` host with the port of `cluster.enrollment.listen`). `--ca` is the SHA-256 of the cluster's root CA certificate (`cluster.nodeApi.caFile`), which the new host pins. A node without `cluster.enrollment` refuses with `this node does not enroll nodes: run it on a control node with cluster.enrollment`.
+
+`list` shows every token, used up and expired ones too, without secrets: id, role, voter or replica, uses left, whether approval is needed, expiry (`expired` once past), who made it (the admin's user name with `--remote`, `local` otherwise) and labels. `revoke` deletes a token by its id or by the whole token; nodes that joined with it stay.
+
+### `seiji cluster approve`
+
+```sh
+seiji cluster approve [-c PATH | --remote] <node>
+```
+
+Sets a `pending` node to `active`: a node that joined with a token made with `--approve` takes leases from then on. Any other state fails with `node <node> is <state>, not pending`.
+
+### `seiji cluster remove`
+
+```sh
+seiji cluster remove [-c PATH | --remote] <node>
+```
+
+Removes a node from the cluster, in this order:
+
+1. With `store.kind` `"rqlite"`, it refuses when the node is the store's last Raft voter (`node <node> is the store's last Raft voter; removing it would lose the store`). The node's Raft node is the `rqlited` whose node id is the Seiji node id.
+2. While the node holds active leases, it drains the node instead and refuses: `node <node> holds <n> lease(s); it is draining now: run seiji cluster remove <node> again when they end`.
+3. In one store request: the node's state becomes `removed`, and every certificate the cluster issued to it (at enrollment and at each renewal) goes on the deny list. Every node refuses those certificates at the next handshake, within 5 s.
+4. With rqlite, it removes the node from the Raft cluster (`DELETE /remove` on rqlite). When that fails, run the command again: the steps before do not change twice.
+
+```text
+node mac-b removed: 2 certificate(s) revoked; every node refuses them within 5s; it left the Raft cluster
+```
+
+A removed node takes no lease, renews no certificate and keeps its row in `seiji cluster nodes`. Its id is free again for a new `seiji node join`.
 
 ### `seiji cluster models`
 
@@ -235,7 +291,7 @@ Move the root CA key off this host and keep it offline: it signs only a new enro
 Every node trusts /usr/local/etc/seiji/cluster-ca/root-ca.pem; the enrollment CA signs node certificates.
 ```
 
-Node certificates come from the enrollment CA. `seiji cluster init` and `seiji node join` (a later step) make them: the node makes its key pair and a certificate request, and the control node signs it for 30 days.
+Node certificates come from the enrollment CA. A joining host makes its key pair and a certificate request, and the control node's [enrollment endpoint](security.md#joining-a-cluster) signs it for 30 days; every node renews its certificate 10 days before it expires.
 
 ## Remote mode
 
@@ -245,16 +301,16 @@ seiji user add carol --monthly-minutes 600 --remote
 seiji cluster drain mac-b --remote
 ```
 
-With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain` and `models` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
+With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
 
-The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji user add` and `seiji user rotate-token` print the new token once; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
+The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji user add` and `seiji user rotate-token` print the new token once, and `seiji cluster token create` the new join token; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
 
 | Message | Cause |
 |---|---|
 | ``You are not signed in. Run `seiji login --url <server>`.`` | No credential: run `seiji login` |
 | ``the server refused the token; run `seiji login --url <server>` `` | The token is wrong, or its user is disabled or removed |
 | `admin access required` | The token's user is not in `adminUsers` |
-| ``--remote takes `cluster nodes`, `drain`, `undrain` and `models`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
+| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
 
 `seiji user remove --remote` deletes the user's builds and runs in the server's `dataDir`.
 

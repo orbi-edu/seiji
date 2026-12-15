@@ -10,6 +10,7 @@ pub mod exec;
 pub mod forward;
 pub mod http;
 pub mod ios;
+pub mod join;
 pub mod jpeg;
 pub mod maestro;
 pub mod mcp;

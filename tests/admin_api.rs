@@ -44,6 +44,11 @@ fn routes() -> Vec<(Method, &'static str, Option<Value>)> {
         (Method::GET, "/v1/admin/models", None),
         (Method::PUT, "/v1/admin/models/pixel", Some(json!({ "platform": "android", "avd": "Pixel" }))),
         (Method::DELETE, "/v1/admin/models/iphone-16", None),
+        (Method::POST, "/v1/admin/join-tokens", Some(json!({ "role": "device" }))),
+        (Method::GET, "/v1/admin/join-tokens", None),
+        (Method::DELETE, "/v1/admin/join-tokens/0123456789ab", None),
+        (Method::POST, "/v1/admin/nodes/local/approve", None),
+        (Method::DELETE, "/v1/admin/nodes/local", None),
     ]
 }
 
@@ -286,4 +291,65 @@ async fn the_remote_cli_manages_users_nodes_and_models() {
     assert!(err.contains("admin access required"), "{err}");
     let err = remote(&env, "sj_wrong", &["cluster", "nodes"]).await.unwrap_err();
     assert!(err.contains("the server refused the token"), "{err}");
+}
+
+#[tokio::test]
+async fn the_remote_cli_makes_join_tokens_and_approves_and_removes_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut extra, _ca) = control_node(dir.path());
+    extra["adminUsers"] = json!(["alice"]);
+    let env = setup_with(0, extra).await;
+    let alice = add_user(&env, "alice", QUOTA).await;
+    let store = &env.pool.store;
+
+    // Over HTTP the token comes once, with the join command, and no cache keeps it.
+    let res = reqwest::Client::new()
+        .post(format!("{}/v1/admin/join-tokens", env.url))
+        .bearer_auth(&alice)
+        .header("content-type", "application/json")
+        .body(json!({ "ttl_seconds": 600, "uses": 2, "labels": { "site": "lab" } }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    let made: Value = res.json().await.unwrap();
+    let token = made["token"].as_str().unwrap();
+    assert!(token.starts_with("sjn_") && made["command"].as_str().unwrap().contains(token), "{made}");
+    assert_eq!((made["uses_left"].as_i64(), made["created_by"].as_str()), (Some(2), Some("alice")));
+    let (status, listed) = api(&env, &alice, Method::GET, "/v1/admin/join-tokens", None).await;
+    assert_eq!(status, 200);
+    assert!(!listed.to_string().contains(token), "the list has no secret: {listed}");
+    let (status, refused) = api(&env, &alice, Method::POST, "/v1/admin/join-tokens", Some(json!({ "uses": 0 }))).await;
+    assert_eq!((status, refused["error"].as_str()), (400, Some("a join token has 1 to 100 uses")));
+
+    let out = remote(&env, &alice, &["cluster", "token", "create", "--approve", "--ttl", "10m"]).await.unwrap();
+    assert!(
+        out.contains("needs approval") && out.contains("sudo seiji node join https://127.0.0.1:0 --token sjn_"),
+        "{out}"
+    );
+    let pending = out.lines().nth(2).unwrap().split(' ').rev().nth(2).unwrap().to_string();
+    let list = remote(&env, &alice, &["cluster", "token", "list"]).await.unwrap();
+    assert_eq!(list.lines().count(), 3, "{list}");
+    let out = remote(&env, &alice, &["cluster", "token", "revoke", token]).await.unwrap();
+    assert!(out.starts_with(&format!("join token {} revoked", seiji::store::join_token_id_of(token))), "{out}");
+
+    // A host that joined with the approval token waits until an admin approves it.
+    let (advertise, host) = (vec!["127.0.0.1:4781".to_string()], seiji::cluster::HostFacts::default());
+    let e = seiji::store::Enroll {
+        token: &pending,
+        node_id: "mac-p",
+        advertise: &advertise,
+        host: &host,
+        serial: "5e71a1",
+        not_after: seiji::store::now() + 86400,
+        at: seiji::store::now(),
+    };
+    store.enroll(&e).await.unwrap();
+    let out = remote(&env, &alice, &["cluster", "approve", "mac-p"]).await.unwrap();
+    assert!(out.starts_with("node mac-p is approved"), "{out}");
+    let out = remote(&env, &alice, &["cluster", "remove", "mac-p"]).await.unwrap();
+    assert!(out.starts_with("node mac-p removed: 1 certificate(s) revoked"), "{out}");
+    assert_eq!(store.revoked_certs().await.unwrap()[0].serial, "5e71a1");
+    let err = remote(&env, &alice, &["cluster", "approve", "mac-p"]).await.unwrap_err();
+    assert!(err.contains("node mac-p is removed, not pending"), "{err}");
 }

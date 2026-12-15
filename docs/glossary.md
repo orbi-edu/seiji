@@ -27,9 +27,11 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Driver port** | The host TCP port that Seiji gives each lease and passes to Maestro as `--driver-host-port`. |
 | **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart` or `server_shutdown`. |
 | **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the control node. |
+| **Enrollment endpoint** | `POST /node/v1/enroll` on a control node with `cluster.enrollment`: its own listener with server-only TLS, where a joining host trades a join token and a certificate request for its node certificate. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
 | **Flow** | A Maestro test in YAML: a config section (`appId: ...`), `---`, then commands; `run_flow` runs one on a lease's device. |
 | **Isolation mode** | `isolation.mode`: `os_user` runs each user's commands as the user's tenant account, `shared` runs them all as the daemon account. |
+| **Join token** | `sjn_<id>_<secret>`: what lets a new host join the cluster, made with `seiji cluster token create` and shown once. It carries the node's role, voter or replica, labels, uses, expiry and whether an admin must approve the node. The store keeps only the secret's SHA-256 (`join_tokens`). |
 | **launchd domain** | The per-user context of launchd that holds the user's services; `launchctl asuser <uid>` runs a command in it, so `simctl` finds that user's CoreSimulatorService. |
 | **Lease** | One user's hold on one device, with the id `l_<12 hex>` and the states `booting`, `ready` and `ended`. |
 | **Lease dir** | `<workspace>/leases/<lease id>`: the builds, the tenant run dirs of runs in progress and the screenshots of one lease, deleted at release. |
@@ -43,11 +45,13 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Node certificate** | A node's TLS certificate, signed by the enrollment CA for 30 days: CN and a DNS name are the node id, the other names are its hosts; it serves as client and as server. |
 | **Offered model** | A catalog model that a node's host can run (device type and runtime listed by `simctl`, or the AVD present); only offered models can be acquired on the node. |
 | **Op lock** | The lock of one lease that serializes its device operations (boot, install, device tools, screen reads, screenshots, runs, viewer input), so one device has at most one driver at a time. |
+| **Pending** | The state of a node that joined with a token that needs approval: it takes no lease until `seiji cluster approve`. |
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |
 | **Reaper** | The 15 s loop in `seiji serve` that releases leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
 | **Release key** | The ed25519 key pair in minisign format that signs release manifests. The public key is `release/signing.pub`, pinned in the binary; the secret key is only in the GitHub environment `release`. |
 | **Release manifest** | `release-manifest.json` of a release, signed with the release key: version, commit, channel, schema range, `updates_from`, host requirements, and every file with its URL, size and SHA-256. Not the run manifest. |
+| **Removed** | The state of a node after `seiji cluster remove`: its certificates are on the deny list, and it takes no lease. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |
 | **Root updater** | `seiji updater`, a root job of launchd or systemd (not sudo) that installs a newer signed release and rolls it back when it is not healthy. It reads only its root-owned `updater.json`; the daemon only tells it when it may restart. |
 | **Run** | One recorded test on a lease's device, with the id `r_<12 hex>`, the kind `actions`, `flow` or `xctest`, and the status `running`, then `passed`, `failed`, `error` or `cancelled`. |

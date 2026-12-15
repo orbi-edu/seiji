@@ -217,6 +217,32 @@ pub fn peer_identity(cert: &CertificateDer<'_>) -> Result<PeerIdentity> {
     Ok(PeerIdentity { node_id, serial })
 }
 
+/// The first certificate of a PEM text.
+fn first_cert(pem: &str) -> Result<CertificateDer<'static>> {
+    use rustls::pki_types::pem::PemObject;
+    let mut certs = CertificateDer::pem_slice_iter(pem.as_bytes());
+    certs.next().context("no certificate in the PEM text")?.context("reading a PEM certificate")
+}
+
+/// The pin of a CA certificate in a join command: `sha256:` and the lowercase hex SHA-256 of its
+/// DER. Of the first certificate in `cert_pem`.
+pub fn pin(cert_pem: &str) -> Result<String> {
+    Ok(pin_der(&first_cert(cert_pem)?))
+}
+
+/// [`pin`] of a DER certificate.
+pub fn pin_der(der: &[u8]) -> String {
+    use sha2::Digest;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(der)))
+}
+
+/// When the first certificate in `cert_pem` expires, in unix seconds.
+pub fn not_after(cert_pem: &str) -> Result<i64> {
+    let der = first_cert(cert_pem)?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).context("parsing a certificate")?;
+    Ok(cert.validity().not_after.timestamp())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;

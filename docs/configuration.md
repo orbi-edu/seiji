@@ -76,13 +76,17 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `cluster.heartbeatSeconds` is above 0 and `cluster.workerLostSeconds` is at least twice it | `cluster.heartbeatSeconds must be > 0 and cluster.workerLostSeconds at least twice it` |
 | A node with `cluster.role` `"control"` has no `ios` and no `android` section | `cluster.role "control" runs no devices: remove the ios and android sections` |
 | `cluster.nodeApi.listen` is `host:port` (port 0 takes a free port) | `cluster.nodeApi.listen: "<value>" is not host:port` |
+| `cluster.enrollment` is only on a node with `cluster.role` `"control"` and `cluster.nodeApi` | `cluster.enrollment is only for a node with cluster.role "control" and cluster.nodeApi` |
+| `cluster.enrollment.listen` is `host:port` (port 0 takes a free port) | `cluster.enrollment.listen: "<value>" is not host:port` |
+| `cluster.enrollment.url`, when set, is `https://` with the node id or a host of `cluster.advertise` | `cluster.enrollment.url must be https:// with a host that the node's certificate names: cluster.nodeId or a host of cluster.advertise` |
+| Without `cluster.enrollment.url`, `cluster.advertise` is not empty | `cluster.enrollment needs cluster.advertise or cluster.enrollment.url` |
 | `store` with `kind` `"sqlite"` (the default) has no `url`, `caFile`, `certFile` or `keyFile` | `store.url, caFile, certFile and keyFile are only for store.kind "rqlite"` |
 | `store` with `kind` `"rqlite"` has a `url` | `store.url is required when store.kind is "rqlite"` |
 | `store.url` starts with `https://` or `http://` | `store.url must start with https:// or http://` |
 | `store.caFile`, `certFile` and `keyFile` come with an `https://` `store.url` | `store.caFile, certFile and keyFile need an https:// store.url` |
 | `store.certFile` and `store.keyFile` are set together or not at all | `store.certFile and store.keyFile must be set together` |
 
-Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile` or `cluster.nodeApi.keyFile` becomes absolute (see [`dataDir`](#datadir)).
+Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile` or `cluster.enrollment.caKeyFile` becomes absolute (see [`dataDir`](#datadir)).
 
 Seiji does **not** check these at load time:
 
@@ -406,6 +410,11 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 | `cluster.nodeApi.caFile` | path | required in `nodeApi` | The cluster's root CA certificate (`root-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). The only issuer the node API trusts, for peers that call it and for peers it calls. |
 | `cluster.nodeApi.certFile` | path | required in `nodeApi` | This node's certificate, then the enrollment CA's certificate (PEM). |
 | `cluster.nodeApi.keyFile` | path | required in `nodeApi` | This node's private key (PEM). Readable only by the daemon account. |
+| `cluster.enrollment` | object | absent | Only on a `control` node with `nodeApi`: this node holds the enrollment CA. It serves the [enrollment endpoint](security.md#joining-a-cluster), where new hosts join with a join token, signs renewed certificates on its node API (`POST /node/v1/renew`), and makes the join commands of [`seiji cluster token create`](cli.md#seiji-cluster-token). |
+| `cluster.enrollment.listen` | `host:port` | `"0.0.0.0:4782"` | Where the enrollment endpoint listens: HTTPS with this node's certificate (`nodeApi.certFile`) and the root CA after it, and no client certificate. Its own listener, not the node API's. Allow the port from the networks new hosts join from. |
+| `cluster.enrollment.caCertFile` | path | required in `enrollment` | The enrollment CA's certificate (`enrollment-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). Read at each signing, so a replaced file takes effect without a restart. |
+| `cluster.enrollment.caKeyFile` | path | required in `enrollment` | The enrollment CA's private key (`enrollment-ca-key.pem`). Readable only by the daemon account: whoever reads it can add nodes. |
+| `cluster.enrollment.url` | string | `https://<first advertise host>:<listen port>` | The enrollment URL that join commands name. Its host must be one of this node's certificate names: `cluster.nodeId` or a host of `cluster.advertise`. Set it when hosts reach the endpoint through another port, for example a Kubernetes Service. |
 
 ```json
 "cluster": {
@@ -423,7 +432,25 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 }
 ```
 
-Until `seiji node join` (a later step) writes them, a node's certificate and key come from the library functions in `src/ca.rs` ([cli.md](cli.md#seiji-cluster-ca-init)).
+A node writes its own certificate and key: every hour `seiji serve` reads the expiry of `nodeApi.certFile`, and when less than 10 days are left it makes a new key and gets a new certificate (from itself with `cluster.enrollment`, else from an active node that holds the enrollment CA, over the node API). It writes `keyFile` (mode `600`) and then `certFile` (mode `644`), each through a new file and a rename in the same directory, so the daemon account must be able to write that directory. The node API and the enrollment endpoint take the new files within 5 s, without a restart. `seiji node join` (a later step) writes the first ones; until then they come from the library functions in `src/ca.rs` ([cli.md](cli.md#seiji-cluster-ca-init)). A `store` section that names the same files reads them only at start: restart `seiji serve` within 10 days of a renewal so that rqlite sees the new certificate.
+
+```json
+"cluster": {
+  "nodeId": "control-1",
+  "role": "control",
+  "advertise": ["control-1.example.internal:4781"],
+  "nodeApi": {
+    "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+    "certFile": "/usr/local/etc/seiji/cluster/node.pem",
+    "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+  },
+  "enrollment": {
+    "listen": "0.0.0.0:4782",
+    "caCertFile": "/usr/local/etc/seiji/cluster/enrollment-ca.pem",
+    "caKeyFile": "/usr/local/etc/seiji/cluster/enrollment-ca-key.pem"
+  }
+}
+```
 
 ## Full example
 
@@ -567,7 +594,7 @@ Seiji controls the environment of every command it runs for a user:
 | Path | Mode | Contents |
 |---|---|---|
 | `dataDir` itself | `0711`, set at each start of `serve` and `doctor` | Tenant accounts can pass through it to reach `run/pids`, but cannot list it. Its parent directories must also let them pass. |
-| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode, with `store.kind` `"sqlite"` (the default). Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog) and `meta` (the schema version). With `"rqlite"` the same tables live in rqlite, and Seiji does not create this file. |
+| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode, with `store.kind` `"sqlite"` (the default). Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog), `revoked_certs` (the deny list), `join_tokens` (join tokens: the SHA-256 of each secret, role, labels, uses left, expiry), `node_certs` (the serial and expiry of every certificate issued to a node) and `meta` (the schema version). With `"rqlite"` the same tables live in rqlite, and Seiji does not create this file. |
 | `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. |
 | `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. |
 | `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |

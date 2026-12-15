@@ -9,8 +9,10 @@ use anyhow::Context;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cluster::{ACTIVE, CatalogModel, DRAINING, ModelSpec};
-use crate::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota};
-use crate::store::{Store, User, month_label, month_window, now, parse_month};
+use crate::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota, Role};
+use crate::store::{
+    JoinToken, Store, User, failed_check, join_token_id, join_token_id_of, month_label, month_window, now, parse_month,
+};
 
 /// Why an admin operation did not happen; the admin API answers it with the status it names.
 #[derive(Debug)]
@@ -335,7 +337,7 @@ pub struct NodePlatform {
 pub struct NodeEntry {
     pub id: String,
     pub role: String,
-    /// `active` or `draining`.
+    /// `active`, `draining`, `pending` (waits for `seiji cluster approve`) or `removed`.
     pub state: String,
     pub commit: String,
     /// Seconds since the node's last heartbeat.
@@ -381,13 +383,228 @@ pub async fn nodes(store: &Store) -> Result<Nodes> {
 pub async fn set_node_state(store: &Store, node: &str, draining: bool) -> Result<Done> {
     let state = if draining { DRAINING } else { ACTIVE };
     if !store.set_node_state(node, state).await? {
-        return Err(AdminError::NotFound(format!("no node {node:?}; see `seiji cluster nodes`")));
+        return Err(node_error(store, node, "; only an active or draining node drains and undrains").await);
     }
     if draining {
         done(format!("node {node} is draining: it takes no new leases; its leases run to their end"))
     } else {
         done(format!("node {node} is {state}"))
     }
+}
+
+/// A refused change of `node`'s state: `404` without the node, else `409` with its state.
+/// Reads the store again only to say which.
+async fn node_error(store: &Store, node: &str, wanted: &str) -> AdminError {
+    match store.nodes().await {
+        Ok(nodes) => match nodes.into_iter().find(|n| n.id == node) {
+            None => AdminError::NotFound(format!("no node {node:?}; see `seiji cluster nodes`")),
+            Some(n) => AdminError::Conflict(format!("node {node} is {}{wanted}", n.state)),
+        },
+        Err(e) => AdminError::Failed(e),
+    }
+}
+
+/// Lets a `pending` node take leases.
+pub async fn approve_node(store: &Store, node: &str) -> Result<Done> {
+    if !store.approve_node(node).await? {
+        return Err(node_error(store, node, ", not pending").await);
+    }
+    done(format!("node {node} is approved and active: it takes leases from now on"))
+}
+
+/// Removes a node: it takes no lease any more, every certificate issued to it goes on the deny
+/// list, and when the store is rqlite its Raft node (the same id) leaves the Raft cluster. A
+/// node that still holds leases is drained instead, and the removal is refused until they end.
+/// The last Raft voter is never removed.
+pub async fn remove_node(store: &Store, node: &str) -> Result<Done> {
+    let raft = store.raft_nodes().await?;
+    let in_raft = raft.as_ref().and_then(|r| r.iter().find(|n| n.id == node));
+    if let Some(me) = in_raft
+        && me.voter
+        && raft.iter().flatten().filter(|n| n.voter).count() == 1
+    {
+        return Err(AdminError::Conflict(format!(
+            "node {node} is the store's last Raft voter; removing it would lose the store"
+        )));
+    }
+    let revoked = match store.remove_node(node, now()).await {
+        Ok(revoked) => revoked,
+        Err(e) => {
+            return Err(match failed_check(&e) {
+                Some("node_found") => AdminError::NotFound(format!("no node {node:?}; see `seiji cluster nodes`")),
+                Some("node_idle") => {
+                    store.set_node_state(node, DRAINING).await?;
+                    let held = store.active_leases_on(node).await?.len();
+                    AdminError::Conflict(format!(
+                        "node {node} holds {held} lease(s); it is draining now: run `seiji cluster remove {node}` again when they end"
+                    ))
+                }
+                _ => AdminError::Failed(e),
+            });
+        }
+    };
+    let mut message = format!(
+        "node {node} removed: {revoked} certificate(s) revoked; every node refuses them within {}s",
+        crate::node_api::DENY_LIST_REFRESH.as_secs()
+    );
+    if in_raft.is_some() {
+        store.remove_raft_node(node).await.context("the node is removed, but not from Raft; run the remove again")?;
+        message.push_str("; it left the Raft cluster");
+    }
+    done(message)
+}
+
+// ---- join tokens ----
+
+/// What `seiji cluster token create` asks for. An absent field takes its default.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenRequest {
+    #[serde(default)]
+    pub role: Role,
+    /// Join Raft as a voter (default) or as a read-only replica.
+    #[serde(default = "yes")]
+    pub voter: bool,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// 60 s to 30 days; 1 hour by default.
+    #[serde(default = "default_ttl")]
+    pub ttl_seconds: i64,
+    /// 1 to 100 hosts; 1 by default.
+    #[serde(default = "one")]
+    pub uses: i64,
+    /// The node starts `pending` until `seiji cluster approve`.
+    #[serde(default)]
+    pub approval_required: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_ttl() -> i64 {
+    3600
+}
+fn one() -> i64 {
+    1
+}
+
+impl Default for TokenRequest {
+    fn default() -> Self {
+        TokenRequest {
+            role: Role::Device,
+            voter: true,
+            labels: BTreeMap::new(),
+            ttl_seconds: default_ttl(),
+            uses: one(),
+            approval_required: false,
+        }
+    }
+}
+
+/// A join token as `seiji cluster token list` shows it.
+#[derive(Serialize, Deserialize)]
+pub struct JoinTokenEntry {
+    pub id: String,
+    pub role: Role,
+    pub voter: bool,
+    pub labels: BTreeMap<String, String>,
+    pub uses_left: i64,
+    pub expires_at: i64,
+    pub expired: bool,
+    pub approval_required: bool,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+impl JoinTokenEntry {
+    fn new(t: JoinToken, at: i64) -> Self {
+        JoinTokenEntry {
+            expired: t.expires_at <= at,
+            id: t.id,
+            role: t.role,
+            voter: t.voter,
+            labels: t.labels,
+            uses_left: t.uses_left,
+            expires_at: t.expires_at,
+            approval_required: t.approval_required,
+            created_by: t.created_by,
+            created_at: t.created_at,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct JoinTokens {
+    pub tokens: Vec<JoinTokenEntry>,
+}
+
+/// A new join token, shown once, and the command that joins a host with it.
+#[derive(Serialize, Deserialize)]
+pub struct NewJoinToken {
+    #[serde(flatten)]
+    pub entry: JoinTokenEntry,
+    /// `sjn_<id>_<secret>`.
+    pub token: String,
+    /// `sudo seiji node join <enrollment URL> --token <token> --ca sha256:<root CA>`.
+    pub command: String,
+}
+
+/// Makes a join token. The join command names this node's enrollment URL and its root CA's
+/// pin, so the node must have `cluster.enrollment`.
+pub async fn create_join_token(
+    config: &Config,
+    store: &Store,
+    created_by: &str,
+    req: &TokenRequest,
+) -> Result<NewJoinToken> {
+    if !(60..=30 * 86400).contains(&req.ttl_seconds) {
+        return Err(AdminError::Invalid("a join token lives 60 s to 30 days".into()));
+    }
+    if !(1..=100).contains(&req.uses) {
+        return Err(AdminError::Invalid("a join token has 1 to 100 uses".into()));
+    }
+    if req.labels.keys().any(|k| k.is_empty()) {
+        return Err(AdminError::Invalid("a label name must not be empty".into()));
+    }
+    let node = config.node();
+    let (Some(url), Some(api)) = (config.enrollment_url(), node.node_api.as_ref()) else {
+        return Err(AdminError::Conflict(
+            "this node does not enroll nodes: run it on a control node with cluster.enrollment".into(),
+        ));
+    };
+    let root = std::fs::read_to_string(&api.ca_file).with_context(|| format!("reading {}", api.ca_file.display()))?;
+    let pin = crate::ca::pin(&root)?;
+    let at = now();
+    let row = JoinToken {
+        id: join_token_id(),
+        role: req.role,
+        voter: req.voter,
+        labels: req.labels.clone(),
+        uses_left: req.uses,
+        expires_at: at + req.ttl_seconds,
+        approval_required: req.approval_required,
+        created_by: created_by.to_string(),
+        created_at: at,
+    };
+    let token = store.create_join_token(&row).await?;
+    let command = format!("sudo seiji node join {url} --token {token} --ca {pin}");
+    Ok(NewJoinToken { entry: JoinTokenEntry::new(row, at), token, command })
+}
+
+pub async fn join_tokens(store: &Store) -> Result<JoinTokens> {
+    let at = now();
+    let tokens = store.join_tokens().await?.into_iter().map(|t| JoinTokenEntry::new(t, at)).collect();
+    Ok(JoinTokens { tokens })
+}
+
+/// Revokes a join token by its id (or the whole token): no host joins with it any more. Nodes
+/// that joined with it stay.
+pub async fn revoke_join_token(store: &Store, id: &str) -> Result<Done> {
+    let id = join_token_id_of(id);
+    if !store.revoke_join_token(id).await? {
+        return Err(AdminError::NotFound(format!("no join token {id:?}; see `seiji cluster token list`")));
+    }
+    done(format!("join token {id} revoked; nodes that joined with it stay"))
 }
 
 // ---- models ----
