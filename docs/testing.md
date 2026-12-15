@@ -74,6 +74,7 @@ CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` 
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain: several nodes in one process on one store, the `seiji cluster` CLI, and the `cluster` config checks |
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
+| `tests/release.rs` | `seiji release verify` and `seiji::release::verify` against a manifest signed with the `minisign` CLI, and `seiji release schema` |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
 | `src/actions.rs` | Unit tests of selectors, `render_tree` and action validation |
 | `src/ios.rs` | Unit tests of the AXe command builders, the AXe error parser and the log predicate |
@@ -220,6 +221,22 @@ Each test acquires an iOS device for a new user. A local echo server on `127.0.0
 | `tunnels_are_refused_for_other_leases_past_the_limit_and_when_off` | Bob's token on Ana's lease gets `404`. With `forward.maxPerLease: 1`, a second tunnel on the same lease gets `429` with `1 tunnels`. With `forward.enabled: false`, a tunnel gets `403` |
 | `each_app_gets_its_own_tunnel_to_its_own_metro` | Two tunnels on one lease, to two local servers that answer with their own names, get two device addresses, and each address reaches only its own server. Two `seiji forward --react-native` runs at once, for two bundle ids, set each app's bundler to a different port |
 | `the_cli_finds_the_lease_and_points_the_app_at_the_tunnel` | The real `seiji forward` CLI with `SEIJI_URL` and `SEIJI_TOKEN`, and no `--lease`, finds the one lease. `--expo-go` opens `exp://127.0.0.1:<port>` and prints `opened exp://127.0.0.1:`. `--dev-client myapp` opens `myapp://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A<port>`. `--react-native com.example.demo` sets `react_native_bundler` for `com.example.demo` before `launch_app`, and prints `set RCT_jsLocation to 127.0.0.1:`. Each run exits 0 after `SIGINT` |
+
+### `tests/release.rs`
+
+`tests/fixtures/release/` holds a manifest, its signature from the `minisign` CLI, its public key (`key.pub`) and a second public key (`other.pub`). The keys are throwaway test keys; their secret halves were deleted after signing. To change the manifest, make a new pair with `minisign -G -W` and sign again.
+
+| Test | What it checks |
+|---|---|
+| `accepts_the_signed_manifest` | The manifest verifies with the `.pub` file and with its base64 line alone; the version, channel, commit, schema, host and artifacts read back |
+| `refuses_a_changed_manifest` | One changed byte count fails with `does not match the manifest` |
+| `refuses_a_wrong_key` | `other.pub` fails with `signed with another key` |
+| `refuses_an_older_version_than_the_current_one` | `--current 0.6.1` refuses release 0.6.0; `0.6.0-rc.1` lets it pass |
+| `refuses_a_missing_target` | `release 0.6.0 has no seiji for aarch64-unknown-linux-gnu` |
+| `refuses_the_placeholder_key` | The placeholder of `release/signing.pub` is not a key |
+| `the_cli_prints_the_verified_release` | The real CLI with `--key`, `--current` and `--target` prints the version line and the target's two artifacts |
+| `the_cli_refuses_a_changed_manifest_and_an_older_release` | The real CLI exits non-zero with the reason for a changed manifest and for `--current 1.0.0` |
+| `the_cli_prints_the_schema_range` | `seiji release schema` prints the build's `expands_to` (`store::SCHEMA_VERSION`) and `requires_at_least` |
 
 ### `tests/tern.rs`
 

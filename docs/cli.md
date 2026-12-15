@@ -1,6 +1,6 @@
 # `seiji` (command line)
 
-`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
+`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, verifies a release manifest, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
 
 ## Contents
 
@@ -18,13 +18,14 @@
 - [`seiji token print`](#seiji-token-print)
 - [`seiji update`](#seiji-update)
 - [`seiji forward`](#seiji-forward)
+- [`seiji release`](#seiji-release)
 - [Exit codes and errors](#exit-codes-and-errors)
 - [Root helpers (internal)](#root-helpers-internal)
 
 ## Conventions
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
-- The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) do not read it either.
+- The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either.
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -40,6 +41,7 @@
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
 | `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
+| `seiji release …` | any account | It reads only the files you name. |
 
 The examples below use `sudo -u seiji` as on a host. In local development (shared mode) you run everything as yourself ([install.md](install.md#15-local-development-shared-mode)).
 
@@ -440,6 +442,42 @@ The MCP tool calls that `seiji forward` makes (steps 2 and 5) work with both JSO
 | `seiji forward: nothing answers on localhost:<PORT> (<cause>)` | The device opened a connection, and nothing listens on `PORT` on your Mac. The device's connection is closed and the tunnel stays open. Start your dev server. |
 
 [troubleshooting.md](troubleshooting.md#tunnels) lists the fixes. [security.md](security.md#tunnels-seiji-forward) explains what the tunnel can reach.
+
+## `seiji release`
+
+Checks a release manifest, the file that says what a release contains ([install.md](install.md#verify-the-release-manifest)). Any account may run it; it reads only the files you name.
+
+```sh
+seiji release verify <manifest> <signature> [--key FILE|BASE64] [--current VERSION] [--target TRIPLE]
+```
+
+| Argument | Meaning |
+|---|---|
+| `<manifest>` | `release-manifest.json` of a release. |
+| `<signature>` | Its minisign signature, `release-manifest.json.minisig`. |
+| `--key` | The release public key: a minisign `.pub` file, or its base64 key line (`RW…`). The default is the key this build pins, `release/signing.pub` of its commit. |
+| `--current` | Refuse a release older than this version (a semantic version). The same version passes. |
+| `--target` | Require a `seiji` artifact for this target, for example `aarch64-apple-darwin`, and print the target's artifacts. |
+
+It checks the signature first, then the fields: `version` and `updates_from` are semantic versions and `updates_from` is not newer, `commit` is 40 hex digits, every `sha256` is 64 hex digits. It prints:
+
+```text
+verified seiji 0.6.0 (stable, commit 51731b3c9d0e4f6a8b2c1d3e5f708192a3b4c5d6)
+seiji https://github.com/wiljafor1/seiji/releases/download/v0.6.0/seiji-v0.6.0-aarch64-apple-darwin.tar.gz 23398672 bytes sha256 9f2c…
+seiji-sim https://github.com/wiljafor1/seiji/releases/download/v0.6.0/seiji-sim-v0.6.0-aarch64-apple-darwin.tar.gz 412337 bytes sha256 0a1b…
+```
+
+The second and later lines come only with `--target`. On a refusal it exits 1:
+
+| Message | Cause |
+|---|---|
+| `the signature does not match the manifest: the manifest was changed or the signature is forged` | The manifest is not the file that was signed. |
+| `the manifest is signed with another key` | The signature is from a key other than `--key` or the pinned one. |
+| `release <version> is older than the current version <current>` | `--current` is newer than the release. |
+| `release <version> has no seiji for <target>` | The release has no binary for `--target`. |
+| `this build pins no release key; pass --key` | The build's `release/signing.pub` is still the placeholder. |
+
+`seiji release schema` prints the database schema range of this build, for the release workflow: `{"expands_to":3,"requires_at_least":0}`. `expands_to` is the schema version this build migrates a database to; `requires_at_least` is the oldest one it migrates from.
 
 ## Exit codes and errors
 

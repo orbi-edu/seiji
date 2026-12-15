@@ -100,6 +100,11 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         tern_plugin: Option<PathBuf>,
     },
+    /// Release manifests: check one, or print this build's schema range.
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
+    },
     /// [root helper] Run a command as a tenant account inside its launchd domain.
     #[command(hide = true)]
     ExecAs(ExecArgsCli),
@@ -117,6 +122,29 @@ enum TokenCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Check a release manifest against its minisign signature and a public key.
+    Verify {
+        /// The manifest, release-manifest.json.
+        manifest: PathBuf,
+        /// Its signature, release-manifest.json.minisig.
+        signature: PathBuf,
+        /// The public key: a minisign .pub file, or its base64 key line. Default: the key this
+        /// build pins.
+        #[arg(long, value_name = "FILE|BASE64")]
+        key: Option<String>,
+        /// Refuse a release older than this version.
+        #[arg(long, value_name = "VERSION")]
+        current: Option<semver::Version>,
+        /// Require a `seiji` artifact for this target, and print the target's artifacts.
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Print the database schema range of this build as JSON.
+    Schema,
 }
 
 #[derive(Args)]
@@ -354,11 +382,49 @@ fn main() -> Result<()> {
             };
             runtime()?.block_on(seiji::client::forward(f.port, f.lease, point))
         }
+        Cmd::Release { cmd: ReleaseCmd::Verify { manifest, signature, key, current, target } } => {
+            release_verify(&manifest, &signature, key.as_deref(), current.as_ref(), target.as_deref())
+        }
+        Cmd::Release { cmd: ReleaseCmd::Schema } => {
+            println!("{}", serde_json::to_string(&seiji::release::Schema::current())?);
+            Ok(())
+        }
     }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+fn release_verify(
+    manifest: &std::path::Path,
+    signature: &std::path::Path,
+    key: Option<&str>,
+    current: Option<&semver::Version>,
+    target: Option<&str>,
+) -> Result<()> {
+    use seiji::release;
+    let key = match key {
+        None => release::pinned_key()?,
+        Some(k) if std::path::Path::new(k).is_file() => {
+            release::parse_key(&std::fs::read_to_string(k).with_context(|| format!("reading {k}"))?)
+                .with_context(|| format!("reading the key {k}"))?
+        }
+        Some(k) => release::parse_key(k).context("--key is neither a file nor a base64 key")?,
+    };
+    let bytes = std::fs::read(manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    let sig = std::fs::read_to_string(signature).with_context(|| format!("reading {}", signature.display()))?;
+    let verified = release::verify(&bytes, &sig, &key, current)
+        .with_context(|| format!("{} is not a valid release", manifest.display()))?;
+    let m = &verified.manifest;
+    println!("verified seiji {} ({}, commit {})", verified.version, m.channel, m.commit);
+    if let Some(target) = target {
+        verified.artifact("seiji", target)?;
+        for a in m.artifacts.iter().filter(|a| a.target == target) {
+            println!("{} {} {} bytes sha256 {}", a.name, a.url, a.bytes, a.sha256);
+        }
+    }
+    Ok(())
 }
 
 async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {

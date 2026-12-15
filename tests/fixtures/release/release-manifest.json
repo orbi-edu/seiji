@@ -1,0 +1,14 @@
+{
+  "version": "0.6.0",
+  "commit": "51731b3c9d0e4f6a8b2c1d3e5f708192a3b4c5d6",
+  "channel": "stable",
+  "schema": { "expands_to": 3, "requires_at_least": 0 },
+  "updates_from": "0.6.0",
+  "host": { "axe": ">=2.0.0", "macos": ">=15.6", "xcode": ">=26.0" },
+  "artifacts": [
+    { "name": "seiji", "target": "aarch64-apple-darwin", "url": "https://github.com/example/seiji/releases/download/v0.6.0/seiji-v0.6.0-aarch64-apple-darwin.tar.gz", "bytes": 23398672, "sha256": "9f2c4e1b7a3d5c6e8f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60" },
+    { "name": "seiji-sim", "target": "aarch64-apple-darwin", "url": "https://github.com/example/seiji/releases/download/v0.6.0/seiji-sim-v0.6.0-aarch64-apple-darwin.tar.gz", "bytes": 412337, "sha256": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9" },
+    { "name": "seiji", "target": "x86_64-unknown-linux-gnu", "url": "https://github.com/example/seiji/releases/download/v0.6.0/seiji-v0.6.0-x86_64-unknown-linux-gnu.tar.gz", "bytes": 21877410, "sha256": "1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a" },
+    { "name": "seiji-tern-plugin", "target": "any", "url": "https://github.com/example/seiji/releases/download/v0.6.0/seiji-tern-plugin-v0.6.0.tar.gz", "bytes": 48213, "sha256": "2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1b" }
+  ]
+}

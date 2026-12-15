@@ -789,6 +789,9 @@ const MIGRATIONS: &[&[&str]] = &[
     ],
 ];
 
+/// The schema version this build migrates a database to: the number of [`MIGRATIONS`].
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
 /// The statement that adds `lease` to the ledger.
 fn insert_lease(lease: &Lease) -> Stmt {
     Stmt::new(
