@@ -619,9 +619,14 @@ async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
     if config.store.kind != StoreKind::Rqlite {
         bail!("store.kind is \"sqlite\"; set store.kind \"rqlite\" and store.url to import into rqlite");
     }
-    let store = seiji::store::import_sqlite(db, &config.store).await?;
+    let node = &config.node().node_id;
+    let store = seiji::store::import_sqlite(db, &config.store, node).await?;
     let url = config.store.url.as_deref().unwrap_or_default();
-    println!("imported {} into rqlite at {url}: {} users", db.display(), store.users().await?.len());
+    println!(
+        "imported {} into rqlite at {url}: {} users; its leases and builds are node {node}'s",
+        db.display(),
+        store.users().await?.len()
+    );
     Ok(())
 }
 
@@ -943,6 +948,7 @@ async fn serve(config: Config) -> Result<()> {
     }
     seiji::join::start_renewal(&pool, shutdown.clone());
     pool.spawn_reaper(shutdown.clone());
+    cluster::spawn_jobs(&pool, shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
     // No Nagle: a viewer's small messages (pongs, replies) and the tail of each frame go out at

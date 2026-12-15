@@ -13,7 +13,9 @@ use serde_json::json;
 use common::db::{Fault, Rqlited, TestDb, Tls, rqlite_available};
 use seiji::cluster::{Beat, HostFacts};
 use seiji::config::{Platform, Quota, Role, StoreKind};
-use seiji::store::{Enroll, JoinToken, Lease, LeaseStatus, RunRow, Store, join_token_id, now, parse_month};
+use seiji::store::{
+    App, Enroll, JoinToken, Lease, LeaseStatus, RunRow, SCHEMA_VERSION, Store, join_token_id, now, parse_month,
+};
 
 const QUOTA: Quota = Quota {
     monthly_minutes: 60,
@@ -96,6 +98,7 @@ on_both_backends!(
     a_user_with_an_active_lease_is_not_removed,
     databases_from_before_schema_versions_open_and_migrate_once,
     a_database_from_before_nodes_gets_nodes_models_and_lease_homes,
+    two_nodes_that_start_with_a_newer_schema_migrate_once,
     a_join_token_is_taken_once_and_only_when_valid,
     a_pending_node_takes_no_lease_and_a_removed_node_loses_its_certificates,
 );
@@ -410,14 +413,42 @@ async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Ba
             let legacy = store.user_by_name("legacy").await.unwrap().unwrap();
             assert_eq!((legacy.quota.monthly_minutes, legacy.quota.monthly_unlimited), (1200, false));
             assert_eq!(legacy.quota.max_builds, None);
-            assert_eq!(schema_version(&db).await, 6);
+            assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
         }
     }
 
     // Two processes that create a database at once both open it.
     let (_dir, db) = fresh(backend).await;
     tokio::join!(db.open(), db.open());
-    assert_eq!(schema_version(&db).await, 6);
+    assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
+}
+
+/// The columns of the retention claims, which the newest migration adds.
+const CLAIM_COLUMNS: &str = "SELECT
+    (SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name IN ('node_id', 'deleting_by', 'deleting_at'))
+  + (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name IN ('deleting_by', 'deleting_at'))";
+
+async fn two_nodes_that_start_with_a_newer_schema_migrate_once(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    db.open().await;
+    assert_eq!(db.query_i64(CLAIM_COLUMNS, json!([])).await, 5);
+    // The database as the release before left it: without the newest migration.
+    db.exec_batch(&format!(
+        "ALTER TABLE apps DROP COLUMN node_id; ALTER TABLE apps DROP COLUMN deleting_by;
+         ALTER TABLE apps DROP COLUMN deleting_at; ALTER TABLE runs DROP COLUMN deleting_by;
+         ALTER TABLE runs DROP COLUMN deleting_at;
+         UPDATE meta SET value = {} WHERE key = 'schema_version'",
+        SCHEMA_VERSION - 1
+    ))
+    .await;
+    assert_eq!(db.query_i64(CLAIM_COLUMNS, json!([])).await, 0);
+
+    // Two nodes of the new release start at once: one runs the migration, the other finds the
+    // version raised. A second run would fail on the columns it adds.
+    let (a, b) = tokio::join!(db.open(), db.open());
+    assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
+    assert_eq!(db.query_i64(CLAIM_COLUMNS, json!([])).await, 5);
+    assert_eq!(a.schema_version().await.unwrap(), b.schema_version().await.unwrap());
 }
 
 /// The schema C2 left: version 3, with ports unique across all active leases.
@@ -438,7 +469,7 @@ async fn a_database_from_before_nodes_gets_nodes_models_and_lease_homes(backend:
     )
     .await;
     let store = db.open().await;
-    assert_eq!(schema_version(&db).await, 6);
+    assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
     // The lease from before nodes belongs to the single host.
     assert_eq!(store.lease("l_old").await.unwrap().unwrap().node_id, "local");
     assert!(store.nodes().await.unwrap().is_empty());
@@ -666,6 +697,52 @@ async fn a_sqlite_database_imports_into_an_empty_rqlite_once() {
     let err = String::from_utf8_lossy(&again.stderr);
     assert!(err.contains("is not empty") && err.contains("import only into an empty rqlite"), "{err}");
     assert_eq!(store.users().await.unwrap().len(), 1);
+}
+
+/// A single host imported as a cluster node keeps reaching its own rows. Before the fix they
+/// stayed on node `local`: no retention claimed the builds and no recovery ended the leases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_imported_single_host_becomes_the_cluster_node_it_runs_as() {
+    if !rqlite_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("seiji.db");
+    let t = mid_month();
+    let sqlite = Store::open_sqlite(&file).await.unwrap();
+    let (alice, _) = sqlite.add_user("alice", None, QUOTA, 10).await.unwrap();
+    sqlite.admit(&lease("l_held", alice.id, Platform::Ios, 1, t), 10).await.unwrap();
+    let app = App { id: "a_old".into(), user_id: alice.id, filename: "a.zip".into(), path: "/x/a.zip".into(), size: 1 };
+    sqlite.insert_app(&app, "local").await.unwrap();
+    TestDb::Sqlite(file.clone()).exec("UPDATE apps SET created_at = ?1", json!([t])).await;
+
+    let node = Rqlited::start("n1", None).await;
+    let config = dir.path().join("seiji.json");
+    let body = json!({
+        "seats": 1,
+        "capacity": { "ios": 1, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "store": { "kind": "rqlite", "url": node.url() },
+        "cluster": { "nodeId": "mac-a" },
+    });
+    std::fs::write(&config, body.to_string()).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"))
+        .args(["cluster", "import"])
+        .arg(&file)
+        .arg("-c")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("node mac-a's"), "{}", String::from_utf8_lossy(&out.stdout));
+
+    let store = Store::open_rqlite(&node.store_config()).await.unwrap();
+    let held: Vec<String> = store.active_leases_on("mac-a").await.unwrap().into_iter().map(|l| l.id).collect();
+    assert_eq!(held, ["l_held"]);
+    assert!(store.active_leases_on("local").await.unwrap().is_empty());
+    let due: Vec<String> = store.claim_expired_apps("mac-a", t + 1).await.unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(due, ["a_old"], "mac-a's retention finds the imported build");
 }
 
 /// A follower whose forwarding to its leader fails answers `200` with a top-level error; a read

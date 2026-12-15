@@ -105,7 +105,8 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
     assert_eq!((a.fake.created.load(Ordering::SeqCst), b.fake.created.load(Ordering::SeqCst)), (1, 1));
 
     let status = nodes.cli(&["cluster", "status"]).unwrap();
-    assert!(status.contains("schema version  6"), "{status}");
+    let schema = format!("schema version  {}", seiji::store::SCHEMA_VERSION);
+    assert!(status.contains(&schema), "{status}");
     assert!(status.contains("nodes           2: 2 active, 0 draining, 0 pending, 0 removed"), "{status}");
     assert!(status.contains("models          1: 1 ios, 0 android"), "{status}");
     match &nodes.db {
@@ -615,6 +616,246 @@ fn the_cluster_section_is_checked() {
     let mut api = files.clone();
     api["port"] = json!(4781);
     assert!(parse(json!({ "nodeId": "a", "nodeApi": api })).unwrap_err().contains("unknown field"));
+}
+
+// ---- lost nodes and the cluster jobs ----
+
+/// `mac-a`, `mac-b` and `mac-c`, each labelled `node=<its id>`; `more(id)` goes over each node's
+/// `cluster` section.
+async fn three_nodes(more: impl Fn(&str) -> Value) -> Nodes {
+    let with = |id: &str| {
+        let mut extra = more(id);
+        extra["labels"] = json!({ "node": id });
+        (node(id, extra), FakeDevices::default())
+    };
+    start_nodes(vec![with("mac-a"), with("mac-b"), with("mac-c")]).await
+}
+
+/// A lease of `user` on node `id`, placed through node A.
+async fn lease_on(nodes: &Nodes, user: &User, id: &str) -> String {
+    let view = nodes.nodes[0].pool.acquire(user, Platform::Ios, None, &labels(&[("node", id)])).await.unwrap();
+    assert_eq!(view.node, id);
+    view.lease_id
+}
+
+/// From now on node `id`'s heartbeats fail, as when it cannot reach the store; its other writes
+/// still go through, and a heartbeat moved back by the test too.
+async fn cut_heartbeat(db: &TestDb, id: &str) {
+    let sql = format!(
+        "CREATE TRIGGER cut_heartbeat BEFORE UPDATE OF heartbeat_at ON nodes
+         WHEN new.id = '{id}' AND new.heartbeat_at > old.heartbeat_at
+         BEGIN SELECT RAISE(ABORT, 'cut off'); END"
+    );
+    db.exec(&sql, json!([])).await;
+}
+
+async fn mend_heartbeat(db: &TestDb) {
+    db.exec("DROP TRIGGER cut_heartbeat", json!([])).await;
+}
+
+/// Moves node `id`'s last heartbeat `seconds` into the past.
+async fn age_heartbeat(db: &TestDb, id: &str, seconds: i64) {
+    db.exec("UPDATE nodes SET heartbeat_at = unixepoch() - ?1 WHERE id = ?2", json!([seconds, id])).await;
+}
+
+/// Waits up to 10 s until `done` holds.
+async fn eventually<F, Fut>(what: &str, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done().await {
+        assert!(std::time::Instant::now() < until, "no {what} within 10 s");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn state(store: &Store, id: &str) -> String {
+    store.node_state(id).await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_lost_nodes_leases_end_once_and_it_deletes_their_devices_when_back() {
+    // Fast beats for B, so it is back within a second of the mended store.
+    let nodes = three_nodes(|id| if id == "mac-b" { json!({ "heartbeatSeconds": 1 }) } else { json!({}) }).await;
+    let (a, b, c) = (&nodes.nodes[0], &nodes.nodes[1], &nodes.nodes[2]);
+    let alice = user(&a.pool.store).await;
+    let (la, lb, lc) = (
+        lease_on(&nodes, &alice, "mac-a").await,
+        lease_on(&nodes, &alice, "mac-b").await,
+        lease_on(&nodes, &alice, "mac-c").await,
+    );
+    let written = a.pool.store.lease(&lb).await.unwrap().unwrap().last_activity_at;
+
+    // B's heartbeat stops; its last one is two minutes old (workerLostSeconds is 60).
+    age_heartbeat(&nodes.db, "mac-b", 120).await;
+    cut_heartbeat(&nodes.db, "mac-b").await;
+    // A and C both run the job: B's lease ends once.
+    let (ea, ec) = tokio::join!(a.pool.end_lost_nodes(), c.pool.end_lost_nodes());
+    assert_eq!(ea.unwrap() + ec.unwrap(), 1);
+    assert_eq!(a.pool.end_lost_nodes().await.unwrap() + c.pool.end_lost_nodes().await.unwrap(), 0);
+    assert_eq!(state(&a.pool.store, "mac-b").await, "lost");
+    let ended = a.pool.store.lease(&lb).await.unwrap().unwrap();
+    assert_eq!((ended.end_reason.as_deref(), ended.ended_at), (Some("worker_lost"), Some(written)));
+    assert_eq!(nodes.db.query_i64("SELECT billable FROM leases WHERE id = ?1", json!([lb])).await, 1);
+    for other in [&la, &lc] {
+        assert_eq!(a.pool.store.lease(other).await.unwrap().unwrap().end_reason, None);
+    }
+    assert!(a.fake.destroyed.lock().unwrap().is_empty() && c.fake.destroyed.lock().unwrap().is_empty());
+    // Placement skips a lost node.
+    let refused = a.pool.acquire(&alice, Platform::Ios, None, &labels(&[("node", "mac-b")])).await;
+    assert!(refused.is_err());
+
+    // B reaches the store again: it deletes the device, rejoins, and its lease stays ended.
+    mend_heartbeat(&nodes.db).await;
+    eventually("rejoin", || async { state(&a.pool.store, "mac-b").await == "active" }).await;
+    assert!(b.fake.live.lock().unwrap().is_empty(), "orphan: {:?}", b.fake.live.lock().unwrap());
+    assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()]);
+    let after = a.pool.store.lease(&lb).await.unwrap().unwrap();
+    assert_eq!((after.end_reason.as_deref(), after.ended_at), (Some("worker_lost"), Some(written)));
+    assert_eq!(lease_on(&nodes, &alice, "mac-b").await.len(), lb.len(), "B takes leases again");
+}
+
+#[tokio::test]
+async fn a_node_that_cannot_write_stops_only_its_own_leases() {
+    // B counts itself lost after 4 s without a heartbeat, and beats every 2 s; A and C keep the
+    // defaults (5 s, 60 s).
+    let nodes =
+        three_nodes(
+            |id| {
+                if id == "mac-b" { json!({ "heartbeatSeconds": 2, "workerLostSeconds": 4 }) } else { json!({}) }
+            },
+        )
+        .await;
+    let (a, b, c) = (&nodes.nodes[0], &nodes.nodes[1], &nodes.nodes[2]);
+    let alice = user(&a.pool.store).await;
+    let (la, lb, lc) = (
+        lease_on(&nodes, &alice, "mac-a").await,
+        lease_on(&nodes, &alice, "mac-b").await,
+        lease_on(&nodes, &alice, "mac-c").await,
+    );
+
+    cut_heartbeat(&nodes.db, "mac-b").await;
+    eventually("fence", || async { b.pool.fenced() }).await;
+    // B fences a heartbeat before another node can count it lost. Before the fix it fenced only
+    // once its last heartbeat was `workerLostSeconds` old.
+    let age = nodes.db.query_i64("SELECT unixepoch() - heartbeat_at FROM nodes WHERE id = 'mac-b'", json!([])).await;
+    assert!(age < 4, "B fenced with a heartbeat {age}s old");
+    eventually("devices stopped", || async { b.fake.live.lock().unwrap().is_empty() }).await;
+    assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()]);
+    assert!(a.fake.destroyed.lock().unwrap().is_empty() && c.fake.destroyed.lock().unwrap().is_empty());
+    // B wrote nothing: the cluster ends its lease, and B takes no new one.
+    assert_eq!(a.pool.store.lease(&lb).await.unwrap().unwrap().end_reason, None);
+    // Nor does B's reaper end it while B is fenced, though it looks idle and too long: that would
+    // bill the outage and delete the device again.
+    let t = now();
+    nodes
+        .db
+        .exec("UPDATE leases SET started_at = ?1, last_activity_at = ?2 WHERE id = ?3", json!([t - 3600, t - 1800, lb]))
+        .await;
+    b.pool.reap().await.unwrap();
+    assert_eq!(a.pool.store.lease(&lb).await.unwrap().unwrap().end_reason, None);
+    assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()]);
+    let refused = a.pool.acquire(&alice, Platform::Ios, None, &labels(&[("node", "mac-b")])).await.unwrap_err();
+    assert!(refused.to_string().contains("cannot write to the store"), "{refused:#}");
+    age_heartbeat(&nodes.db, "mac-b", 120).await;
+    assert_eq!(c.pool.end_lost_nodes().await.unwrap(), 1);
+    assert_eq!(a.pool.store.lease(&lb).await.unwrap().unwrap().end_reason.as_deref(), Some("worker_lost"));
+    for other in [&la, &lc] {
+        assert_eq!(a.pool.store.lease(other).await.unwrap().unwrap().end_reason, None);
+    }
+
+    // Back in touch, B is active again and takes leases.
+    mend_heartbeat(&nodes.db).await;
+    eventually("rejoin", || async { state(&a.pool.store, "mac-b").await == "active" && !b.pool.fenced() }).await;
+    assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()], "each device is deleted once");
+    lease_on(&nodes, &alice, "mac-b").await;
+}
+
+#[tokio::test]
+async fn a_device_of_a_lease_another_node_ended_is_deleted_by_its_home_node() {
+    let nodes = three_nodes(|_| json!({})).await;
+    let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
+    let alice = user(&a.pool.store).await;
+    let lb = lease_on(&nodes, &alice, "mac-b").await;
+    // A ends B's ready lease: an answer to a boot that A never got, which B did deliver.
+    a.pool.store.end_unanswered_boot(&lb, alice.id, Platform::Ios, "iphone-16", "mac-b", now()).await.unwrap();
+    assert_eq!(a.pool.sweep_ended().await.unwrap(), 0, "A has no device of it");
+    assert_eq!(b.pool.sweep_ended().await.unwrap(), 1);
+    assert_eq!(b.pool.sweep_ended().await.unwrap(), 0);
+    assert!(b.fake.live.lock().unwrap().is_empty());
+    assert_eq!(*b.fake.destroyed.lock().unwrap(), [lb.as_str()]);
+}
+
+#[tokio::test]
+async fn two_nodes_running_retention_delete_each_item_once() {
+    let nodes = three_nodes(|_| json!({})).await;
+    let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
+    let alice = user(&a.pool.store).await;
+    let (db, uid) = (&nodes.db, alice.id);
+    let t = now();
+    // An ended lease on each node; the runs of a lease keep their files on its node.
+    for (lease, node, port) in [("l_00000000000a", "mac-a", 1), ("l_00000000000b", "mac-b", 2)] {
+        db.exec(
+            "INSERT INTO leases (id, user_id, platform, model, driver_port, status, started_at, last_activity_at, ended_at, end_reason, node_id)
+             VALUES (?1, ?2, 'ios', 'iphone-16', ?3, 'ended', ?4, ?4, ?4, 'released', ?5)",
+            json!([lease, uid, port, t - 1000 * 3600, node]),
+        )
+        .await;
+    }
+    // Older than `appRetentionHours` (72) and `evidence.retentionHours` (168).
+    let old = t - 1000 * 3600;
+    let mut files = Vec::new();
+    for (id, node) in [("a_00000000000a", "mac-a"), ("a_00000000000b", "mac-b")] {
+        let dir = a.pool.apps_dir(uid, id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.zip"), "x").unwrap();
+        db.exec(
+            "INSERT INTO apps (id, user_id, filename, path, size, created_at, node_id) VALUES (?1, ?2, 'app.zip', ?3, 1, ?4, ?5)",
+            json!([id, uid, dir.join("app.zip"), old, node]),
+        )
+        .await;
+        files.push(dir);
+    }
+    let run = |id: &str, lease: &str, ended: i64| {
+        let dir = seiji::evidence::run_dir(&a.pool.config, uid, id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), "{}").unwrap();
+        (dir, json!([id, uid, lease, ended]))
+    };
+    let insert_run = "INSERT INTO runs (id, user_id, lease_id, kind, status, started_at, ended_at)
+                      VALUES (?1, ?2, ?3, 'actions', 'passed', ?4, ?4)";
+    for (id, lease) in [("r_00000000000a", "l_00000000000a"), ("r_00000000000b", "l_00000000000b")] {
+        let (dir, params) = run(id, lease, old);
+        db.exec(insert_run, params).await;
+        files.push(dir);
+    }
+    // A run that is not due yet, and one that a pass of A claimed 5 minutes ago.
+    let (fresh, params) = run("r_0000000fresh", "l_00000000000a", t);
+    db.exec(insert_run, params).await;
+    let (claimed, params) = run("r_00000claimed", "l_00000000000a", old);
+    db.exec(insert_run, params).await;
+    db.exec(
+        "UPDATE runs SET deleting_by = 'mac-a', deleting_at = unixepoch() - 300 WHERE id = 'r_00000claimed'",
+        json!([]),
+    )
+    .await;
+
+    // Two passes on A at once and one on B: each item goes once, to the node with its files.
+    let (a1, a2, b1) = tokio::join!(a.pool.retention(), a.pool.retention(), b.pool.retention());
+    assert_eq!((a1.unwrap() + a2.unwrap(), b1.unwrap()), (2, 2));
+    for dir in &files {
+        assert!(!dir.exists(), "{} is still there", dir.display());
+    }
+    let rows = "SELECT (SELECT COUNT(*) FROM apps) * 100 + (SELECT COUNT(*) FROM runs)";
+    assert_eq!(db.query_i64(rows, json!([])).await, 2, "the fresh run and the claimed one stay");
+    assert!(fresh.exists() && claimed.exists());
+
+    // A claim older than 10 minutes is taken over.
+    db.exec("UPDATE runs SET deleting_at = unixepoch() - 700 WHERE id = 'r_00000claimed'", json!([])).await;
+    assert_eq!(a.pool.retention().await.unwrap(), 1);
+    assert!(!claimed.exists() && fresh.exists());
 }
 
 #[test]

@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::Platform;
 use crate::pool::Pool;
-use crate::store::{Lease, User, now};
+use crate::store::{Lease, User};
 
 pub const OPEN: u8 = 1;
 pub const DATA: u8 = 2;
@@ -259,7 +259,7 @@ where
                 Some(Wire::Closed) | None => break,
             },
             _ = touch.tick() => {
-                let _ = pool.store.touch_lease(&hello.lease_id, now()).await;
+                pool.touch(&hello.lease_id).await;
             }
             _ = cancel.cancelled() => break,
         }

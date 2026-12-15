@@ -3,12 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, IsolationMode, Platform};
@@ -18,6 +19,17 @@ use crate::maestro::Maestro;
 use crate::store::{App, Lease, LeaseStatus, NodeRefused, Store, User, month_label, month_window, now};
 
 pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
+/// The home node writes a lease's activity to the store at most this often (seconds), and when
+/// the lease ends. The idle check reads it from memory.
+pub const ACTIVITY_WRITE_EVERY: i64 = 30;
+/// A cluster node runs retention this often (seconds), plus a random part of
+/// [`RETENTION_JITTER`].
+pub const RETENTION_INTERVAL: i64 = 3600;
+const RETENTION_JITTER: i64 = 600;
+/// How long past its platform's boot timeout the reaper waits before it ends a `booting` lease
+/// that no boot runs for on its home node (seconds). A release takes the runtime away before the
+/// boot it cancels has stopped; this leaves that boot time to end the lease itself.
+const STUCK_BOOT_GRACE: i64 = 300;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(crate) struct LeaseRuntime {
@@ -29,6 +41,24 @@ pub(crate) struct LeaseRuntime {
     end_reason: StdMutex<Option<String>>,
     /// The app installed last on this lease: default target for launches, logs and crash reports.
     pub(crate) app: StdMutex<Option<InstalledApp>>,
+    /// The lease's last activity on this node, and the last activity written to the store.
+    activity: StdMutex<Activity>,
+    /// The booted device, until the one caller that deletes it takes it: a release, the sweep of
+    /// leases another node ended, or the fence. A boot in progress deletes its own device.
+    device: StdMutex<Option<DeviceCtx>>,
+}
+
+impl LeaseRuntime {
+    fn take_device(&self) -> Option<DeviceCtx> {
+        self.device.lock().expect("device mutex").take()
+    }
+}
+
+/// Unix seconds; 0 until this node records or writes any.
+#[derive(Default)]
+struct Activity {
+    last: i64,
+    written: i64,
 }
 
 pub struct Pool {
@@ -54,6 +84,11 @@ pub struct Pool {
     pub(crate) offered: StdMutex<crate::cluster::Offered>,
     /// The node API client and the address that last answered for each peer.
     pub(crate) peers: crate::node_api::Peers,
+    /// Set when this node could not write to the store for `cluster.workerLostSeconds` and
+    /// stopped its leases; cleared when it writes again and has rejoined.
+    fenced: AtomicBool,
+    /// When the next retention pass is due (Unix seconds).
+    next_retention: StdMutex<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -207,6 +242,8 @@ impl Pool {
             forwards: Default::default(),
             offered: Default::default(),
             peers: Default::default(),
+            fenced: AtomicBool::new(false),
+            next_retention: StdMutex::new(0),
         }
     }
 
@@ -385,12 +422,19 @@ impl Pool {
                 cancel: CancellationToken::new(),
                 end_reason: StdMutex::new(None),
                 app: StdMutex::new(None),
+                activity: StdMutex::new(Activity::default()),
+                device: StdMutex::new(None),
             });
             // Hold the op lock and publish the runtime before `admit` makes the lease visible:
             // a release or the reaper that finds the lease then waits for the boot to finish or
             // fail, and never ends the lease before its device exists.
             let op = rt.op.clone().try_lock_owned().expect("fresh op lock");
             self.runtime.lock().expect("runtime mutex").insert(lease.id.clone(), rt.clone());
+            // Checked after the insert: a fence that starts now finds this runtime and stops it.
+            if self.fenced() {
+                self.runtime.lock().expect("runtime mutex").remove(&lease.id);
+                return Err(anyhow!(NodeRefused("this node cannot write to the store".into())));
+            }
             let user = match self.store.admit(&lease, self.config.capacity(platform)).await {
                 Ok(user) => user,
                 Err(e) => {
@@ -414,13 +458,18 @@ impl Pool {
         .await;
         match booted {
             Ok(id) if !rt.cancel.is_cancelled() => {
+                // From here on, whoever ends the lease deletes the device, also when this boot
+                // fails to write that it is ready.
+                *rt.device.lock().expect("device mutex") = Some(ctx.clone());
                 self.store.mark_ready(&lease.id, &id, now()).await?;
                 let lease = self.store.lease(&lease.id).await?.context("lease vanished")?;
                 if lease.status == LeaseStatus::Ended {
                     // Another node ended the lease without this runtime: the node that asked
-                    // for the boot, when its answer was lost. Nobody else knows of this device.
+                    // for the boot, when its answer was lost.
                     self.runtime.lock().expect("runtime mutex").remove(&lease.id);
-                    self.devices.destroy(&ctx).await;
+                    if let Some(ctx) = rt.take_device() {
+                        self.devices.destroy(&ctx).await;
+                    }
                     bail!("lease {} ended while the device booted", lease.id);
                 }
                 tracing::info!(user = %user.name, lease = %lease.id, device = %id, "lease ready");
@@ -441,11 +490,13 @@ impl Pool {
                             .context("device failed to start (not billed)"),
                     ),
                 };
-                let ended = self.store.end_lease(&lease.id, &reason, now(), billable).await?;
+                let ended = self.store.end_lease(&lease.id, &reason, now(), billable).await;
                 // This boot made the device and holds the op lock, so it deletes the device
                 // whoever ended the lease: a release that waited for it returns without a delete,
                 // and another node that ended the lease after a lost answer has no device to delete.
+                // It deletes it also when the store cannot be written: the fence stops this boot.
                 self.devices.destroy(&ctx).await;
+                let ended = ended?;
                 if !ended {
                     tracing::info!(lease = %lease.id, "the lease had ended elsewhere during the boot");
                 }
@@ -467,27 +518,36 @@ impl Pool {
     }
 
     async fn end_and_delete(&self, lease_id: &str, reason: &str, billable: bool) -> Result<bool> {
-        let rt = self.runtime.lock().expect("runtime mutex").remove(lease_id);
-        let _op = match &rt {
-            Some(rt) => {
-                *rt.end_reason.lock().expect("reason mutex") = Some(reason.to_string());
-                rt.cancel.cancel();
-                Some(rt.op.lock().await)
-            }
-            None => None,
-        };
+        let stopped = self.stop_runtime(lease_id, reason).await;
         let Some(lease) = self.store.lease(lease_id).await? else { return Ok(false) };
+        if let Some((rt, _)) = &stopped {
+            self.write_pending_activity(lease_id, rt).await;
+        }
         // Resolve the owner first: once the lease has ended, nothing would retry the deletion.
         let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
         let ctx = self.ctx(&lease, self.account(&user)?);
+        let device = stopped.as_ref().and_then(|(rt, _)| rt.take_device());
         if !self.store.end_lease(lease_id, reason, now(), billable).await? {
-            // With a runtime entry, `acquire` was still booting: it ended the lease with this
-            // reason and destroyed the device once the boot stopped.
-            return Ok(rt.is_some());
+            // Ended elsewhere. A boot still running deletes its own device; the device of a
+            // ready lease that another node ended is deleted here, once.
+            if let Some(device) = device {
+                self.devices.destroy(&device).await;
+            }
+            return Ok(stopped.is_some());
         }
         self.devices.destroy(&ctx).await;
         tracing::info!(user = %user.name, lease = %lease_id, reason, "lease released");
         Ok(true)
+    }
+
+    /// Takes the lease's runtime off this node, cancels what runs on it with `reason`, and waits
+    /// until it stops. `None` when this node has no runtime for the lease.
+    async fn stop_runtime(&self, lease_id: &str, reason: &str) -> Option<(Arc<LeaseRuntime>, OwnedMutexGuard<()>)> {
+        let rt = self.runtime.lock().expect("runtime mutex").remove(lease_id)?;
+        *rt.end_reason.lock().expect("reason mutex") = Some(reason.to_string());
+        rt.cancel.cancel();
+        let op = rt.op.clone().lock_owned().await;
+        Some((rt, op))
     }
 
     pub async fn release_for(&self, user: &User, lease_id: Option<&str>) -> Result<String> {
@@ -562,15 +622,60 @@ impl Pool {
         if rt.cancel.is_cancelled() {
             bail!("lease {} was released", lease.id);
         }
-        self.store.touch_lease(&lease.id, now()).await?;
+        self.record_activity(&lease.id, &rt).await;
         let ctx = self.ctx(&lease, self.account(&user)?);
         let result = f(ctx, lease.clone(), rt.cancel.clone(), rt.clone()).await;
         if fail_if_released && rt.cancel.is_cancelled() {
             let ended = self.store.lease(&lease.id).await?.and_then(|l| l.end_reason).unwrap_or_default();
             bail!("lease {} was released during the operation ({ended})", lease.id);
         }
-        self.store.touch_lease(&lease.id, now()).await?;
+        self.record_activity(&lease.id, &rt).await;
         result
+    }
+
+    /// Records activity now on lease `lease_id` of this node: a viewer, a tunnel. A lease without
+    /// a runtime here is ending or lives on another node, and records nothing.
+    pub(crate) async fn touch(&self, lease_id: &str) {
+        if let Some(rt) = self.runtime_of(lease_id) {
+            self.record_activity(lease_id, &rt).await;
+        }
+    }
+
+    /// Records activity now in the lease's runtime, which the idle check reads. The store gets it
+    /// only when its last write is [`ACTIVITY_WRITE_EVERY`] seconds old, so a burst of operations
+    /// writes once; the rest waits for the next write or the lease's end. A runtime whose lease
+    /// is ending writes nothing.
+    async fn record_activity(&self, lease_id: &str, rt: &LeaseRuntime) {
+        let (before, at) = {
+            let mut a = rt.activity.lock().expect("activity mutex");
+            a.last = a.last.max(now());
+            if rt.cancel.is_cancelled() || a.last - a.written < ACTIVITY_WRITE_EVERY {
+                return;
+            }
+            // Claimed before the write, so two operations at once write once.
+            let at = a.last;
+            (std::mem::replace(&mut a.written, at), at)
+        };
+        if let Err(e) = self.store.touch_lease(lease_id, at).await {
+            tracing::warn!(lease = %lease_id, "writing the lease's activity: {e:#}");
+            let mut a = rt.activity.lock().expect("activity mutex");
+            if a.written == at {
+                a.written = before;
+            }
+        }
+    }
+
+    /// Writes the activity the store does not have yet, as the lease ends.
+    async fn write_pending_activity(&self, lease_id: &str, rt: &LeaseRuntime) {
+        let pending = {
+            let a = rt.activity.lock().expect("activity mutex");
+            (a.last > a.written).then_some(a.last)
+        };
+        if let Some(at) = pending
+            && let Err(e) = self.store.touch_lease(lease_id, at).await
+        {
+            tracing::warn!(lease = %lease_id, "writing the lease's activity: {e:#}");
+        }
     }
 
     /// The caller's lease, checked for ownership and readiness, without taking its op lock.
@@ -736,33 +841,57 @@ impl Pool {
             }
         };
         let app = App { id, user_id: user.id, filename, path: path.to_string_lossy().into_owned(), size: size as i64 };
-        self.store.insert_app(&app).await?;
+        self.store.insert_app(&app, &self.config.node().node_id).await?;
         Ok(app)
     }
 
-    /// One reaper pass: release leases that went idle, ran too long, or whose owner ran out of budget,
-    /// and delete builds older than `appRetentionHours`, runs older than `evidence.retentionHours`
-    /// and session recordings older than `viewer.recording.retentionHours`.
+    /// One reaper pass: release leases that went idle, ran too long, or whose owner ran out of budget;
+    /// end leases stuck `booting` with no boot on this node; prune session recordings older than
+    /// `viewer.recording.retentionHours`; and, when it is due, run [`Pool::retention`].
     pub async fn reap(&self) -> Result<()> {
         let t = now();
         self.viewers.prune(t);
         self.viewers.recordings.prune(t);
-        for app in self.store.take_apps_before(t - self.config.app_retention_hours * 3600).await? {
-            self.remove_build_files(&app, "expired");
+        if self.retention_due(t) {
+            self.retention().await?;
         }
-        for run in self.store.take_runs_before(t - self.config.evidence.retention_hours * 3600).await? {
-            let dir = crate::evidence::run_dir(&self.config, run.user_id, &run.id);
-            if let Err(e) = std::fs::remove_dir_all(&dir)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(run = %run.id, "deleting expired evidence: {e}");
-            }
+        // A fenced node stopped its leases without the store, and its rejoin ends them as
+        // `worker_lost` at their written activity. Ending them here, now, would bill the outage.
+        if self.fenced() {
+            return Ok(());
         }
         let (from, to) = month_window(t);
         for lease in self.store.active_leases_on(&self.config.node().node_id).await? {
+            let rt = self.runtime_of(&lease.id);
+            if lease.status == LeaseStatus::Booting
+                && rt.is_none()
+                && t - lease.started_at >= self.config.boot_timeout_seconds(lease.platform) as i64 + STUCK_BOOT_GRACE
+            {
+                // No boot runs for it here: an admission whose undo could not reach the store.
+                // Nothing booted, so nothing is billed.
+                match self.store.end_lease(&lease.id, "boot_failed", t, false).await {
+                    Ok(true) => tracing::warn!(lease = %lease.id, "ended a booting lease that no boot runs for"),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(lease = %lease.id, "ending a booting lease without a boot: {e:#}"),
+                }
+                continue;
+            }
             let Some(user) = self.store.user_by_id(lease.user_id).await? else { continue };
-            let busy =
-                self.runtime.lock().expect("runtime mutex").get(&lease.id).is_some_and(|rt| rt.op.try_lock().is_err());
+            let (busy, active_at) = match rt {
+                Some(rt) => {
+                    let busy = rt.op.try_lock().is_err();
+                    if busy {
+                        // A long operation is activity all along: a restart or a loss during it
+                        // then bills up to within `ACTIVITY_WRITE_EVERY` of its end.
+                        self.record_activity(&lease.id, &rt).await;
+                    }
+                    (busy, rt.activity.lock().expect("activity mutex").last)
+                }
+                None => (false, 0),
+            };
+            // This node's activity in memory is newer than the store's, which lags it by up to
+            // `ACTIVITY_WRITE_EVERY`.
+            let last_activity = lease.last_activity_at.max(active_at);
             let used = self.store.used_seconds(user.id, from, to, t).await?;
             let reason = if user.disabled {
                 Some("user_disabled")
@@ -770,10 +899,7 @@ impl Pool {
                 Some("budget_exhausted")
             } else if t - lease.started_at >= user.quota.max_lease_minutes * 60 {
                 Some("max_lease_duration")
-            } else if lease.status == LeaseStatus::Ready
-                && !busy
-                && t - lease.last_activity_at >= user.quota.idle_minutes * 60
-            {
+            } else if lease.status == LeaseStatus::Ready && !busy && t - last_activity >= user.quota.idle_minutes * 60 {
                 Some("idle")
             } else {
                 None
@@ -818,6 +944,134 @@ impl Pool {
             }
         }
         Ok(())
+    }
+
+    /// Whether a retention pass is due at `t`. A single host runs one in every reaper pass; a
+    /// cluster node every [`RETENTION_INTERVAL`] seconds plus a random part of
+    /// [`RETENTION_JITTER`], so the nodes' passes spread out.
+    fn retention_due(&self, t: i64) -> bool {
+        let mut next = self.next_retention.lock().expect("retention mutex");
+        if t < *next {
+            return false;
+        }
+        if self.config.cluster.is_some() {
+            *next = t + RETENTION_INTERVAL + rand::random_range(0..RETENTION_JITTER);
+        }
+        true
+    }
+
+    /// One retention pass of this node: claims the builds on its disk older than
+    /// `appRetentionHours` and the runs of its leases that ended more than
+    /// `evidence.retentionHours` ago, deletes their files, then their rows. A claim gives each
+    /// item to one pass ([`Store::claim_expired_apps`]). Returns how many items it deleted.
+    pub async fn retention(&self) -> Result<usize> {
+        let t = now();
+        let me = &self.config.node().node_id;
+        let apps = self.store.claim_expired_apps(me, t - self.config.app_retention_hours * 3600).await?;
+        for app in &apps {
+            self.remove_build_files(app, "expired");
+        }
+        self.store.delete_claimed_apps(me, &apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>()).await?;
+        let runs = self.store.claim_expired_runs(me, t - self.config.evidence.retention_hours * 3600).await?;
+        for run in &runs {
+            let dir = crate::evidence::run_dir(&self.config, run.user_id, &run.id);
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(run = %run.id, "deleting expired evidence: {e}");
+            }
+        }
+        self.store.delete_claimed_runs(me, &runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()).await?;
+        Ok(apps.len() + runs.len())
+    }
+
+    /// Whether this node stopped its leases because it could not write to the store.
+    pub fn fenced(&self) -> bool {
+        self.fenced.load(Ordering::SeqCst)
+    }
+
+    /// Stops every lease of this node and deletes its devices, without the store: the node could
+    /// not write long enough that the cluster ends its leases as `worker_lost`. Marks the node
+    /// fenced at once, so admission refuses and the reaper leaves the leases alone until
+    /// [`Pool::unfence`]; the leases stop on their own task. Does nothing when already fenced.
+    pub fn fence(self: &Arc<Self>) {
+        if self.fenced.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let pool = self.clone();
+        tokio::spawn(async move {
+            if !pool.fenced() {
+                return; // a rejoin came first and stopped the leases itself
+            }
+            let ids: Vec<String> = pool.runtime.lock().expect("runtime mutex").keys().cloned().collect();
+            tracing::warn!(leases = ids.len(), "cannot write to the store: stopping this node's leases");
+            futures_util::future::join_all(ids.iter().map(|id| {
+                let pool = &pool;
+                async move {
+                    if let Some((rt, _op)) = pool.stop_runtime(id, "worker_lost").await
+                        && let Some(device) = rt.take_device()
+                    {
+                        pool.devices.destroy(&device).await;
+                    }
+                }
+            }))
+            .await;
+        });
+    }
+
+    pub(crate) fn unfence(&self) {
+        self.fenced.store(false, Ordering::SeqCst);
+    }
+
+    /// Deletes the devices of this node's runtimes whose lease another node ended: as
+    /// `worker_lost` while this node was lost, or as `boot_failed` when the asking node got no
+    /// answer to a boot. Only the home node reaches the device. A boot still running sees the end
+    /// itself and deletes its own device. Returns how many devices it deleted.
+    pub async fn sweep_ended(&self) -> Result<usize> {
+        let runtimes: Vec<(String, Arc<LeaseRuntime>)> =
+            self.runtime.lock().expect("runtime mutex").iter().map(|(id, rt)| (id.clone(), rt.clone())).collect();
+        let mut deleted = 0;
+        for (id, rt) in runtimes {
+            // No row yet: an admission on its way.
+            let Some(lease) = self.store.lease(&id).await? else { continue };
+            if lease.status != LeaseStatus::Ended {
+                continue;
+            }
+            rt.cancel.cancel();
+            let Some(device) = rt.take_device() else { continue };
+            {
+                let mut runtime = self.runtime.lock().expect("runtime mutex");
+                if runtime.get(&id).is_some_and(|r| Arc::ptr_eq(r, &rt)) {
+                    runtime.remove(&id);
+                }
+            }
+            let _op = rt.op.lock().await;
+            self.devices.destroy(&device).await;
+            let reason = lease.end_reason.as_deref().unwrap_or_default();
+            tracing::info!(lease = %id, reason, "deleted the device of a lease that ended elsewhere");
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    /// Ends every active lease of this node as `worker_lost`, billed up to its last written
+    /// activity, and deletes the devices this node still has: the node was marked `lost`, or it
+    /// fenced itself, so the cluster counts its leases lost. Returns how many it ended.
+    pub(crate) async fn end_own_leases_lost(&self) -> Result<usize> {
+        let mut ended = 0;
+        for lease in self.store.active_leases_on(&self.config.node().node_id).await? {
+            let stopped = self.stop_runtime(&lease.id, "worker_lost").await;
+            let device = stopped.as_ref().and_then(|(rt, _)| rt.take_device());
+            let at = lease.last_activity_at.max(lease.started_at);
+            let result = self.store.end_lease(&lease.id, "worker_lost", at, true).await;
+            if let Some(device) = device {
+                self.devices.destroy(&device).await;
+            }
+            if result? {
+                ended += 1;
+            }
+        }
+        Ok(ended)
     }
 
     pub fn spawn_reaper(self: &Arc<Self>, shutdown: CancellationToken) {
