@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The root updater (docs/install.md#automatic-updates-with-the-root-updater): one check every 15 minutes, as root.
+     sudo install -m 644 deploy/dev.seiji.updater.plist /Library/LaunchDaemons/ && sudo launchctl bootstrap system /Library/LaunchDaemons/dev.seiji.updater.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.seiji.updater</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/seiji</string>
+    <string>updater</string>
+    <string>--config</string>
+    <string>/usr/local/etc/seiji/updater.json</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key>
+    <string>seiji=info</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>900</integer>
+  <key>StandardOutPath</key>
+  <string>/usr/local/var/log/seiji-updater.log</string>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/seiji-updater.log</string>
+</dict>
+</plist>

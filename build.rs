@@ -2,7 +2,8 @@
 //! and `SEIJI_VERSION` (`<version> (<short SHA>)`, for `seiji --version`). The commit comes from
 //! `git rev-parse HEAD`, or, outside a git checkout (the container image build), from the
 //! `SEIJI_COMMIT` environment variable. The server reports the commit in `GET /v1/me`, and
-//! `seiji update` brings the CLI and the Tern plugin to it.
+//! `seiji update` brings the CLI and the Tern plugin to it. `SEIJI_TARGET` is the target triple:
+//! `seiji updater` installs the release files of that target.
 
 use std::path::Path;
 use std::process::Command;
@@ -19,6 +20,7 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SEIJI_COMMIT");
+    println!("cargo:rustc-env=SEIJI_TARGET={}", std::env::var("TARGET").expect("cargo sets TARGET"));
     // Build again when HEAD moves: a checkout, a commit, a pull.
     let head_ref = git(&["symbolic-ref", "-q", "HEAD"]);
     for name in ["HEAD", "packed-refs"].into_iter().chain(head_ref.as_deref()) {

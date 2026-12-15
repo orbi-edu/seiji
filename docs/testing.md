@@ -76,6 +76,7 @@ CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` 
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
 | `tests/release.rs` | `seiji release verify` and `seiji::release::verify` against a manifest signed with the `minisign` CLI, and `seiji release schema` |
+| `tests/updater.rs` | The root updater, `seiji::updater::run`, against a release server in the test: manifests and tarballs signed with keys the test makes, a daemon's question socket, a fake service manager; the config checks and the CLI's root check |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
 | `src/actions.rs` | Unit tests of selectors, `render_tree` and action validation |
 | `src/ios.rs` | Unit tests of the AXe command builders, the AXe error parser and the log predicate |
@@ -252,6 +253,25 @@ Each test acquires an iOS device for a new user. A local echo server on `127.0.0
 | `the_cli_refuses_a_changed_manifest_and_an_older_release` | The real CLI exits non-zero with the reason for a changed manifest and for `--current 1.0.0` |
 | `the_cli_prints_the_schema_range` | `seiji release schema` prints the build's `expands_to` (`store::SCHEMA_VERSION`) and `requires_at_least` |
 
+### `tests/updater.rs`
+
+A release server (axum, in the test) serves `release-manifest.json`, its `.minisig` and the tarballs of release `1.1.0` (or another version) for the build's target. The test signs them with an ed25519 key made from a fixed seed, in minisign's prehashed format (BLAKE2b-512, `aws-lc-rs` and `blake2` as dev-dependencies). The host runs `1.0.0`: `seiji` and `seiji-sim` are shell scripts in a temporary `bin/` that print their version, and the daemon is `setup`'s, listening on its question socket. `FakeHost` counts restarts and answers the tool versions of the host requirements. The config value is built with `serde_json::from_value`, since `UpdaterConfig::parse` refuses the test server's plain HTTP.
+
+| Test | What it checks |
+|---|---|
+| `an_approved_newer_release_installs_atomically_and_runs` | `installed 1.1.0`: the new `seiji --version` prints the manifest's commit, `seiji-sim` is the new one, a file handle opened before still reads the old binary (a rename, no write), no `seiji.new` is left, `1.0.0` and `1.1.0` are kept, one restart; the next run is `up to date` |
+| `keeps_the_newest_versions` | With `keepVersions` 2, after two updates only `1.1.0` and `1.2.0` stay |
+| `refuses_an_unsigned_release`, `refuses_a_release_signed_with_another_key`, `refuses_a_changed_manifest` | No `.minisig`, a signature by another key, a manifest changed after signing: an error, and the binaries, the install directory and the restart count stay as they were |
+| `refuses_an_older_release_unless_downgrades_are_allowed` | `0.9.0` on `1.0.0` is refused; with `allowDowngrade` it installs |
+| `refuses_a_download_with_the_wrong_checksum`, `refuses_a_download_of_the_wrong_size` | A tarball with one changed byte, or one byte more: an error and nothing installed; after the checksum error only the lock file is left in the install directory |
+| `a_release_that_fails_its_health_check_is_rolled_back` | `healthUrl` answers 404: the old binaries are back, `1.1.0` is gone, two restarts; the next run skips the release (`failed on this host before`) |
+| `a_daemon_with_an_active_lease_defers_the_update` | The question socket answers `{"active_leases":1,"draining":false,"may_restart":false}`, the run is deferred and changes nothing; after the release it installs |
+| `no_answer_from_the_daemon_defers_the_update`, `outside_the_window_defers_the_update` | A missing socket, and an hour outside `windowHours`, defer |
+| `a_release_for_another_channel_or_host_is_skipped` | A canary release on a stable host, and `xcode >=27.2` on Xcode 26.0, are skipped; a requirement the host does not check (`rqlite`) does not stop the update |
+| `the_config_must_be_owned_by_root_and_writable_only_by_it` | `check_trusted` refuses modes `664`, `646`, `775` and an owner other than root; `load` refuses a file the test's account owns |
+| `the_config_is_validated` | The defaults; `http://` `manifestUrl`, a non-loopback `healthUrl`, `keepVersions` 1, hour 24, a relative `restartCommand` or `bin`, and an unknown key are refused |
+| `the_cli_runs_only_as_root` | `seiji updater` without root exits 1 with `seiji updater runs as root` |
+
 ### `tests/tern.rs`
 
 The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. The plugin runs the real `seiji` CLI (`SEIJI_BIN`), with `SEIJI_URL` and `SEIJI_TOKEN` in place of the keychain, against a Seiji server with `FakeDevices`. The test drives Tern through its control socket (`tern ctl`). It skips when `tern` is not on `PATH`.
@@ -293,6 +313,7 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/ca.rs` | `init_writes_private_keys_and_refuses_to_overwrite` | `ca::init` creates the dir with mode `700`, the keys with `600` and the certificates with `644`. A second `init` fails with `root-ca.pem exists` and leaves the files alone; one leftover `enrollment-ca-key.pem` in another dir is enough to refuse, and nothing new is written there |
 | `src/ca.rs` | `ca_certificates_have_the_right_constraints` | The root is a CA with path length 1 for 10 years; the enrollment CA is a CA with path length 0 for 2 years, issued by the root |
 | `src/ca.rs` | `node_certificates_name_the_node_and_its_hosts` | A node certificate's chain is the node's certificate then the enrollment CA's. `peer_identity` reads the node id and the serial `sign_node` returned. The names are the node id, an IPv4 address, a DNS name and `::1` (from `[::1]`); not a CA; server and client authentication; 30 days; a 16-byte serial that differs at the next signing. A bad node id is refused |
+| `src/updater.rs` | `reads_tool_versions`, `compares_host_requirements` | The version in `sw_vers`, `xcodebuild -version` and `axe --version` output; `>=X.Y` requirements compare numerically (`2.0.10` meets `>=2.0.4`), and another form is an error |
 
 The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with `env.db.exec`, a direct `UPDATE` on the store's database (the SQLite file or rqlite), then call `Pool::reap()` once. The exceptions are the drain test of `tests/cluster.rs`, which waits 2.2 s for two heartbeats of 1 s, and the revocation in `tests/node_api.rs`, which waits for the next deny list read (200 ms).
 
@@ -397,6 +418,7 @@ The tests must be fast and deterministic, and they must run on any Mac. A real d
 | `XCTEST_SCRIPT`: `xcodebuild test-without-building`, `xcresulttool`, and the exact JSON shape of `xcresulttool get test-results tests` (the parser is tolerant, and the unit test uses a hand-written shape) | The smoke test |
 | `CRASHES_SCRIPT` and real `.ips` files | The smoke test, with an app that crashes |
 | The root helpers (`exec-as`, `exec-drop`, `kill-as`), `tenant provision`, `os_user` isolation, `copy_out` across accounts | On Linux, `scripts/ci-linux-root.sh` in CI (helpers and provisioning, not `copy_out`). On macOS and for device work, `seiji doctor` with a tenant account |
+| `seiji updater` as root: root-owned files, `/usr/bin/tar` as root, `launchctl kickstart` and `systemctl restart`, the host probes as `nobody`, a real release from GitHub | Not verified yet. `tests/updater.rs` runs the same code as the test's account |
 | The real Maestro CLI, its driver ports and `maestro_steps` on real `commands-*.json` files | The smoke test |
 | `release_all` (`server_shutdown`) and the lease part of `Pool::recover` (`server_restart`). The run part is tested | The smoke test (restart step) |
 | A release or the reaper during a run (`cancelled`), `evidence.maxRunSeconds`, `evidence.maxRunBytes` and `dropped`, the `app.log` cut, a failure while recording the evidence (`run <run id> failed while recording its evidence: …`), a tenant file that would replace one already in the evidence, `xctest.enabled: false` | Not tested yet |

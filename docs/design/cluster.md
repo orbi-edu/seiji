@@ -731,17 +731,20 @@ could replace it, a compromised daemon would become root. So a separate root job
 systemd service on Linux.
 
 - It reads only `/usr/local/etc/seiji/updater.json`, owned by root: the channel, the public key,
-  the install directory, the health timeout, `allowDowngrade` (false). It never reads
-  `seiji.json` or the database.
-- It asks the local daemon on loopback one thing: may this node restart now, and to which version.
-  That answer only sets **when**. **What** gets installed is set by the signature, the pinned key,
-  the channel and the no-downgrade rule. A compromised daemon can delay or hasten an update; it
-  cannot pick the binary.
-- It installs by atomic rename: the new file goes to `/usr/local/bin/.seiji.new` (root, `755`),
+  the install directory, the health timeout, the window, `allowDowngrade` (false)
+  ([configuration.md](../configuration.md#the-updater-config)). It never reads `seiji.json` or
+  the database.
+- It asks the local daemon one thing, on a unix socket in the data directory
+  (`<dataDir>/run/update.sock`, not the HTTP listener): may this node restart now. That answer
+  only sets **when**. **What** gets installed is set by the signature, the pinned key, the channel
+  and the no-downgrade rule. A compromised daemon can delay or hasten an update; it cannot pick
+  the binary.
+- It installs by atomic rename: the new file goes to `/usr/local/bin/seiji.new` (root, `755`),
   then `rename` over `/usr/local/bin/seiji`. Running processes keep the old file. sudoers keeps
   naming the same path. The current and the two previous versions stay in
   `/usr/local/libexec/seiji/<version>/` for a rollback.
-- After the restart it checks that `seiji --version` reports the manifest's commit.
+- After the restart it checks that `seiji --version` reports the manifest's commit and that the
+  daemon answers `/healthz` ([security.md](../security.md#the-root-updater)).
 
 ### The rollout
 
@@ -758,7 +761,7 @@ sequenceDiagram
   N->>R: INSERT the release if new and allowed (order: canaries, then fewest leases)
   N->>R: take the turn: SET current = me WHERE current IS NULL AND node_order[position] = me
   N->>N: draining: no new leases; current leases end on their own
-  U->>N: may I restart? (loopback, every 30 s)
+  U->>N: may I restart? (unix socket, every 30 s)
   N-->>U: yes, 1.8.0 (0 leases, in the window)
   U->>GH: download its target's artifacts
   U->>U: verify SHA-256 and signature, host requirements; install; restart the daemon
@@ -795,7 +798,7 @@ sequenceDiagram
    goes on.
 
 A single host without a cluster uses the same root updater: the daemon answers "yes" when it has
-no lease and the hour is in the window.
+no lease, and the updater checks the window from its own config.
 
 ### Versions side by side
 
