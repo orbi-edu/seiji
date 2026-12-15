@@ -94,6 +94,29 @@ pub struct Cluster {
     /// The node API: its listener and this node's TLS files. Without it the node serves no
     /// node API.
     pub node_api: Option<NodeApi>,
+    /// Enrollment: this control node holds the enrollment CA, signs the certificates of joining
+    /// nodes and renews node certificates. Only on a `control` node, with `nodeApi`.
+    pub enrollment: Option<Enrollment>,
+}
+
+/// The enrollment listener and the enrollment CA's files ([`crate::join`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Enrollment {
+    /// `host:port` the enrollment endpoint listens on: server-only TLS, no client certificate.
+    #[serde(default = "default_enrollment_listen")]
+    pub listen: String,
+    /// The enrollment CA's certificate (`enrollment-ca.pem` of `seiji cluster ca init`).
+    pub ca_cert_file: PathBuf,
+    /// The enrollment CA's private key. It signs node certificates.
+    pub ca_key_file: PathBuf,
+    /// The enrollment URL that join commands name; `https://<first advertise host>:<listen
+    /// port>` when unset. Its host must be one of this node's certificate names.
+    pub url: Option<String>,
+}
+
+fn default_enrollment_listen() -> String {
+    "0.0.0.0:4782".into()
 }
 
 /// The node API's listener and TLS files ([`crate::node_api`]).
@@ -135,6 +158,7 @@ static SINGLE_HOST: LazyLock<Cluster> = LazyLock::new(|| Cluster {
     heartbeat_seconds: default_heartbeat(),
     worker_lost_seconds: default_worker_lost(),
     node_api: None,
+    enrollment: None,
 });
 
 /// A node id: 1-63 chars of `[a-z0-9-]`, not starting with `-`.
@@ -146,8 +170,25 @@ pub fn valid_node_id(id: &str) -> bool {
 }
 
 /// `host:port` with a host and a port number.
-fn valid_address(addr: &str) -> bool {
+pub fn valid_address(addr: &str) -> bool {
     addr.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
+/// The host of `host:port`, without the brackets of an IPv6 address.
+pub fn address_host(addr: &str) -> Option<&str> {
+    let (host, _) = addr.rsplit_once(':')?;
+    Some(host.trim_start_matches('[').trim_end_matches(']'))
+}
+
+/// The host of an `https://` URL, without the brackets of an IPv6 address; `None` for another
+/// scheme.
+pub fn url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    Some(match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -747,13 +788,44 @@ impl Config {
             {
                 bail!("cluster.nodeApi.listen: {:?} is not host:port", api.listen);
             }
+            if let Some(e) = &c.enrollment {
+                if c.role != Role::Control || c.node_api.is_none() {
+                    bail!("cluster.enrollment is only for a node with cluster.role \"control\" and cluster.nodeApi");
+                }
+                if !e
+                    .listen
+                    .rsplit_once(':')
+                    .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+                {
+                    bail!("cluster.enrollment.listen: {:?} is not host:port", e.listen);
+                }
+                match &e.url {
+                    Some(url) => {
+                        let host = url_host(url);
+                        let names = c.advertise.iter().filter_map(|a| address_host(a));
+                        if !host.is_some_and(|h| h == c.node_id || names.clone().any(|n| n == h)) {
+                            bail!(
+                                "cluster.enrollment.url must be https:// with a host that the node's certificate names: cluster.nodeId or a host of cluster.advertise"
+                            );
+                        }
+                    }
+                    None if c.advertise.is_empty() => {
+                        bail!("cluster.enrollment needs cluster.advertise or cluster.enrollment.url")
+                    }
+                    None => {}
+                }
+            }
         }
         if config.data_dir.is_relative() {
             config.data_dir = base_dir.join(&config.data_dir);
         }
-        let node_api = config.cluster.as_mut().and_then(|c| c.node_api.as_mut());
+        let (node_api, enrollment) = match config.cluster.as_mut() {
+            Some(c) => (c.node_api.as_mut(), c.enrollment.as_mut()),
+            None => (None, None),
+        };
         let node_api_files = node_api.into_iter().flat_map(|a| [&mut a.ca_file, &mut a.cert_file, &mut a.key_file]);
-        for f in node_api_files.chain(
+        let enrollment_files = enrollment.into_iter().flat_map(|e| [&mut e.ca_cert_file, &mut e.ca_key_file]);
+        for f in node_api_files.chain(enrollment_files).chain(
             [&mut config.store.ca_file, &mut config.store.cert_file, &mut config.store.key_file].into_iter().flatten(),
         ) {
             if f.is_relative() {
@@ -784,6 +856,20 @@ impl Config {
     /// The node's own base URL: `cluster.publicUrl`, else `listen.publicUrl`, else empty.
     pub fn node_public_url(&self) -> &str {
         self.node().public_url.as_deref().or(self.listen.public_url.as_deref()).unwrap_or_default()
+    }
+
+    /// The URL join commands name for this node's enrollment endpoint: `cluster.enrollment.url`,
+    /// else `https://<first advertise host>:<enrollment listen port>`. `None` without
+    /// `cluster.enrollment`.
+    pub fn enrollment_url(&self) -> Option<String> {
+        let node = self.node();
+        let e = node.enrollment.as_ref()?;
+        if let Some(url) = &e.url {
+            return Some(url.trim_end_matches('/').to_string());
+        }
+        let host = node.advertise.first()?.rsplit_once(':')?.0;
+        let port = e.listen.rsplit_once(':')?.1;
+        Some(format!("https://{host}:{port}"))
     }
 
     pub fn default_model(&self, platform: Platform) -> Option<&str> {

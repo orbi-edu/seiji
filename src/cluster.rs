@@ -16,6 +16,10 @@ use crate::store::{Store, now};
 /// A node's state in `nodes.state`.
 pub const ACTIVE: &str = "active";
 pub const DRAINING: &str = "draining";
+/// Enrolled with a token that needs approval: takes no lease until `seiji cluster approve`.
+pub const PENDING: &str = "pending";
+/// Removed with `seiji cluster remove`: its certificates are revoked; it takes no lease.
+pub const REMOVED: &str = "removed";
 
 /// What a catalog model is on its platform.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +100,8 @@ pub struct Capabilities {
     pub labels: BTreeMap<String, String>,
     pub isolation: String,
     pub viewer: ViewerCaps,
+    /// This node holds the enrollment CA: it enrolls nodes and renews their certificates.
+    pub enrollment: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -136,7 +142,7 @@ pub struct NodeRow {
     pub public_url: String,
     pub capabilities: Capabilities,
     pub commit: String,
-    /// `active`, `draining` or `lost`.
+    /// `active`, `draining`, `pending`, `removed` or `lost`.
     pub state: String,
     pub heartbeat_at: i64,
     pub started_at: i64,
@@ -237,6 +243,7 @@ impl Pool {
             labels: node.labels.clone(),
             isolation: self.config.isolation.mode.as_str().to_string(),
             viewer: ViewerCaps { webrtc: self.config.viewer.webrtc.enabled },
+            enrollment: node.enrollment.is_some(),
         }
     }
 

@@ -164,6 +164,9 @@ pub fn sign_node(
     params.subject_alt_names.push(SanType::DnsName(node_id.try_into()?));
     for host in hosts {
         let host = host.trim_start_matches('[').trim_end_matches(']');
+        if !valid_host(host) {
+            bail!("host {host:?} must be an IP address or a DNS name of [a-zA-Z0-9.-], without a wildcard");
+        }
         let san = match host.parse::<IpAddr>() {
             Ok(ip) => SanType::IpAddress(ip),
             Err(_) => SanType::DnsName(host.try_into().with_context(|| format!("host {host:?} as a DNS name"))?),
@@ -191,6 +194,17 @@ pub fn sign_node(
     Ok(NodeCert { chain_pem, serial, not_after: params.not_after.unix_timestamp() })
 }
 
+/// A host a node certificate may name: an IP address, or a DNS name of letters, digits, `-`
+/// and `.`, with no empty label and no wildcard.
+pub fn valid_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() <= 253
+            && host
+                .split('.')
+                .all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')))
+}
+
 /// Who a node certificate names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerIdentity {
@@ -215,6 +229,32 @@ pub fn peer_identity(cert: &CertificateDer<'_>) -> Result<PeerIdentity> {
     let raw = cert.raw_serial();
     let serial = hex::encode(&raw[raw.iter().position(|b| *b != 0).unwrap_or(raw.len())..]);
     Ok(PeerIdentity { node_id, serial })
+}
+
+/// The first certificate of a PEM text.
+fn first_cert(pem: &str) -> Result<CertificateDer<'static>> {
+    use rustls::pki_types::pem::PemObject;
+    let mut certs = CertificateDer::pem_slice_iter(pem.as_bytes());
+    certs.next().context("no certificate in the PEM text")?.context("reading a PEM certificate")
+}
+
+/// The pin of a CA certificate in a join command: `sha256:` and the lowercase hex SHA-256 of its
+/// DER. Of the first certificate in `cert_pem`.
+pub fn pin(cert_pem: &str) -> Result<String> {
+    Ok(pin_der(&first_cert(cert_pem)?))
+}
+
+/// [`pin`] of a DER certificate.
+pub fn pin_der(der: &[u8]) -> String {
+    use sha2::Digest;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(der)))
+}
+
+/// When the first certificate in `cert_pem` expires, in unix seconds.
+pub fn not_after(cert_pem: &str) -> Result<i64> {
+    let der = first_cert(cert_pem)?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).context("parsing a certificate")?;
+    Ok(cert.validity().not_after.timestamp())
 }
 
 #[cfg(test)]

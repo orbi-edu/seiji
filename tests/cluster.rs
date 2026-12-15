@@ -105,8 +105,8 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
     assert_eq!((a.fake.created.load(Ordering::SeqCst), b.fake.created.load(Ordering::SeqCst)), (1, 1));
 
     let status = nodes.cli(&["cluster", "status"]).unwrap();
-    assert!(status.contains("schema version  5"), "{status}");
-    assert!(status.contains("nodes           2: 2 active, 0 draining"), "{status}");
+    assert!(status.contains("schema version  6"), "{status}");
+    assert!(status.contains("nodes           2: 2 active, 0 draining, 0 pending, 0 removed"), "{status}");
     assert!(status.contains("models          1: 1 ios, 0 android"), "{status}");
     match &nodes.db {
         TestDb::Sqlite(_) => {
@@ -284,6 +284,36 @@ async fn drain_shows_in_nodes_and_refuses_new_leases_on_that_node() {
     assert_eq!(b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap().node, "mac-b");
     let err = nodes.cli(&["cluster", "drain", "mac-z"]).unwrap_err();
     assert!(err.contains(r#"no node "mac-z""#), "{err}");
+}
+
+#[tokio::test]
+async fn a_pending_node_gets_no_lease_until_approved() {
+    let nodes = start_nodes(vec![
+        (node("mac-a", json!({})), FakeDevices::default()),
+        (node("mac-b", json!({})), FakeDevices::default()),
+    ])
+    .await;
+    let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
+    let alice = user(&a.pool.store).await;
+    // As enrollment leaves a node whose join token needs approval.
+    nodes.db.exec("UPDATE nodes SET state = 'pending' WHERE id = 'mac-b'", json!([])).await;
+    let table = nodes.cli(&["cluster", "nodes"]).unwrap();
+    assert!(line(&table, "mac-b").contains(" pending "), "{table}");
+
+    // A pending node is no candidate: the leases that mac-a receives stay on mac-a.
+    let none = BTreeMap::new();
+    for _ in 0..2 {
+        assert_eq!(a.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap().node, "mac-a");
+    }
+    let full = a.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap_err();
+    assert_eq!(full.to_string(), "host is full: 2/2 ios devices in use; try again later");
+    assert_eq!(b.fake.created.load(Ordering::SeqCst), 0, "no device on the pending node");
+    // Nor does it act for a user on another node: mac-a refuses its boot request.
+    let refused = b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap_err();
+    assert!(format!("{refused:#}").contains(r#"node "mac-b" is pending"#), "{refused:#}");
+
+    assert!(nodes.cli(&["cluster", "approve", "mac-b"]).unwrap().starts_with("node mac-b is approved"));
+    assert_eq!(b.pool.acquire(&alice, Platform::Ios, None, &none).await.unwrap().node, "mac-b");
 }
 
 #[tokio::test]
@@ -585,4 +615,43 @@ fn the_cluster_section_is_checked() {
     let mut api = files.clone();
     api["port"] = json!(4781);
     assert!(parse(json!({ "nodeId": "a", "nodeApi": api })).unwrap_err().contains("unknown field"));
+}
+
+#[test]
+fn the_enrollment_section_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let parse = |role: &str, enrollment: Value| {
+        let config = json!({
+            "seats": 1,
+            "capacity": { "ios": 0, "android": 0 },
+            "defaultQuota": QUOTA,
+            "isolation": { "mode": "shared" },
+            "cluster": {
+                "nodeId": "control-a",
+                "role": role,
+                "advertise": ["[fd7a::1]:4781", "control-a.example.internal:4781"],
+                "nodeApi": { "caFile": "ca.pem", "certFile": "node.pem", "keyFile": "node-key.pem" },
+                "enrollment": enrollment
+            }
+        });
+        Config::parse(&config.to_string(), dir.path()).map_err(|e| format!("{e:#}"))
+    };
+    let files = json!({ "caCertFile": "enrollment-ca.pem", "caKeyFile": "enrollment-ca-key.pem" });
+    let config = parse("control", files.clone()).unwrap();
+    assert_eq!(config.enrollment_url().as_deref(), Some("https://[fd7a::1]:4782"));
+    let e = config.node().enrollment.as_ref().unwrap();
+    assert_eq!(e.ca_key_file, dir.path().join("enrollment-ca-key.pem"));
+    assert!(parse("device", files.clone()).unwrap_err().contains("only for a node with cluster.role \"control\""));
+
+    let mut url = files.clone();
+    url["url"] = json!("https://control-a.example.internal:443/");
+    let config = parse("control", url.clone()).unwrap();
+    assert_eq!(config.enrollment_url().as_deref(), Some("https://control-a.example.internal:443"));
+    url["url"] = json!("https://elsewhere.example.com");
+    assert!(parse("control", url.clone()).unwrap_err().contains("certificate names"));
+    url["url"] = json!("http://control-a:4782");
+    assert!(parse("control", url).unwrap_err().contains("must be https://"));
+    let mut listen = files;
+    listen["listen"] = json!("4782");
+    assert!(parse("control", listen).unwrap_err().contains("cluster.enrollment.listen"));
 }
