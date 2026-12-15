@@ -57,6 +57,6 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Test on rqlite
-        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api
+        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join
       - name: Root helpers
         run: cargo build --locked --bin seiji && sudo scripts/ci-linux-root.sh target/debug/seiji

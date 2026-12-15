@@ -167,10 +167,16 @@ fn failed(e: anyhow::Error) -> Refusal {
 /// Its listener is not the node API's: server-only TLS with this node's certificate, then the
 /// root, so that the joining host can check the chain against its pin. It serves only
 /// `POST /node/v1/enroll`. It reads the certificate files again every `refresh`. Returns the
-/// bound address.
+/// bound address. First it records this node's own certificate in `node_certs` (a node that
+/// holds the enrollment CA signed it itself, at `seiji cluster init`), so that `seiji cluster
+/// remove` revokes it like any other.
 pub async fn start(pool: &Arc<Pool>, refresh: Duration, shutdown: CancellationToken) -> Result<Option<SocketAddr>> {
     let node = pool.config.node();
     let (Some(enrollment), Some(api)) = (node.enrollment.clone(), node.node_api.clone()) else { return Ok(None) };
+    let own =
+        std::fs::read_to_string(&api.cert_file).with_context(|| format!("reading {}", api.cert_file.display()))?;
+    let serial = ca::peer_identity(&CertificateDer::from(pem_first(&own)?))?.serial;
+    pool.store.record_cert(&node.node_id, &serial, ca::not_after(&own)?, now()).await?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let identity = ServerIdentity::load(&api.cert_file, &api.key_file, Some(&api.ca_file), provider.clone())?;
     let config = rustls::ServerConfig::builder_with_provider(provider)
@@ -527,8 +533,9 @@ pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
 /// certificate. Writes the new key to `<keyFile>.next` (mode `600`), then `certFile` (mode `644`),
 /// then renames the key over `keyFile`, each step atomic: a crash leaves either the old pair, or
 /// the new certificate with its key in `.next`, which [`finish_key_swap`] puts in place at the
-/// next start. The node API and the enrollment listener take the files at their next read.
-/// Returns the new certificate's expiry.
+/// next start. The node API and the enrollment listener take the files at their next read; the
+/// store's rqlite client reads them again at once (`rqlited` itself reloads its certificate when
+/// the files change). Returns the new certificate's expiry.
 pub async fn renew_now(pool: &Pool) -> Result<i64> {
     let node = pool.config.node();
     let api = node.node_api.as_ref().context("this node has no cluster.nodeApi, so no certificate to renew")?;
@@ -551,6 +558,9 @@ pub async fn renew_now(pool: &Pool) -> Result<i64> {
     write_atomic(&next, &request.key_pem, 0o600)?;
     write_atomic(&api.cert_file, &renewed.cert_pem, 0o644)?;
     std::fs::rename(&next, &api.key_file).with_context(|| format!("replacing {}", api.key_file.display()))?;
+    if let Err(e) = pool.store.reload_identity() {
+        tracing::warn!("the store's client keeps the old certificate until the next start: {e:#}");
+    }
     Ok(renewed.not_after)
 }
 
@@ -730,7 +740,7 @@ fn parse_pin(pin: &str) -> Result<String> {
 }
 
 /// This host's name.
-fn hostname() -> Result<String> {
+pub fn hostname() -> Result<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length; gethostname writes at most that much.
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {

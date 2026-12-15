@@ -26,8 +26,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Drain** | `seiji cluster drain <node>`: the node's state becomes `draining`, its admission refuses new leases, and its leases run to their end; `undrain` makes it `active` again. |
 | **Driver port** | The host TCP port that Seiji gives each lease and passes to Maestro as `--driver-host-port`. |
 | **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart` or `server_shutdown`. |
-| **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the control node. |
-| **Enrollment endpoint** | `POST /node/v1/enroll` on a control node with `cluster.enrollment`: its own listener with server-only TLS, where a joining host trades a join token and a certificate request for its node certificate. |
+| **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the node with `cluster.enrollment`: the cluster's first node, a control node by default. |
+| **Enrollment endpoint** | `POST /node/v1/enroll` on the node with `cluster.enrollment`: its own listener with server-only TLS, where a joining host trades a join token and a certificate request for its node certificate. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
 | **Flow** | A Maestro test in YAML: a config section (`appId: ...`), `---`, then commands; `run_flow` runs one on a lease's device. |
 | **Home node** | The node that runs a lease's device (`leases.node_id`). Every request on the lease runs there; another node that receives one forwards it over the node API, or redirects the tunnel of `seiji forward` to the home node's `publicUrl`. |

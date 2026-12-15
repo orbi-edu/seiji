@@ -641,7 +641,9 @@ fn the_enrollment_section_is_checked() {
     assert_eq!(config.enrollment_url().as_deref(), Some("https://[fd7a::1]:4782"));
     let e = config.node().enrollment.as_ref().unwrap();
     assert_eq!(e.ca_key_file, dir.path().join("enrollment-ca-key.pem"));
-    assert!(parse("device", files.clone()).unwrap_err().contains("only for a node with cluster.role \"control\""));
+    // A cluster may start on a device node, and that node enrolls the others.
+    let config = parse("device", files.clone()).unwrap();
+    assert!(config.node().enrollment.is_some());
 
     let mut url = files.clone();
     url["url"] = json!("https://control-a.example.internal:443/");

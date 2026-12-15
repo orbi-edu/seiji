@@ -20,6 +20,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
 - [The cluster CA and the node API](#the-cluster-ca-and-the-node-api)
 - [Joining a cluster](#joining-a-cluster)
+- [The root commands of a node](#the-root-commands-of-a-node)
 - [Release signing](#release-signing)
 - [The root updater](#the-root-updater)
 - [Known limits](#known-limits)
@@ -69,7 +70,7 @@ flowchart LR
 | Agent → edge | TLS at the proxy. Seiji itself serves plain HTTP. |
 | Edge → daemon | A bearer token on `/mcp`, `POST /v1/apps`, `GET /v1/runs/{run_id}/...`, `GET /v1/me`, `/v1/admin/...` and `/v1/leases/{lease_id}/...`. A missing, unknown or disabled token gets `401`. Every admin endpoint (`/v1/admin/...`) also requires the user's name to be in `adminUsers`; non-admin users get `403`, and the request changes nothing. Admin authority comes only from the operator-controlled config, never from client-supplied flags. No endpoint grants or changes roles or changes global host capacity; [the admin API](#the-admin-api) lists what an admin token can do. `PUT /v1/admin/viewer` changes four viewer settings until the next restart: the gesture pacing cap, whether pages may use WebRTC on the UDP ports that `seiji.json` already sets (it cannot open other ports or add addresses), the viewer trace, and the frame rate of every stream (1–60, as in `seiji.json`). The trace is a daemon-owned file (`<dataDir>/viewer-trace.jsonl`, mode `600`, at most 64 MiB) with every viewer's timings, of every user: no touch coordinates, keys or text, but it does show when each user's viewer was open and active. Seiji logs each change with the admin. `/mcp` checks the `Host` header against `listen.allowedHosts`. `POST /v1/apps` has a body limit of `maxUploadBytes`. The viewer routes (`/view/...`) use a session cookie instead of the token (see [The viewer](#the-viewer)). `GET /healthz` is open. |
 | User → user (in Seiji) | Every lease operation checks that the lease belongs to the caller ("no active lease ... for you"). A build is found by id and owner together ("no uploaded app ..."). A run is found by id and owner together (`no run "r_..." for you`, HTTP `404` on the downloads). |
-| Daemon → root | sudoers allows `seiji` to run only `seiji exec-as *` and `seiji kill-as *`, with `-n` and `env_reset`. The helpers never read the config. They refuse every account that is not a valid tenant account. |
+| Daemon → root | sudoers allows `seiji` to run only `seiji exec-as *` and `seiji kill-as *`, with `-n` and `env_reset`. The helpers never read the config. They refuse every account that is not a valid tenant account. The root commands of a node (`seiji cluster init`, `seiji node join`, `seiji node leave`) are for an admin with sudo; sudoers never grants them to `seiji` ([The root commands of a node](#the-root-commands-of-a-node)). |
 | Daemon → root updater | The updater is a root job of launchd or systemd, not in sudoers. It reads only its root-owned `updater.json` and the signed release. The daemon answers one question on a unix socket, whether it may restart now, which sets only when the updater installs ([The root updater](#the-root-updater)). |
 | Root → tenant | `exec-drop` drops to the tenant account and checks that the drop stuck. The pidfile is written as the tenant account. `kill-as` signals as the tenant account. |
 | Tenant → tenant | `os_user` only: separate OS accounts, homes with mode `700`, separate CoreSimulator device sets (macOS), separate process ownership. This does not cover the shared adb server or the loopback ports of other devices. |
@@ -186,9 +187,13 @@ So a compromise of the daemon account is a compromise of every tenant account an
 | `/Users/<tenant account>` (`/home/<tenant account>` on Linux) | tenant account | `700`, set by `seiji tenant provision` | Other tenant accounts and `seiji` cannot read it. |
 | `~<tenant account>/seiji/leases/<lease id>` | tenant account | private (umask `077` of `exec-drop`) | The lease dir, with the tenant run dirs (`runs/<run id>/`) of runs in progress. Deleted at release. |
 | `<dataDir>/tenants/<user>` | `seiji` | private (umask `077`) | The workspace under `shared`. |
-| `cluster.nodeApi.keyFile` | `seiji` | `600` | The node's private key. Whoever reads it can act as the node on the node API until its certificate is revoked or expires. |
+| `cluster.nodeApi.keyFile` | `seiji` | `600` | The node's private key. Whoever reads it can act as the node on the node API until its certificate is revoked or expires. `cluster init` and `node join` write it into `<config dir>/cluster/`. |
+| `<config dir>/cluster/` (`/usr/local/etc/seiji/cluster`) | `seiji` | `700` | The node's TLS files: `root-ca.pem` and `node.pem` (`644`), `node-key.pem` (`600`), and on the node that enrolls the others `enrollment-ca.pem` (`644`) and `enrollment-ca-key.pem` (`600`). Made by root, given to `seiji` once written: renewal rewrites them. Tenant accounts cannot enter it. |
+| `<config dir>/ca/` (`/usr/local/etc/seiji/ca`) | root | `700` | What `seiji cluster init` keeps of the cluster CA: `root-ca.pem`, `enrollment-ca.pem` and the root CA's key, `root-ca-key.pem` (`600`). Move the key offline. |
 | `root-ca-key.pem` of `seiji cluster ca init` | the operator | `600` | The cluster root's key. Offline: on no node. |
-| `enrollment-ca-key.pem` | `seiji` on the control node | `600` | Signs node certificates. As sensitive as root on a node: see [The cluster CA and the node API](#the-cluster-ca-and-the-node-api). |
+| `enrollment-ca-key.pem` | `seiji` on each node with `cluster.enrollment` | `600` | Signs node certificates. As sensitive as root on a node: see [Which nodes hold the enrollment CA](#which-nodes-hold-the-enrollment-ca). |
+| `<dataDir>/rqlite/` | `seiji` | private (`rqlited`'s own) | The node's copy of the store: every user's token hash, every lease, every node. As sensitive as `seiji.db`. |
+| `/Library/LaunchDaemons/dev.seiji.rqlited.plist`, `/etc/systemd/system/seiji-rqlited.service` | root | `644` | `rqlited` as `seiji`, written by `cluster init` and `node join`, removed by `node leave`. So are the daemon's plist and unit. |
 
 Every `seiji` command except the root helpers sets the umask to `077`. `Runner::new` then opens up only `<dataDir>` and `<dataDir>/run` (`0711`) and `run/pids` (`1733`). The umask does not change files that already exist; step 5 of the [operator checklist](#operator-checklist) checks them.
 
@@ -205,7 +210,8 @@ Builds are copied in through stdin. Under `os_user` the daemon cannot write into
 - Driver ports, emulator console ports, the adb server and open tunnels are TCP ports on the host. Seiji does not authenticate them. Any local process can connect to them.
 - With `viewer.webrtc.enabled`, each viewer page that asks gets one UDP port from `viewer.webrtc.ports`, bound on `viewer.webrtc.bind`. See [WebRTC](#webrtc).
 - With `cluster.nodeApi`, the node API listens on `cluster.nodeApi.listen` (default `0.0.0.0:4781`) with TLS 1.3 and a required client certificate from the cluster CA. Allow the port only from the other nodes' addresses. See [The cluster CA and the node API](#the-cluster-ca-and-the-node-api).
-- With `cluster.enrollment` (a control node only), the enrollment endpoint listens on `cluster.enrollment.listen` (default `0.0.0.0:4782`) with TLS 1.3 and no client certificate. It serves only `POST /node/v1/enroll`, which needs a join token. Allow the port from the networks that new hosts join from. See [Joining a cluster](#joining-a-cluster).
+- With `cluster.enrollment`, the enrollment endpoint listens on `cluster.enrollment.listen` (default `0.0.0.0:4782`) with TLS 1.3 and no client certificate. It serves only `POST /node/v1/enroll`, which needs a join token. Allow the port from the networks that new hosts join from. See [Joining a cluster](#joining-a-cluster).
+- On a node that `seiji cluster init` or `seiji node join` set up, `rqlited` listens on port 4001 (its HTTP API) and 4002 (Raft), on all addresses, with TLS and a required client certificate from the cluster CA on both (`-http-verify-client`, `-node-verify-client`). Allow both only from the other nodes' addresses. `rqlited` does not read the deny list: a removed node's certificate still opens these ports until it expires, unless its `rqlited` was stopped (`seiji node leave`) or the ports are closed to it.
 
 ## Maestro flows
 
@@ -436,7 +442,7 @@ A cluster's nodes talk to each other over the node API (`/node/v1/…`, [cluster
 | Part | Where it lives | What it does |
 |---|---|---|
 | Root CA (`root-ca.pem`, `root-ca-key.pem`) | The certificate on every node (`cluster.nodeApi.caFile`); the key offline, with the operator | The only issuer a node trusts. Path length 1: it signs only CAs that sign node certificates. Valid 10 years. Its key signs a new enrollment CA and nothing else. |
-| Enrollment CA (`enrollment-ca.pem`, `enrollment-ca-key.pem`) | The control node | Signs node certificates. Path length 0: it cannot make another CA. Valid 2 years; it can be replaced without touching the nodes, because they trust the root. |
+| Enrollment CA (`enrollment-ca.pem`, `enrollment-ca-key.pem`) | The node with `cluster.enrollment`: the cluster's first node, a control node by default ([Which nodes hold the enrollment CA](#which-nodes-hold-the-enrollment-ca)) | Signs node certificates. Path length 0: it cannot make another CA. Valid 2 years; it can be replaced without touching the nodes, because they trust the root. |
 | Node certificate (`cluster.nodeApi.certFile`, `keyFile`) | Each node; the key never leaves it | CN and a DNS name are the node id; the other names are the node's hosts. Client and server authentication. Valid 30 days, with a random 128-bit serial. |
 | Deny list (`revoked_certs`) | The replicated store | Serials of revoked node certificates. |
 
@@ -499,6 +505,43 @@ Until it expires, is used up or is revoked, a join token lets whoever holds it j
 
 - **Renewal** runs on the node API, with mutual TLS: `POST /node/v1/renew` with a new certificate request, on a node that holds the enrollment CA. The node id is the one the caller's verified certificate names; the new certificate names it and the hosts of the node's row. The store refuses a renewal for a node that is `removed`, with a certificate on the deny list, or whose hosts another node has, in the same request that records the new serial. `seiji serve` renews when less than 10 days are left, with a new key: it writes the key to `<keyFile>.next` (mode `600`), then the certificate, then renames the key over `keyFile`. A crash in between leaves the old pair or the new certificate with its key in `.next`, and the next start puts the matching key in place (`join::finish_key_swap`), so the node keeps a working pair. A node that holds the enrollment CA signs its own.
 - **Removal** (`seiji cluster remove`): in one store request the node becomes `removed` and every serial in `node_certs` goes on the deny list, so its current and older certificates are refused at their next handshake. With rqlite, the node then leaves the Raft cluster. Removal refuses the last Raft voter, and drains a node that still holds leases instead. A certificate signed outside the enrollment endpoint and renewal (for example by hand with `src/ca.rs`) is not in `node_certs`; revoke its serial with `Store::revoke_cert`. Removal does not cut the node's access to rqlite when rqlite's own TLS does not check the deny list.
+
+### Which nodes hold the enrollment CA
+
+Each node with `cluster.enrollment` holds the enrollment CA's key, in `<config dir>/cluster/enrollment-ca-key.pem`: a file of the daemon account, mode `600`, in a directory of mode `700`. Tenant accounts cannot read it. `seiji cluster init` puts it on the cluster's first node, whatever its role; no other command copies it. A node that joins with `seiji node join` never gets it: it renews through a node that has it.
+
+- **On a control node** (the default plan): the key sits on a host that runs no tenant code.
+- **On a device node** (a cluster that starts on a device node, `cluster init --role device`): the key sits next to tenant accounts and their code: flows, XCTest bundles, apps. Under `os_user` they run as other accounts and cannot read it; under `shared` they run as the daemon account and can. Whoever reads it can add nodes, and a node is trusted with every user. It is a trade-off: a cluster without a control node needs no other host, but its enrollment CA is only as safe as that device node's daemon account. Use `os_user` there, or move the enrollment to a control node: join a control node, give it `cluster.enrollment` with the CA files, and remove them from the device node.
+
+## The root commands of a node
+
+`seiji cluster init`, `seiji node join` and `seiji node leave` set up and undo a node ([cli.md](cli.md#seiji-cluster-init)). They are new root commands, so this section reviews them. Their code is in `src/host.rs`. An admin runs them with sudo; sudoers never grants them to the daemon account, and `seiji` cannot start them. They refuse to run without root.
+
+**What root does, and what it leaves to the daemon account.** Root writes the node's files, installs and removes the services and creates tenant accounts. It does nothing on the store itself and never reads the node's key after it wrote it: what needs the store runs as `seiji`, in a child process of the same binary with the daemon account's uid and gid (and no other group), a cleared environment and `/` as its directory. That covers `seiji user add` (the first admin), `seiji cluster import` (a device host's `seiji.db`), `seiji cluster remove` (`node leave`) and `seiji doctor --cluster`. Their output, the admin's token included, reaches the person who runs the command and nothing else.
+
+**What each command writes, as which owner.**
+
+| Command | Writes | Owner, mode |
+|---|---|---|
+| `cluster init` | `<config dir>/ca/`: the cluster CA of `seiji cluster ca init`, without the enrollment key | root, `700`; keys `600` |
+| `cluster init`, `node join` | `<config dir>/cluster/`: root CA, node certificate, node key; on `init` also the enrollment CA and its key | made as root (`700`), each file created new with its mode and owner `seiji`, then the directory given to `seiji` |
+| `cluster init`, `node join`, `node leave` | `seiji.json`: the `cluster` and `store` sections added (`init`, `join`) or taken out (`leave`), through `.seiji.json.new` and a rename | root, `644` |
+| `cluster init`, `node join` | the `rqlited` service and the daemon's (launchd plists in `/Library/LaunchDaemons`, systemd units in `/etc/systemd/system`; the daemon's comes from `deploy/`) | root, `644`; both run as `seiji` |
+| `node join` (and `init` for its admin) under `os_user` | tenant accounts, as `seiji tenant provision` | see [Root helper invariants](#root-helper-invariants) |
+| `node leave` | deletes `<config dir>/cluster/`, the services, and `<dataDir>/rqlite` unless `--keep-data` | |
+
+**What they read and trust.**
+
+- **`seiji.json`, like `seiji tenant provision`.** They read the existing config to add or take out the two sections, and take `dataDir` and `isolation` from it. Keep it root's, as the install docs do. A `dataDir` from a config the daemon could change reaches only `rqlited`'s data path (it runs as `seiji` anyway) and `node leave`'s deletion of `<dataDir>/rqlite`, which it refuses unless that is a directory the daemon account owns: root deletes nothing the daemon could not delete itself.
+- **The config's directory must be root's alone.** They refuse to write when it is not owned by root or is writable by its group or others, and when `cluster/` or `ca/` exists already. Root creates `cluster/` new in that directory and creates each file new (never through an existing file or symlink), so the daemon account cannot redirect a write of root's. The directory goes to `seiji` only once its files are written.
+- **The join token** comes from stdin or a file of mode `600`, never the command line (`join::read_token`). It goes only to the enrollment endpoint that passes the pin and the control node's id ([Joining a cluster](#joining-a-cluster)), and is not stored on the host.
+- **The control node's answer** decides the node id, role, labels, the Raft join list and the users. Root writes the certificate and root CA it gets (the root's pin is checked), and creates the tenant accounts of the users it names: the names pass the checks of `seiji tenant provision` (`[A-Za-z0-9_-]`, no leading `-`), and an existing account that is not already a tenant is refused. So a compromised control node can make a joining host create hidden, password-less tenant accounts, but not take over a person's account; it can do worse through the node API anyway.
+- **Address discovery** runs `tailscale ip -4` and `tailscale status --json` (the Tailscale CLI of an admin's install, by absolute path) as root, and reads the interface addresses. The result only becomes the node's `advertise`; it must be an address this host can listen on now.
+- **`rqlited`** comes from `--rqlited` (default `/usr/local/bin/rqlited`). The service runs it as `seiji`; install it root-owned.
+
+**What they cannot do.** They never run the daemon or `rqlited` as root, never put a token or a key on a command line or in a service file, and never change sudoers. The node's key is made on the host and never leaves it.
+
+Tests: `tests/join.rs` runs `cluster init`, then `node join` and `node leave`, in one process with fake services and accounts, the real enrollment, a real `rqlited` with this TLS when `SEIJI_TEST_STORE=rqlite`, and the CLI as the daemon account's child: a pending node starts nothing until it is approved, a token on the command line is refused, and a node that left is removed and refused at its next handshake. The tests do not exercise the launchd and systemd services, root-owned files or the drop to the daemon account: check those on a real host.
 
 ## Release signing
 
@@ -586,6 +629,8 @@ Tests: `tests/updater.rs` runs the updater against a release server in the test,
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
 - **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes, but its lease requests are refused from then on. A node certificate is valid 30 days.
 - **A join token is pasted on the new host.** `seiji node join --token -` reads it from stdin; it is never on a command line. Whoever can read that terminal can see it; it is short-lived and single-use by default.
+- **The root commands of a node are not verified on a real host yet.** `cluster init`, `node join` and `node leave` install launchd and systemd services, write root-owned files and run children as `seiji`; the tests fake those parts. Run them on a test Mac and a test Linux host, then `sudo -u seiji seiji doctor --cluster`, before production ([The root commands of a node](#the-root-commands-of-a-node)).
+- **A removed node still reaches rqlite until its certificate expires.** `rqlited` checks the cluster CA, not the deny list. `seiji node leave` stops the node's `rqlited`; on a node that is lost or compromised, close ports 4001 and 4002 to it.
 - **The root updater restarts between two answers.** It asks the daemon before the download and right before the restart; a lease that starts in between ends with `server_shutdown`. Its health check sees `seiji --version` of the file and `/healthz`, not which commit the running daemon reports. See [The root updater](#the-root-updater).
 
 ## Operator checklist

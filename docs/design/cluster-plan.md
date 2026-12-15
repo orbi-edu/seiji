@@ -58,7 +58,7 @@
 | C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
 | C5 | done | | Schema 5: `revoked_certs`. `src/ca.rs` (`init`, `node_request`, `sign_node`, `peer_identity`), `src/node_api.rs` (`start`, `Client`, `Peer`, `/node/v1/ping`), config `cluster.nodeApi` (`listen`, `caFile`, `certFile`, `keyFile`); see [C5 notes](#c5-cluster-ca-and-the-node-api) |
 | C6a | done | | Control-node side of joining: join tokens, the enrollment endpoint on its own server-only TLS listener, renewal on the node API with hot reload, `cluster token\|approve\|remove`, and `join::enroll` for C6b. Schema 6. See [C6a notes](#c6a-join-tokens-enrollment-renewal-approve-remove) |
-| C6b | not started | | The host side: `cluster init`, `node join`, `node leave`, `doctor --cluster`; builds on `join::enroll` |
+| C6b | done | | `src/host.rs`: `cluster init`, `node join`, `node leave`, `doctor --cluster`, host side behind `HostOps` (`SystemOps` = launchd/systemd); store work as `seiji` children of the daemon account; enrollment allowed on any role; the store's rqlite client reloads after a renewal. Not run on a real host yet. See [C6b notes](#c6b-starting-and-joining-a-host) |
 | C7 | done | | `src/routing.rs`: placement (`Pool::acquire`), `home_of`/`on_peer`; node API `POST /node/v1/leases/{id}/boot` and `…/call` (`LeaseOp`, `LeaseTool`, `Answer`); the home node runs the admission; forward `307`; `dial_order`; see [C7 notes](#c7-placement-and-routing) |
 | C8 | not started | | |
 | C9 | not started | | |
@@ -566,6 +566,63 @@ milestone graph, C6 is done when both are.
 - **Tests:** init then join in one process (services and accounts behind a test seam).
 - **Done:** the suite passes, plus the new tests; [security.md](../security.md) reviews the new
   root commands; [cli.md](../cli.md) documents them.
+- **Notes:**
+  - `src/host.rs`: `init(ops, layout, InitArgs)`, `join(ops, layout, JoinArgs)`, `leave(ops, layout,
+    LeaveArgs)`, `doctor_cluster(config, store, wait) -> Vec<Check>`. `Layout` (paths and ports;
+    `Layout::for_config(seiji.json)`: `<config dir>/cluster` for the node's TLS files,
+    `<config dir>/ca` for the CA of `init`, ports 4781/4782/4001/4002) and `RqlitePlan`
+    (`args()`, `store_section()`) are plain data; `HostOps` is the seam: `say`, `discover`,
+    `daemon_owner`, `start_rqlited`, `start_daemon`, `stop(Service)`, `provision`, `as_daemon`.
+    `tests/join.rs` `FakeOps` runs the daemon in-process (`common::start_node`, now `pub`) and a
+    real `rqlited` with `plan.args()` under `SEIJI_TEST_STORE=rqlite`; CI's rqlite pass gained
+    `--test join`.
+  - Privilege split: root never opens the store. `user add` (first admin), `cluster import`
+    (`init --role device` on a host with `seiji.db`), `cluster remove` (`leave`) and `doctor
+    --cluster --wait 120` run as `seiji` children (`SystemOps::as_daemon`: uid/gid of `seiji`, no
+    supplementary groups, env cleared). Root reads only `seiji.json` (as `tenant provision`) and
+    the files it just wrote into `cluster/` while that is still root's; `cluster/` goes to
+    `seiji` after the admission. The config's directory must be root-owned and not g/o-writable.
+  - Decided against the plan's text: `cluster init` does not write `node_certs` itself; the node
+    that holds the enrollment CA records its own certificate at the start of `join::start`
+    (`Store::record_cert`, idempotent), so a K2 container start with CAs from secrets gets it
+    too. Enrollment is no longer limited to `control` nodes (`cluster init --role device` starts
+    a cluster that enrolls on that device node; [security.md](../security.md#which-nodes-hold-the-enrollment-ca)
+    has the trade-off). Leaving goes through the store (`seiji cluster remove` as the daemon), not
+    a new node API route.
+  - rqlited: `-node-id <node id> -fk`, HTTP and Raft bound on `Layout::bind` (`0.0.0.0`) and
+    advertised on the first `advertise` host, node certificate for both HTTP and node-to-node with
+    `-http-verify-client -node-verify-client`, `-join` the admission's `raft_join`,
+    `-raft-non-voter` for a replica, data `<dataDir>/rqlite`. The store URL is
+    `https://<first advertise host>:4001` (a loopback URL would not match the certificate, and
+    `hosts_free` forbids loopback names on two nodes). rqlite ≥ 8.37 reloads its certificates;
+    `Store::reload_identity` rebuilds Seiji's client after `renew_now`, and `serve` runs
+    `finish_key_swap` before the store opens. `deploy/seiji.service` gained
+    `ReadWritePaths=-/usr/local/etc/seiji/cluster` for the renewal. `rqlited` does not check the
+    deny list: a removed node keeps rqlite access until its certificate expires or its `rqlited`
+    stops (documented in security.md's known limits).
+  - `GET /node/v1/ping` gained `time` (serde default 0) for clock skew; `doctor --cluster` also
+    compares `SELECT unixepoch()`; version skew reads `nodes.commit_sha`; certificate expiry reads
+    the node's own file and `Store::cert_expiries()` (newest non-revoked `node_certs` per node).
+  - Not verified on a real host: launchd/systemd install, `bootout`/`bootstrap`, the root-owned
+    files, the uid drop of `as_daemon`, `tailscale ip`/MagicDNS, the WARP interface match
+    (`100.96.0.0/12` on `CloudflareWARP` or a `utun`), the LAN route trick, and the systemd
+    quoting of `ExecStart`/`ReadWritePaths`. Run `sudo seiji cluster init` and `node join` on a test
+    Mac and a test Linux host (I1–I3) before production.
+  - **R4:** the services are `dev.seiji.daemon`/`dev.seiji.rqlited` and `seiji.service`/
+    `seiji-rqlited.service`; the updater restarts only the daemon. A release that needs a newer
+    `rqlited` must say so in `requirements.json` (not checked yet). `doctor --cluster`'s version
+    line is the place to show a rollout's skew.
+  - **K2:** reuse `host::init` with a container `HostOps` (no services: `rqlited` and `seiji serve`
+    are the pod's processes; CA files from secrets instead of `ca::init`). The first-start record
+    of the own certificate already happens in `join::start`. `Layout::bind` and the ports are
+    fields, not flags.
+  - **I1–I4:** install `rqlited` root-owned at `/usr/local/bin/rqlited` (or `--rqlited`), keep
+    `/usr/local/etc/seiji` root-owned `755`, open 4781/4001/4002 between nodes and 4782 on the
+    enrolling node. A join that fails after enrolling prints the `cluster remove` + `node leave`
+    cleanup. `node join` provisions tenants only for the users at join time; a user added later
+    needs `seiji tenant provision` on each node. Cut-over (I4): `cluster init --role device` on
+    today's Mac imports its `seiji.db` (the daemon stops first), or `init --role control` on the
+    control node plus `cluster import` by hand.
 
 ### C7. Placement and routing
 

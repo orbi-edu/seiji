@@ -447,7 +447,7 @@ pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 /// API and the enrollment endpoint (reading the deny list and the certificate files every
 /// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
 /// node's HTTP URL. It stops with `shutdown`.
-async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
+pub async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let mut config = config.clone();

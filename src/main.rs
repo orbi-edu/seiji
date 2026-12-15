@@ -75,13 +75,22 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TenantCmd,
     },
-    /// Boot, inspect and delete a throwaway device as a user, end to end.
+    /// Check this host: boot, inspect and delete a throwaway device as a user, end to end;
+    /// with `--cluster`, the node in its cluster.
     Doctor {
         #[command(flatten)]
         config: ConfigArg,
-        user: String,
+        /// The user whose account boots the device; leave it out with `--cluster` alone.
+        user: Option<String>,
         #[arg(long, value_parser = ["ios", "android"], default_value = "ios")]
         platform: String,
+        /// Check the cluster: quorum, every peer on every address over mutual TLS, certificate
+        /// expiry, clock skew, version skew.
+        #[arg(long)]
+        cluster: bool,
+        /// With `--cluster`: wait up to this many seconds for this node's first heartbeat.
+        #[arg(long, value_name = "SECONDS", default_value_t = 0)]
+        wait: u64,
     },
     /// The cluster: its replicated store.
     Cluster {
@@ -91,6 +100,13 @@ enum Cmd {
         remote: RemoteArg,
         #[command(subcommand)]
         cmd: ClusterCmd,
+    },
+    /// [root] This host as a node of a cluster: join one, or leave it. Run with sudo.
+    Node {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(subcommand)]
+        cmd: NodeCmd,
     },
     /// Client: sign in to a Seiji server (the token is read from stdin and kept in the keychain).
     Login {
@@ -300,6 +316,19 @@ enum TenantCmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
+    /// [root] Start a cluster on this host, its first node: the cluster CA, this node's
+    /// certificate, rqlited as the only voter, the config, the services, and the first admin
+    /// user (its token is shown once). Run with sudo.
+    Init {
+        /// What this node does: `control` runs no devices.
+        #[arg(long, value_parser = ["control", "device"])]
+        role: String,
+        #[command(flatten)]
+        node: NodeFlags,
+        /// The first admin user, added to `adminUsers`; its token is shown once.
+        #[arg(long, default_value = "admin")]
+        admin: String,
+    },
     /// Load a single host's SQLite database into the empty rqlite that `store` names.
     Import {
         /// The SQLite file, `<dataDir>/seiji.db` of the host.
@@ -333,6 +362,63 @@ enum ClusterCmd {
     /// Remove a node: revoke its certificates and take it out of Raft. A node that still holds
     /// leases is drained, and the removal waits until they end.
     Remove { node: String },
+}
+
+/// How `cluster init` and `node join` name and reach the node.
+#[derive(Args)]
+struct NodeFlags {
+    /// The node id; from the host name by default.
+    #[arg(long)]
+    node_id: Option<String>,
+    /// Where to find the node's addresses when no `--advertise` is given.
+    #[arg(long, value_parser = ["auto", "tailscale", "mesh", "lan"], default_value = "auto")]
+    network: String,
+    /// `host:port` that other nodes reach this node's API on; repeat it for more. It wins over
+    /// `--network`.
+    #[arg(long, value_name = "HOST:PORT")]
+    advertise: Vec<String>,
+    /// The node's labels, `name=value`, comma-separated or repeated.
+    #[arg(long, value_name = "NAME=VALUE", value_delimiter = ',', value_parser = parse_label)]
+    labels: Vec<(String, String)>,
+    /// The rqlited binary to install as a service.
+    #[arg(long, value_name = "FILE", default_value = "/usr/local/bin/rqlited")]
+    rqlited: PathBuf,
+}
+
+#[derive(Subcommand)]
+// Parsed once at start: the size of a variant does not matter.
+#[allow(clippy::large_enum_variant)]
+enum NodeCmd {
+    /// [root] Join a cluster with a join token: the command that `seiji cluster token create`
+    /// prints.
+    Join {
+        /// The control node's enrollment URL.
+        url: String,
+        /// The control node's id; its certificate must name it.
+        #[arg(long)]
+        control: String,
+        /// `-` reads the token from stdin, or a file of mode 600. Never the token itself.
+        #[arg(long)]
+        token: String,
+        /// The pin of the cluster's root CA, `sha256:<hex>`.
+        #[arg(long, value_name = "sha256:HEX")]
+        ca: String,
+        #[command(flatten)]
+        node: NodeFlags,
+    },
+    /// [root] Leave the cluster: drain, wait for the leases to end, be removed from the
+    /// cluster, stop and remove the services, delete the node's files.
+    Leave {
+        /// How long to wait for the node's leases to end, in seconds.
+        #[arg(long, value_name = "SECONDS", default_value_t = 600)]
+        timeout: u64,
+        /// After the timeout, end the leases that are left (`server_shutdown`).
+        #[arg(long)]
+        force: bool,
+        /// Keep the node's copy of the store (`<dataDir>/rqlite`).
+        #[arg(long)]
+        keep_data: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -446,10 +532,49 @@ fn main() -> Result<()> {
             runtime()?.block_on(async { usage(&Target::open(&config, &remote).await?, month.as_deref()).await })
         }
         Cmd::Serve(config) => runtime()?.block_on(serve(Config::load(&config.config)?)),
-        Cmd::Doctor { config, user, platform } => {
-            runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
+        Cmd::Doctor { config, user, platform, cluster, wait } => {
+            if user.is_none() && !cluster {
+                bail!("give the user to check, --cluster, or both");
+            }
+            let config = Config::load(&config.config)?;
+            let platform = Platform::parse(&platform)?;
+            runtime()?.block_on(async {
+                init_tracing();
+                if let Some(user) = user {
+                    doctor(config.clone(), &user, platform).await?;
+                }
+                if cluster {
+                    doctor_cluster(&config, Duration::from_secs(wait)).await?;
+                }
+                Ok(())
+            })
         }
         Cmd::Cluster { config, remote, cmd } => runtime()?.block_on(cluster_cmd(&config, &remote, cmd)),
+        Cmd::Node { config, cmd: NodeCmd::Join { url, control, token, ca, node } } => {
+            // The token's refusal on the command line comes first, root or not.
+            let token = seiji::join::read_token(&token)?;
+            seiji::host::require_root("node join")?;
+            let args = seiji::host::JoinArgs {
+                url,
+                control,
+                token,
+                ca_pin: ca,
+                node_id: node.node_id,
+                network: seiji::host::Network::parse(&node.network)?,
+                advertise: node.advertise,
+                labels: node.labels.into_iter().collect(),
+            };
+            let ops = seiji::host::SystemOps { rqlited: node.rqlited };
+            let layout = seiji::host::Layout::for_config(&config.config);
+            runtime()?.block_on(seiji::host::join(&ops, &layout, &args))
+        }
+        Cmd::Node { config, cmd: NodeCmd::Leave { timeout, force, keep_data } } => {
+            seiji::host::require_root("node leave")?;
+            let args = seiji::host::LeaveArgs { timeout: Duration::from_secs(timeout), force, keep_data };
+            let ops = seiji::host::SystemOps { rqlited: PathBuf::new() };
+            let layout = seiji::host::Layout::for_config(&config.config);
+            runtime()?.block_on(seiji::host::leave(&ops, &layout, &args))
+        }
         Cmd::Login { url } => runtime()?.block_on(seiji::client::login(&url)),
         Cmd::Logout => seiji::client::logout(),
         Cmd::Token { cmd: TokenCmd::Print { json } } => seiji::client::token_print(json),
@@ -687,7 +812,34 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
         ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
         ClusterCmd::Ca { cmd: CaCmd::Init { dir } } => ca_init(&dir),
+        ClusterCmd::Init { role, node, admin } => {
+            seiji::host::require_root("cluster init")?;
+            let args = seiji::host::InitArgs {
+                role: if role == "control" { Role::Control } else { Role::Device },
+                node_id: node.node_id,
+                network: seiji::host::Network::parse(&node.network)?,
+                advertise: node.advertise,
+                labels: node.labels.into_iter().collect(),
+                admin,
+            };
+            let ops = seiji::host::SystemOps { rqlited: node.rqlited };
+            seiji::host::init(&ops, &seiji::host::Layout::for_config(&config.config), &args).await
+        }
     }
+}
+
+/// `seiji doctor --cluster`: prints each check; fails when one failed.
+async fn doctor_cluster(config: &Config, wait: Duration) -> Result<()> {
+    let store = Store::open(config).await?;
+    let checks = seiji::host::doctor_cluster(config, &store, wait).await?;
+    for check in &checks {
+        println!("{check}");
+    }
+    let failed = checks.iter().filter(|c| c.level == seiji::host::Level::Fail).count();
+    if failed > 0 {
+        bail!("{failed} cluster check(s) failed");
+    }
+    Ok(())
 }
 
 fn ca_init(dir: &Path) -> Result<()> {
@@ -930,6 +1082,10 @@ async fn serve(config: Config) -> Result<()> {
     if config.ios.is_some() {
         share_prefs_table();
     }
+    // The store's client reads the node's key too: finish a renewal a crash stopped first.
+    if let Some(api) = &config.node().node_api {
+        seiji::join::finish_key_swap(api)?;
+    }
     let pool = build_pool(config).await?;
     pool.recover().await?;
     let shutdown = CancellationToken::new();
@@ -984,7 +1140,6 @@ fn share_prefs_table() {
 
 /// Exercises the real host path for one user without touching their budget.
 async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
-    init_tracing();
     let config = Arc::new(config);
     let store = Store::open(&config).await?;
     let user = store.user_by_name(name).await?.with_context(|| format!("no user {name:?}"))?;

@@ -70,6 +70,10 @@ pub struct Ping {
     pub version: String,
     /// The caller's node id, as the answering node read it from the caller's certificate.
     pub peer: String,
+    /// The answering node's clock, unix seconds, for `seiji doctor --cluster`; 0 from a node
+    /// that does not send it.
+    #[serde(default)]
+    pub time: i64,
 }
 
 /// The body of `POST /node/v1/leases/{id}/boot`: admit lease `id` for the user on this node, as
@@ -199,7 +203,12 @@ fn router(pool: Arc<Pool>) -> Router {
 }
 
 async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer>) -> Json<Ping> {
-    Json(Ping { node: pool.config.node().node_id.clone(), version: env!("CARGO_PKG_VERSION").into(), peer: peer.node })
+    Json(Ping {
+        node: pool.config.node().node_id.clone(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        peer: peer.node,
+        time: crate::store::now(),
+    })
 }
 
 /// Lets only a peer whose node row is `active` or `draining` reach the lease routes: a node that

@@ -94,8 +94,8 @@ pub struct Cluster {
     /// The node API: its listener and this node's TLS files. Without it the node serves no
     /// node API.
     pub node_api: Option<NodeApi>,
-    /// Enrollment: this control node holds the enrollment CA, signs the certificates of joining
-    /// nodes and renews node certificates. Only on a `control` node, with `nodeApi`.
+    /// Enrollment: this node holds the enrollment CA, signs the certificates of joining nodes
+    /// and renews node certificates. Needs `nodeApi`; a node of any role may hold it.
     pub enrollment: Option<Enrollment>,
 }
 
@@ -789,8 +789,8 @@ impl Config {
                 bail!("cluster.nodeApi.listen: {:?} is not host:port", api.listen);
             }
             if let Some(e) = &c.enrollment {
-                if c.role != Role::Control || c.node_api.is_none() {
-                    bail!("cluster.enrollment is only for a node with cluster.role \"control\" and cluster.nodeApi");
+                if c.node_api.is_none() {
+                    bail!("cluster.enrollment needs cluster.nodeApi");
                 }
                 if !e
                     .listen
