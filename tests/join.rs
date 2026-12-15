@@ -218,7 +218,8 @@ async fn a_node_that_needs_approval_waits_as_pending_without_store_access() {
     assert_eq!(e.state, "pending");
     assert!(e.admission.is_none(), "a pending node gets no Raft join list, voter flag or users");
     let c = node_files(dir.path(), root, "mac-c", &e.cert_pem, &e.key_pem);
-    let err = Client::new(&c).unwrap().admission("control-a", &node_api).await.unwrap_err();
+    let ask = join::AdmissionRequest { store_csr_pem: ca::request_for(&e.store_key_pem, "mac-c").unwrap() };
+    let err = Client::new(&c).unwrap().admission("control-a", &node_api, &ask).await.unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("409 Conflict") && text.contains(r#"node \"mac-c\" is pending"#), "{text}");
     let table = nodes.cli(&["cluster", "nodes"]).unwrap();
@@ -228,10 +229,13 @@ async fn a_node_that_needs_approval_waits_as_pending_without_store_access() {
 
     // Approved: the node reads its admission over the node API.
     assert!(nodes.cli(&["cluster", "approve", "mac-c"]).unwrap().starts_with("node mac-c is approved"));
-    let admission = Client::new(&c).unwrap().admission("control-a", &node_api).await.unwrap();
+    let admission = Client::new(&c).unwrap().admission("control-a", &node_api, &ask).await.unwrap();
     assert!(!admission.voter, "the token made a replica");
     assert_eq!(admission.raft_join.is_empty(), matches!(nodes.db, TestDb::Sqlite(_)));
     assert!(admission.users.iter().any(|u| u.name == "alice"));
+    let store_leaf = ca::first_cert(&admission.store_cert_pem).unwrap();
+    assert_eq!(ca::peer_identity(&store_leaf).unwrap().node_id, "mac-c", "a store certificate, with the admission");
+    assert!(!admission.store_ca_pem.is_empty());
     let err = nodes.cli(&["cluster", "approve", "mac-c"]).unwrap_err();
     assert!(err.contains("node mac-c is active, not pending"), "{err}");
 
@@ -418,10 +422,10 @@ impl HostOps for FakeOps {
             .spawn()?;
         let log = dir.path().join("rqlited.log");
         self.rqlited.lock().unwrap().push((child, dir));
-        let mut pem = std::fs::read(&plan.files.cert)?;
-        pem.extend(std::fs::read(&plan.files.key)?);
+        let mut pem = std::fs::read(&plan.files.store_cert)?;
+        pem.extend(std::fs::read(&plan.files.store_key)?);
         let client = reqwest::Client::builder()
-            .tls_certs_only(reqwest::Certificate::from_pem_bundle(&std::fs::read(&plan.files.root)?)?)
+            .tls_certs_only(reqwest::Certificate::from_pem_bundle(&std::fs::read(&plan.files.store_ca)?)?)
             .identity(reqwest::Identity::from_pem(&pem)?)
             .build()?;
         let url = plan.store_section()["url"].as_str().unwrap().to_string();
@@ -437,7 +441,7 @@ impl HostOps for FakeOps {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    async fn start_daemon(&self, config: &Path) -> anyhow::Result<()> {
+    async fn start_daemon(&self, config: &Path, _writable: &[std::path::PathBuf]) -> anyhow::Result<()> {
         self.call("daemon");
         let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config)?)?;
         let stop = CancellationToken::new();
@@ -495,6 +499,17 @@ fn layout(base: &Path, name: &str) -> Layout {
         raft_port: free(),
         poll: Duration::from_millis(100),
         heartbeat_wait: Duration::from_secs(30),
+    }
+}
+
+/// The node API files that `node join` wrote for the node of `layout`.
+fn node_files_of(layout: &Layout) -> NodeApi {
+    let dir = &layout.cluster_dir;
+    NodeApi {
+        listen: String::new(),
+        ca_file: dir.join("root-ca.pem"),
+        cert_file: dir.join("node.pem"),
+        key_file: dir.join("node-key.pem"),
     }
 }
 
@@ -598,6 +613,30 @@ async fn a_cluster_starts_with_init_and_a_host_joins_it_after_approval() {
     assert_eq!(store.node_state("mac-b").await.unwrap().as_deref(), Some("pending"));
     assert!(mac.calls().is_empty(), "a pending node starts nothing: {:?}", mac.calls());
     assert!(!lm.config_file.exists() || !std::fs::read_to_string(&lm.config_file).unwrap().contains("cluster"));
+    // Its node certificate opens no store: rqlited trusts only the store CA, and a pending node
+    // gets no store certificate.
+    let b = node_files_of(&lm);
+    let control_api = Config::load(&lc.config_file).unwrap().node().advertise[0].clone();
+    let csr =
+        ca::request_for(&std::fs::read_to_string(lm.cluster_dir.join("store-key.pem")).unwrap(), "mac-b").unwrap();
+    let renew = RenewRequest { csr_pem: csr };
+    let err = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap_err();
+    assert!(format!("{err:#}").contains(r#"409 Conflict: {"error":"node \"mac-b\" is pending"#), "{err:#}");
+    if on_rqlite() {
+        let control = Config::load(&lc.config_file).unwrap();
+        let mut pem = std::fs::read(&b.cert_file).unwrap();
+        pem.extend(std::fs::read(&b.key_file).unwrap());
+        let with_node_cert = reqwest::Client::builder()
+            .tls_certs_only(
+                reqwest::Certificate::from_pem_bundle(&std::fs::read(control.store.ca_file.unwrap()).unwrap()).unwrap(),
+            )
+            .identity(reqwest::Identity::from_pem(&pem).unwrap())
+            .build()
+            .unwrap();
+        let url = control.store.url.unwrap();
+        let res = with_node_cert.post(format!("{url}/db/execute")).body(r#"[["DELETE FROM users"]]"#).send().await;
+        assert!(res.is_err(), "rqlited took a node certificate: {:?}", res.map(|r| r.status()));
+    }
 
     // Approved: it goes on, and the node runs, beats and takes a lease.
     cli(&lc.config_file, &["cluster", "approve", "mac-b"]).unwrap();
@@ -611,6 +650,10 @@ async fn a_cluster_starts_with_init_and_a_host_joins_it_after_approval() {
     let joined = Config::load(&lm.config_file).unwrap();
     assert_eq!(joined.node().advertise, [format!("localhost:{}", lm.node_api_port)]);
     assert!(joined.node().enrollment.is_none());
+    // Active: it renews its store certificate over the node API.
+    let renewed = Client::new(&b).unwrap().store_cert("control-a", &control_api, &renew).await.unwrap();
+    assert_eq!(ca::peer_identity(&ca::first_cert(&renewed.cert_pem).unwrap()).unwrap().node_id, "mac-b");
+    assert!(renewed.not_after - seiji::store::now() <= ca::STORE_HOURS * 3600);
     if let Some(raft) = store.raft_nodes().await.unwrap() {
         let voters: Vec<&str> = raft.iter().filter(|n| n.voter).map(|n| n.id.as_str()).collect();
         assert_eq!(voters.len(), 2, "rqlited joined as a voter, with the node id: {raft:?}");
@@ -693,6 +736,11 @@ async fn a_host_that_leaves_is_removed_and_its_certificate_stops_working() {
         assert!(Instant::now() < until, "a node that left still gets through");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // And it gets no store certificate any more.
+    let csr = ca::request_for(&ca::node_request("mac-b").unwrap().key_pem, "mac-b").unwrap();
+    let refused =
+        Client::new(&old).unwrap().store_cert("control-a", &control_api, &RenewRequest { csr_pem: csr }).await;
+    assert!(refused.is_err(), "a removed node renewed its store certificate");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

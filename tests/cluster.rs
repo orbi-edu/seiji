@@ -877,7 +877,12 @@ fn the_enrollment_section_is_checked() {
         });
         Config::parse(&config.to_string(), dir.path()).map_err(|e| format!("{e:#}"))
     };
-    let files = json!({ "caCertFile": "enrollment-ca.pem", "caKeyFile": "enrollment-ca-key.pem" });
+    let files = json!({
+        "caCertFile": "enrollment-ca.pem",
+        "caKeyFile": "enrollment-ca-key.pem",
+        "storeCaCertFile": "store-ca.pem",
+        "storeCaKeyFile": "store-ca-key.pem"
+    });
     let config = parse("control", files.clone()).unwrap();
     assert_eq!(config.enrollment_url().as_deref(), Some("https://[fd7a::1]:4782"));
     let e = config.node().enrollment.as_ref().unwrap();

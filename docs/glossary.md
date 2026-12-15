@@ -66,6 +66,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **simctl** | `xcrun simctl`, the Xcode command that creates, boots, captures and deletes iOS simulators. |
 | **Step** | One action of `run_actions` (for example `tap` or `wait_for`), or one Maestro command or test case of a run, recorded with its status, timing, error and files. |
 | **Store** | Where Seiji keeps users, leases, builds and runs: the SQLite file `<dataDir>/seiji.db`, or rqlite with `store.kind` `"rqlite"` ([configuration.md](configuration.md#store)). Both run the same statements; a store request is one `query` or one `execute`. |
+| **Store CA** | The CA of the store's TLS: a root of its own, apart from the cluster root, and the only issuer `rqlited` and the store's client trust ([security.md](security.md#the-store-ca)). Its key sits with the enrollment CA. |
+| **Store certificate** | A node's certificate for `rqlited` and the store's client (`store.certFile`), from the store CA, valid 24 h, signed only for an `active` or `draining` node (and renewed for a `lost` one). |
 | **Streamable HTTP** | The MCP transport over plain HTTP `POST`; Seiji serves it at `/mcp` without sessions, with SSE responses and 15 s keepalive comments. |
 | **Tenant account** | The OS account (macOS or Linux) of a user under `os_user` isolation, named `<isolation.userPrefix><user>` (default `seiji-alice`), member of the fixed group `seiji-tenants`. |
 | **Tern plugin** | `tern-plugin/`: a [Tern](https://tern.sh) panel with a user's budget, devices and runs that opens the viewer beside it; it reads the token with `seiji token print --json` ([tern.md](tern.md)). |

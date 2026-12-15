@@ -22,13 +22,22 @@ pub const ROOT_CERT: &str = "root-ca.pem";
 pub const ROOT_KEY: &str = "root-ca-key.pem";
 /// The enrollment CA's certificate, under the root. It goes into every node's chain.
 pub const ENROLLMENT_CERT: &str = "enrollment-ca.pem";
-/// The enrollment CA's key: it signs node certificates, on the control node.
+/// The enrollment CA's key: it signs node certificates, on the node that enrolls the others.
 pub const ENROLLMENT_KEY: &str = "enrollment-ca-key.pem";
+/// The store CA's certificate: a root of its own, apart from the cluster root, and the only
+/// issuer `rqlited` and the store's client trust (`store.caFile`). So a node certificate opens no
+/// store, and a store certificate opens no node API.
+pub const STORE_CERT: &str = "store-ca.pem";
+/// The store CA's key: it signs store certificates, next to the enrollment CA.
+pub const STORE_KEY: &str = "store-ca-key.pem";
 
 const ROOT_DAYS: i64 = 3650;
 const ENROLLMENT_DAYS: i64 = 730;
 /// How long a node certificate is valid. The node renews it before it expires.
 pub const NODE_DAYS: i64 = 30;
+/// How long a store certificate is valid: a node that is no longer `active` or `draining` loses
+/// the store within this time, since only such a node gets a new one.
+pub const STORE_HOURS: i64 = 24;
 
 /// The files `seiji cluster ca init` wrote.
 #[derive(Debug)]
@@ -37,20 +46,32 @@ pub struct CaFiles {
     pub root_key: PathBuf,
     pub enrollment_cert: PathBuf,
     pub enrollment_key: PathBuf,
+    pub store_cert: PathBuf,
+    pub store_key: PathBuf,
 }
 
-/// Makes a new cluster CA in `dir`: a root (CA, path length 1, 10 years) and an enrollment CA
-/// under it (CA, path length 0, 2 years). Keys get mode `600`, certificates `644`; `dir` is
-/// created with mode `700` when it is missing. Refuses to start when any of the four files
-/// exists, and never overwrites one.
+/// Makes a new cluster CA in `dir`: a root (CA, path length 1, 10 years) with an enrollment CA
+/// under it (node certificates; CA, path length 0, 2 years), and the store CA (store
+/// certificates; its own root, path length 0, 10 years). Keys get mode `600`, certificates
+/// `644`; `dir` is created with mode `700` when it is missing. Refuses to start when any of the
+/// six files exists, and never overwrites one.
 pub fn init(dir: &Path) -> Result<CaFiles> {
     let files = CaFiles {
         root_cert: dir.join(ROOT_CERT),
         root_key: dir.join(ROOT_KEY),
         enrollment_cert: dir.join(ENROLLMENT_CERT),
         enrollment_key: dir.join(ENROLLMENT_KEY),
+        store_cert: dir.join(STORE_CERT),
+        store_key: dir.join(STORE_KEY),
     };
-    let all = [&files.root_cert, &files.root_key, &files.enrollment_cert, &files.enrollment_key];
+    let all = [
+        &files.root_cert,
+        &files.root_key,
+        &files.enrollment_cert,
+        &files.enrollment_key,
+        &files.store_cert,
+        &files.store_key,
+    ];
     if let Some(found) = all.iter().find(|p| p.symlink_metadata().is_ok()) {
         bail!("{} exists; seiji cluster ca init never overwrites a CA", found.display());
     }
@@ -68,11 +89,17 @@ pub fn init(dir: &Path) -> Result<CaFiles> {
     let enrollment_key = KeyPair::generate()?;
     let enrollment = ca_params("Seiji cluster enrollment CA", 0, now, ENROLLMENT_DAYS);
     let enrollment_cert = enrollment.signed_by(&enrollment_key, &Issuer::new(root, &root_key))?;
+    let store_key = KeyPair::generate()?;
+    let mut store = ca_params("Seiji cluster store CA", 0, now, ROOT_DAYS);
+    store.use_authority_key_identifier_extension = false;
+    let store_cert = store.self_signed(&store_key)?;
 
     write_new(&files.root_key, &root_key.serialize_pem(), 0o600)?;
     write_new(&files.root_cert, &root_cert.pem(), 0o644)?;
     write_new(&files.enrollment_key, &enrollment_key.serialize_pem(), 0o600)?;
     write_new(&files.enrollment_cert, &enrollment_cert.pem(), 0o644)?;
+    write_new(&files.store_key, &store_key.serialize_pem(), 0o600)?;
+    write_new(&files.store_cert, &store_cert.pem(), 0o644)?;
     Ok(files)
 }
 
@@ -129,6 +156,15 @@ pub fn node_request(node_id: &str) -> Result<NodeRequest> {
     Ok(NodeRequest { key_pem: key.serialize_pem(), csr_pem: csr.pem()? })
 }
 
+/// A certificate request for `node_id` with the key `key_pem` the node already has: the store
+/// key, which stays the same across store certificates.
+pub fn request_for(key_pem: &str, node_id: &str) -> Result<String> {
+    let key = KeyPair::from_pem(key_pem).context("reading the key")?;
+    let mut params = CertificateParams::new(vec![node_id.to_owned()]).context("the node id as a DNS name")?;
+    params.distinguished_name = common_name(node_id);
+    Ok(params.serialize_request(&key)?.pem()?)
+}
+
 /// A node certificate the enrollment CA signed.
 #[derive(Debug)]
 pub struct NodeCert {
@@ -152,11 +188,35 @@ pub fn sign_node(
     node_id: &str,
     hosts: &[String],
 ) -> Result<NodeCert> {
+    sign_leaf(enrollment_cert_pem, enrollment_key_pem, csr_pem, node_id, hosts, Duration::days(NODE_DAYS))
+}
+
+/// Signs a store certificate for `node_id` with the store CA: as [`sign_node`], for
+/// [`STORE_HOURS`]. `rqlited` and the store's client trust only the store CA, so only a node that
+/// holds a store certificate reaches the store.
+pub fn sign_store(
+    store_cert_pem: &str,
+    store_key_pem: &str,
+    csr_pem: &str,
+    node_id: &str,
+    hosts: &[String],
+) -> Result<NodeCert> {
+    sign_leaf(store_cert_pem, store_key_pem, csr_pem, node_id, hosts, Duration::hours(STORE_HOURS))
+}
+
+fn sign_leaf(
+    issuer_cert_pem: &str,
+    issuer_key_pem: &str,
+    csr_pem: &str,
+    node_id: &str,
+    hosts: &[String],
+    lifetime: Duration,
+) -> Result<NodeCert> {
     if !valid_node_id(node_id) {
         bail!("node id {node_id:?} must be 1-63 chars of [a-z0-9-], not starting with -");
     }
-    let key = KeyPair::from_pem(enrollment_key_pem).context("reading the enrollment CA's key")?;
-    let issuer = Issuer::from_ca_cert_pem(enrollment_cert_pem, key).context("reading the enrollment CA")?;
+    let key = KeyPair::from_pem(issuer_key_pem).context("reading the CA's key")?;
+    let issuer = Issuer::from_ca_cert_pem(issuer_cert_pem, key).context("reading the CA's certificate")?;
     let csr = CertificateSigningRequestParams::from_pem(csr_pem).context("reading the certificate request")?;
 
     let mut params = CertificateParams::default();
@@ -180,14 +240,14 @@ pub fn sign_node(
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
     let now = OffsetDateTime::now_utc();
     params.not_before = now - Duration::minutes(5);
-    params.not_after = now + Duration::days(NODE_DAYS);
+    params.not_after = now + lifetime;
     params.serial_number = Some(random_serial());
     params.use_authority_key_identifier_extension = true;
     let cert = params.signed_by(&csr.public_key, &issuer)?;
 
     let serial = peer_identity(cert.der())?.serial;
     let mut chain_pem = cert.pem();
-    chain_pem.push_str(enrollment_cert_pem.trim_start());
+    chain_pem.push_str(issuer_cert_pem.trim_start());
     if !chain_pem.ends_with('\n') {
         chain_pem.push('\n');
     }
@@ -232,7 +292,7 @@ pub fn peer_identity(cert: &CertificateDer<'_>) -> Result<PeerIdentity> {
 }
 
 /// The first certificate of a PEM text.
-fn first_cert(pem: &str) -> Result<CertificateDer<'static>> {
+pub fn first_cert(pem: &str) -> Result<CertificateDer<'static>> {
     use rustls::pki_types::pem::PemObject;
     let mut certs = CertificateDer::pem_slice_iter(pem.as_bytes());
     certs.next().context("no certificate in the PEM text")?.context("reading a PEM certificate")
@@ -279,7 +339,9 @@ mod tests {
         assert_eq!(mode(&ca), 0o700);
         assert_eq!(mode(&files.root_key), 0o600);
         assert_eq!(mode(&files.enrollment_key), 0o600);
+        assert_eq!(mode(&files.store_key), 0o600);
         assert_eq!(mode(&files.root_cert), 0o644);
+        assert_eq!(mode(&files.store_cert), 0o644);
         let root = read(&files.root_cert);
 
         let err = init(&ca).unwrap_err().to_string();
@@ -317,6 +379,29 @@ mod tests {
         };
         assert_eq!(years(&root), 10);
         assert_eq!(years(&enrollment), 2);
+        // The store CA is a root of its own: no node certificate chains to it.
+        let store_der = der(&files.store_cert);
+        let (_, store) = x509_parser::parse_x509_certificate(&store_der).unwrap();
+        assert_eq!(path_len(&store), Some(0));
+        assert_eq!(store.issuer(), store.subject());
+        assert_ne!(store.subject(), root.subject());
+    }
+
+    #[test]
+    fn store_certificates_last_a_day_and_keep_the_nodes_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = init(dir.path()).unwrap();
+        let key = node_request("mac-a").unwrap().key_pem;
+        let csr = request_for(&key, "mac-a").unwrap();
+        let cert =
+            sign_store(&read(&files.store_cert), &read(&files.store_key), &csr, "mac-a", &["10.0.0.7".into()]).unwrap();
+        let leaf = first_cert(&cert.chain_pem).unwrap();
+        assert_eq!(peer_identity(&leaf).unwrap().node_id, "mac-a");
+        let (_, x) = x509_parser::parse_x509_certificate(&leaf).unwrap();
+        let hours = (x.validity().not_after.timestamp() - x.validity().not_before.timestamp()) / 3600;
+        assert_eq!(hours, STORE_HOURS, "24 h, plus the 5 minutes of clock slack");
+        let public = KeyPair::from_pem(&key).unwrap();
+        assert_eq!(x.public_key().subject_public_key.data.as_ref(), public.public_key_raw());
     }
 
     #[test]

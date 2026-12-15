@@ -86,7 +86,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `store.caFile`, `certFile` and `keyFile` come with an `https://` `store.url` | `store.caFile, certFile and keyFile need an https:// store.url` |
 | `store.certFile` and `store.keyFile` are set together or not at all | `store.certFile and store.keyFile must be set together` |
 
-Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile` or `cluster.enrollment.caKeyFile` becomes absolute (see [`dataDir`](#datadir)).
+Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile`, `cluster.enrollment.caKeyFile`, `cluster.enrollment.storeCaCertFile` or `cluster.enrollment.storeCaKeyFile` becomes absolute (see [`dataDir`](#datadir)).
 
 Seiji does **not** check these at load time:
 
@@ -135,13 +135,13 @@ A relative path is resolved against the directory of the config file, like `data
 "store": {
   "kind": "rqlite",
   "url": "https://100.101.102.103:4001",
-  "caFile": "/usr/local/etc/seiji/cluster/root-ca.pem",
-  "certFile": "/usr/local/etc/seiji/cluster/node.pem",
-  "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+  "caFile": "/usr/local/etc/seiji/cluster/store-ca.pem",
+  "certFile": "/usr/local/etc/seiji/cluster/store.pem",
+  "keyFile": "/usr/local/etc/seiji/cluster/store-key.pem"
 }
 ```
 
-[`seiji cluster init`](cli.md#seiji-cluster-init) and [`seiji node join`](cli.md#seiji-node-join-and-seiji-node-leave) write this section for the node's own `rqlited`: `https://<first advertise host>:4001`, which the node's certificate names, with the node's certificate as the client certificate (`rqlited` runs with `-http-verify-client`). After a renewal of that certificate the client reads `certFile` and `keyFile` again at once; `rqlited` 10.10 reloads its own copy when the files change.
+[`seiji cluster init`](cli.md#seiji-cluster-init) and [`seiji node join`](cli.md#seiji-node-join-and-seiji-node-leave) write this section for the node's own `rqlited`: `https://<first advertise host>:4001`, which the store certificate names, with the [store CA](security.md#the-store-ca) as `caFile` and the node's store certificate (24 h, only for an `active` or `draining` node) as the client certificate (`rqlited` runs with `-http-verify-client` and trusts only the store CA). `seiji serve` renews the store certificate every hour once less than 12 hours are left, also at start before it opens the store, and the client reads `certFile` again at once; `rqlited` 10.10 reloads its own copy when the file changes. `keyFile` stays the same. To renew, a node that does not hold the store CA asks the nodes in `enrollers.json` beside `certFile` (written by `node join`, updated at each renewal).
 
 ## `seats`
 
@@ -416,6 +416,8 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 | `cluster.enrollment.listen` | `host:port` | `"0.0.0.0:4782"` | Where the enrollment endpoint listens: HTTPS with this node's certificate (`nodeApi.certFile`) and the root CA after it, and no client certificate. Its own listener, not the node API's. Allow the port from the networks new hosts join from. |
 | `cluster.enrollment.caCertFile` | path | required in `enrollment` | The enrollment CA's certificate (`enrollment-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)). Read at each signing, so a replaced file takes effect without a restart. |
 | `cluster.enrollment.caKeyFile` | path | required in `enrollment` | The enrollment CA's private key (`enrollment-ca-key.pem`). Readable only by the daemon account: whoever reads it can add nodes. |
+| `cluster.enrollment.storeCaCertFile` | path | required in `enrollment` | The store CA's certificate (`store-ca.pem` of [`seiji cluster ca init`](cli.md#seiji-cluster-ca-init)), sent with each store certificate. Read at each signing. |
+| `cluster.enrollment.storeCaKeyFile` | path | required in `enrollment` | The store CA's private key (`store-ca-key.pem`): it signs the store certificates of `active` and `draining` nodes. Readable only by the daemon account: whoever reads it can reach the store. |
 | `cluster.enrollment.url` | string | `https://<first advertise host>:<listen port>` | The enrollment URL that join commands name. Its host must be one of this node's certificate names: `cluster.nodeId` or a host of `cluster.advertise`. Set it when hosts reach the endpoint through another port, for example a Kubernetes Service. |
 
 ```json
@@ -434,7 +436,7 @@ This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optio
 }
 ```
 
-A node writes its own certificate and key: every hour `seiji serve` reads the expiry of `nodeApi.certFile`, and when less than 10 days are left it makes a new key and gets a new certificate (from itself with `cluster.enrollment`, else from an active node that holds the enrollment CA, over the node API). It writes the key to `<keyFile>.next` (mode `600`), then `certFile` (mode `644`), each through a new file and a rename in the same directory, then renames the key over `keyFile`; the daemon account must be able to write that directory. When a crash stops it in between, the next start puts the key that matches `certFile` in place, before the store opens. The node API and the enrollment endpoint take the new files within 5 s, without a restart; a `store` section that names the same files reads them again right after the renewal, and `rqlited` reloads its own. [`seiji cluster init`](cli.md#seiji-cluster-init) and [`seiji node join`](cli.md#seiji-node-join-and-seiji-node-leave) write the first files into `<config dir>/cluster/` (`root-ca.pem`, `node.pem`, `node-key.pem`, and the enrollment CA on the first node), a directory the daemon account owns; on Linux, `deploy/seiji.service` lets the daemon write `/usr/local/etc/seiji/cluster`.
+A node writes its own certificate and key: every hour `seiji serve` reads the expiry of `nodeApi.certFile`, and when less than 10 days are left it makes a new key and gets a new certificate (from itself with `cluster.enrollment`, else from an active node that holds the enrollment CA, over the node API). It writes the key to `<keyFile>.next` (mode `600`), then `certFile` (mode `644`), each through a new file and a rename in the same directory, then renames the key over `keyFile`; the daemon account must be able to write that directory. When a crash stops it in between, the next start puts the key that matches `certFile` in place. The node API and the enrollment endpoint take the new files within 5 s, without a restart. [`seiji cluster init`](cli.md#seiji-cluster-init) and [`seiji node join`](cli.md#seiji-node-join-and-seiji-node-leave) write the first files into `<config dir>/cluster/` (`root-ca.pem`, `node.pem`, `node-key.pem`, the store's files, and the enrollment and store CAs on the first node), a directory the daemon account owns; on Linux, the unit they install lets the daemon write it and `dataDir`.
 
 ```json
 "cluster": {
@@ -449,7 +451,9 @@ A node writes its own certificate and key: every hour `seiji serve` reads the ex
   "enrollment": {
     "listen": "0.0.0.0:4782",
     "caCertFile": "/usr/local/etc/seiji/cluster/enrollment-ca.pem",
-    "caKeyFile": "/usr/local/etc/seiji/cluster/enrollment-ca-key.pem"
+    "caKeyFile": "/usr/local/etc/seiji/cluster/enrollment-ca-key.pem",
+    "storeCaCertFile": "/usr/local/etc/seiji/cluster/store-ca.pem",
+    "storeCaKeyFile": "/usr/local/etc/seiji/cluster/store-ca-key.pem"
   }
 }
 ```

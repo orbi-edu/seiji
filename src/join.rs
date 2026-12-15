@@ -35,8 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::admin::ModelEntry;
 use crate::ca;
-use crate::cluster::{ACTIVE, DRAINING, HostFacts, PENDING, REMOVED};
-use crate::config::{NodeApi, Role, address_host, valid_address, valid_node_id};
+use crate::cluster::{ACTIVE, DRAINING, HostFacts, LOST, PENDING, REMOVED};
+use crate::config::{Config, NodeApi, Role, StoreKind, address_host, valid_address, valid_node_id};
 use crate::node_api::{self, HEADER, Peer, ServerIdentity, VERSION};
 use crate::pool::Pool;
 use crate::store::{Enroll, Store, failed_check, now};
@@ -68,11 +68,15 @@ pub struct EnrollRequest {
     /// `host:port` addresses other nodes reach the new node's node API on, in order. The
     /// certificate names their hosts.
     pub advertise: Vec<String>,
+    /// The certificate request of the host's store key. Signed only for a node that joins
+    /// `active`; a pending node sends it again with its admission request.
+    #[serde(default)]
+    pub store_csr_pem: String,
 }
 
 /// The answer to an enrollment: what the host needs to write its files and config. A `pending`
-/// node gets no `voter`, `raft_join` or `users`: they let it join the store, so it reads them
-/// from `GET /node/v1/admission` ([`Admission`]) once an admin approved it.
+/// node gets no `voter`, `raft_join`, `users` or store certificate: they let it join the store,
+/// so it asks for them at `POST /node/v1/admission` ([`Admission`]) once an admin approved it.
 #[derive(Serialize, Deserialize)]
 pub struct Enrollment {
     pub node_id: String,
@@ -97,9 +101,12 @@ pub struct Enrollment {
     /// the host and is never sent.
     #[serde(skip)]
     pub key_pem: String,
+    /// The host's store key, for its store certificates. Like `key_pem`, never sent.
+    #[serde(skip)]
+    pub store_key_pem: String,
 }
 
-/// What an approved node needs to join the store: `GET /node/v1/admission`, and part of an
+/// What an approved node needs to join the store: `POST /node/v1/admission`, and part of an
 /// enrollment that needs no approval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Admission {
@@ -110,6 +117,21 @@ pub struct Admission {
     pub raft_join: Vec<String>,
     /// The users, for the tenant accounts the host provisions.
     pub users: Vec<TenantUser>,
+    /// The node's store certificate (`store.certFile`, `rqlited`'s), then the store CA's; valid
+    /// [`ca::STORE_HOURS`]. Empty when the request had no store key.
+    #[serde(default)]
+    pub store_cert_pem: String,
+    /// The store CA (`store.caFile`): the only issuer `rqlited` trusts.
+    #[serde(default)]
+    pub store_ca_pem: String,
+}
+
+/// The body of `POST /node/v1/admission`.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionRequest {
+    /// The certificate request of the node's store key.
+    pub store_csr_pem: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -383,6 +405,11 @@ async fn enroll_node(pool: &Pool, body: &[u8]) -> Result<Enrollment, Refusal> {
     let state = if joined.approval_required { PENDING } else { ACTIVE };
     tracing::info!(node = %req.node_id, serial = %cert.serial, state, "enrolled a node");
     admission.voter = joined.voter;
+    // Only an active node reaches the store: a pending one gets its store certificate with its
+    // admission, after an admin approved it.
+    if !joined.approval_required {
+        with_store_cert(pool, &mut admission, &req.node_id, &req.store_csr_pem, &req.advertise)?;
+    }
     Ok(Enrollment {
         node_id: req.node_id,
         role: joined.role,
@@ -395,7 +422,46 @@ async fn enroll_node(pool: &Pool, body: &[u8]) -> Result<Enrollment, Refusal> {
         models,
         admission: (!joined.approval_required).then_some(admission),
         key_pem: String::new(),
+        store_key_pem: String::new(),
     })
+}
+
+/// Signs a store certificate for `node_id`, for the key of `csr_pem`, naming the hosts of
+/// `advertise`, with the store CA of `cluster.enrollment` (read at each call). Returns it with
+/// the store CA's certificate. A request that cannot be signed is the caller's fault (`400`).
+fn sign_store_cert(
+    pool: &Pool,
+    node_id: &str,
+    csr_pem: &str,
+    advertise: &[String],
+) -> Result<(ca::NodeCert, String), Refusal> {
+    let enrollment = pool.config.node().enrollment.as_ref();
+    let enrollment =
+        enrollment.ok_or_else(|| refuse(StatusCode::NOT_FOUND, "this node does not sign store certificates"))?;
+    let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+    let ca_pem = read(&enrollment.store_ca_cert_file).map_err(failed)?;
+    let key = read(&enrollment.store_ca_key_file).map_err(failed)?;
+    let hosts: Vec<String> = advertise.iter().filter_map(|a| address_host(a)).map(str::to_string).collect();
+    let cert = ca::sign_store(&ca_pem, &key, csr_pem, node_id, &hosts)
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("cannot sign the store certificate request: {e:#}")))?;
+    Ok((cert, ca_pem))
+}
+
+/// Puts a store certificate for `csr_pem` into `admission`; nothing when `csr_pem` is empty.
+fn with_store_cert(
+    pool: &Pool,
+    admission: &mut Admission,
+    node_id: &str,
+    csr_pem: &str,
+    advertise: &[String],
+) -> Result<(), Refusal> {
+    if !csr_pem.is_empty() {
+        let (cert, ca_pem) = sign_store_cert(pool, node_id, csr_pem, advertise)?;
+        tracing::info!(node = %node_id, serial = %cert.serial, "issued a store certificate");
+        admission.store_cert_pem = cert.chain_pem;
+        admission.store_ca_pem = ca_pem;
+    }
+    Ok(())
 }
 
 /// The Raft join list and the users, for a node that may join the store as `voter` or not.
@@ -407,28 +473,73 @@ async fn admission_for(store: &Store, voter: bool) -> Result<Admission, Refusal>
     }
     let users = store.users().await.map_err(failed)?;
     let users = users.into_iter().map(|u| TenantUser { name: u.name, os_user: u.os_user }).collect();
-    Ok(Admission { voter, raft_join, users })
+    Ok(Admission { voter, raft_join, users, store_cert_pem: String::new(), store_ca_pem: String::new() })
 }
 
-/// `GET /node/v1/admission` on the node API: for the calling node, once it is `active` (or
-/// `draining`), its voter flag, the Raft join list and the users. A `pending` node gets `409`
-/// until an admin approves it; any other gets `403`. A node that never enrolled with a join token
+/// The state of the calling node, when it may reach the store: `active` or `draining`, and with
+/// `lost` also `lost` (a node that comes back needs the store to rejoin). A `pending` node gets
+/// `409` until an admin approves it; any other gets `403`. Read at each call, so an approval or a
+/// removal counts at once. Also the voter flag; a node that never enrolled with a join token
 /// counts as a read-only replica.
-pub(crate) async fn admission(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer>) -> Response {
-    let admitted = async {
-        match pool.store.node_admission(&peer.node).await.map_err(failed)? {
-            Some((state, voter)) if state == ACTIVE || state == DRAINING => {
-                admission_for(&pool.store, voter.unwrap_or(false)).await
-            }
-            Some((state, _)) if state == PENDING => Err(refuse(
-                StatusCode::CONFLICT,
-                format!("node {:?} is pending: an admin must run `seiji cluster approve {}`", peer.node, peer.node),
-            )),
-            Some((state, _)) => Err(refuse(StatusCode::FORBIDDEN, format!("node {:?} is {state}", peer.node))),
-            None => Err(refuse(StatusCode::FORBIDDEN, format!("node {:?} is not in the cluster", peer.node))),
+async fn store_admitted(pool: &Pool, node: &str, lost: bool) -> Result<bool, Refusal> {
+    match pool.store.node_admission(node).await.map_err(failed)? {
+        Some((state, voter)) if state == ACTIVE || state == DRAINING || (lost && state == LOST) => {
+            Ok(voter.unwrap_or(false))
         }
+        Some((state, _)) if state == PENDING => Err(refuse(
+            StatusCode::CONFLICT,
+            format!("node {node:?} is pending: an admin must run `seiji cluster approve {node}`"),
+        )),
+        Some((state, _)) => Err(refuse(StatusCode::FORBIDDEN, format!("node {node:?} is {state}"))),
+        None => Err(refuse(StatusCode::FORBIDDEN, format!("node {node:?} is not in the cluster"))),
+    }
+}
+
+/// The advertise addresses of node `node`'s row.
+async fn advertise_of(pool: &Pool, node: &str) -> Result<Vec<String>, Refusal> {
+    let nodes = pool.store.nodes().await.map_err(failed)?;
+    let row = nodes.into_iter().find(|n| n.id == node);
+    Ok(row.ok_or_else(|| refuse(StatusCode::FORBIDDEN, format!("node {node:?} is not enrolled")))?.advertise)
+}
+
+/// `POST /node/v1/admission` on the node API: for the calling node, once it is `active` (or
+/// `draining`, [`store_admitted`]), its voter flag, the Raft join list, the users and a store
+/// certificate for the key of the request.
+pub(crate) async fn admission(
+    State(pool): State<Arc<Pool>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    body: axum::body::Bytes,
+) -> Response {
+    let admitted = async {
+        let req: AdmissionRequest =
+            serde_json::from_slice(&body).map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+        let voter = store_admitted(&pool, &peer.node, false).await?;
+        let mut admission = admission_for(&pool.store, voter).await?;
+        let advertise = advertise_of(&pool, &peer.node).await?;
+        with_store_cert(&pool, &mut admission, &peer.node, &req.store_csr_pem, &advertise)?;
+        Ok(admission)
     };
     answer(admitted.await)
+}
+
+/// `POST /node/v1/store-cert` on the node API: a new store certificate for the calling node,
+/// only while it is `active` or `draining`, so a node that is removed or pending again loses the
+/// store within [`ca::STORE_HOURS`]. The names are the node id and the hosts of its row.
+pub(crate) async fn store_cert(
+    State(pool): State<Arc<Pool>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    body: axum::body::Bytes,
+) -> Response {
+    let issued = async {
+        let req: RenewRequest =
+            serde_json::from_slice(&body).map_err(|e| refuse(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))?;
+        store_admitted(&pool, &peer.node, true).await?;
+        let advertise = advertise_of(&pool, &peer.node).await?;
+        let (cert, _) = sign_store_cert(&pool, &peer.node, &req.csr_pem, &advertise)?;
+        tracing::info!(node = %peer.node, serial = %cert.serial, "renewed a store certificate");
+        Ok(Renewed { cert_pem: cert.chain_pem, not_after: cert.not_after })
+    };
+    answer(issued.await)
 }
 
 /// Signs a node certificate with the enrollment CA, whose files are read at each call, so a
@@ -498,10 +609,16 @@ async fn issue_renewal(
     Ok(Renewed { cert_pem: cert.chain_pem, not_after: cert.not_after })
 }
 
-// ---- every node: renewing its own certificate ----
+// ---- every node: renewing its own certificates ----
 
-/// Renews this node's certificate when less than [`RENEW_BEFORE`] is left, checking at start
-/// and every [`RENEW_CHECK`], until `shutdown`. Without `cluster.nodeApi` it does nothing.
+/// A store certificate is renewed when less than this is left: 12 of its 24 hours.
+pub const STORE_RENEW_BEFORE: Duration = Duration::from_secs(12 * 3600);
+/// Beside `store.certFile`: the nodes that sign store certificates, as this node last saw them.
+pub const ENROLLERS: &str = "enrollers.json";
+
+/// Renews this node's certificate when less than [`RENEW_BEFORE`] is left, and its store
+/// certificate when less than [`STORE_RENEW_BEFORE`] is left, checking at start and every
+/// [`RENEW_CHECK`], until `shutdown`. Without `cluster.nodeApi` it does nothing.
 pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
     let Some(api) = pool.config.node().node_api.clone() else { return };
     let pool = pool.clone();
@@ -524,8 +641,102 @@ pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
                 },
                 Err(e) => tracing::warn!("reading this node's certificate: {e:#}"),
             }
+            let signers = enrolling_peers(&pool).await.ok();
+            match renew_store_if_due(&pool.config, signers).await {
+                Ok(Some(not_after)) => {
+                    tracing::info!(not_after, "renewed this node's store certificate");
+                    if let Err(e) = pool.store.reload_identity() {
+                        tracing::warn!("the store's client keeps the old store certificate: {e:#}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("renewing this node's store certificate: {e:#}; trying again in an hour"),
+            }
         }
     });
+}
+
+/// The active nodes other than this one that sign certificates (`capabilities.enrollment`).
+async fn enrolling_peers(pool: &Pool) -> Result<Vec<EnrollPeer>> {
+    let me = &pool.config.node().node_id;
+    let nodes = pool.store.nodes().await?;
+    Ok(nodes
+        .into_iter()
+        .filter(|n| n.id != *me && n.state == ACTIVE && n.capabilities.enrollment)
+        .map(|n| EnrollPeer { id: n.id, role: n.capabilities.role, advertise: n.advertise })
+        .collect())
+}
+
+/// Renews this node's store certificate (`store.certFile`, for the key `store.keyFile`, which
+/// stays) when less than [`STORE_RENEW_BEFORE`] is left; `None` when it did not, or when the
+/// node has no store certificate. A node that holds the store CA signs its own; any other asks
+/// `signers` over the node API, which answer only while it is `active` or `draining`. Without
+/// `signers` (at start, before the store opens, when the certificate may have expired) it reads
+/// them from [`ENROLLERS`]; with them it writes that file. The certificate is replaced through a
+/// new file and a rename; `rqlited` reloads it, and the caller reloads the store's client.
+pub async fn renew_store_if_due(config: &Config, signers: Option<Vec<EnrollPeer>>) -> Result<Option<i64>> {
+    let node = config.node();
+    let (Some(api), StoreKind::Rqlite, Some(cert_file), Some(key_file)) =
+        (node.node_api.as_ref(), config.store.kind, &config.store.cert_file, &config.store.key_file)
+    else {
+        return Ok(None);
+    };
+    let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
+    if read(cert_file)
+        .and_then(|pem| ca::not_after(&pem))
+        .is_ok_and(|t| t - now() >= STORE_RENEW_BEFORE.as_secs() as i64)
+    {
+        return Ok(None);
+    }
+    let csr_pem = ca::request_for(&read(key_file)?, &node.node_id)?;
+    let enrollers = cert_file.with_file_name(ENROLLERS);
+    let renewed = if let Some(e) = &node.enrollment {
+        let hosts: Vec<String> = node.advertise.iter().filter_map(|a| address_host(a)).map(str::to_string).collect();
+        let cert = ca::sign_store(
+            &read(&e.store_ca_cert_file)?,
+            &read(&e.store_ca_key_file)?,
+            &csr_pem,
+            &node.node_id,
+            &hosts,
+        )?;
+        Renewed { cert_pem: cert.chain_pem, not_after: cert.not_after }
+    } else {
+        let from_store = signers.is_some();
+        let signers = match signers {
+            Some(s) => s,
+            None => {
+                serde_json::from_str(&read(&enrollers)?).with_context(|| format!("reading {}", enrollers.display()))?
+            }
+        };
+        let client = node_api::Client::new(api)?;
+        let request = RenewRequest { csr_pem };
+        let mut errors = Vec::new();
+        let mut renewed = None;
+        'peers: for peer in &signers {
+            for addr in &peer.advertise {
+                match client.store_cert(&peer.id, addr, &request).await {
+                    Ok(r) => {
+                        renewed = Some(r);
+                        break 'peers;
+                    }
+                    Err(e) => errors.push(format!("{e:#}")),
+                }
+            }
+        }
+        let renewed = renewed.with_context(|| {
+            if errors.is_empty() { "no node signs store certificates".to_string() } else { errors.join("; ") }
+        })?;
+        if from_store && !signers.is_empty() {
+            write_atomic(&enrollers, &serde_json::to_string(&signers)?, 0o644)?;
+        }
+        renewed
+    };
+    let leaf = CertificateDer::from(pem_first(&renewed.cert_pem)?);
+    if ca::peer_identity(&leaf)?.node_id != node.node_id {
+        bail!("the store certificate names another node");
+    }
+    write_atomic(cert_file, &renewed.cert_pem, 0o644)?;
+    Ok(Some(renewed.not_after))
 }
 
 /// Renews this node's certificate now, with a new key: a node that holds the enrollment CA signs
@@ -533,9 +744,9 @@ pub fn start_renewal(pool: &Arc<Pool>, shutdown: CancellationToken) {
 /// certificate. Writes the new key to `<keyFile>.next` (mode `600`), then `certFile` (mode `644`),
 /// then renames the key over `keyFile`, each step atomic: a crash leaves either the old pair, or
 /// the new certificate with its key in `.next`, which [`finish_key_swap`] puts in place at the
-/// next start. The node API and the enrollment listener take the files at their next read; the
-/// store's rqlite client reads them again at once (`rqlited` itself reloads its certificate when
-/// the files change). Returns the new certificate's expiry.
+/// next start. The node API and the enrollment listener take the files at their next read.
+/// (The store uses the store certificate instead: [`renew_store_if_due`].) Returns the new
+/// certificate's expiry.
 pub async fn renew_now(pool: &Pool) -> Result<i64> {
     let node = pool.config.node();
     let api = node.node_api.as_ref().context("this node has no cluster.nodeApi, so no certificate to renew")?;
@@ -558,9 +769,6 @@ pub async fn renew_now(pool: &Pool) -> Result<i64> {
     write_atomic(&next, &request.key_pem, 0o600)?;
     write_atomic(&api.cert_file, &renewed.cert_pem, 0o644)?;
     std::fs::rename(&next, &api.key_file).with_context(|| format!("replacing {}", api.key_file.display()))?;
-    if let Err(e) = pool.store.reload_identity() {
-        tracing::warn!("the store's client keeps the old certificate until the next start: {e:#}");
-    }
     Ok(renewed.not_after)
 }
 
@@ -636,21 +844,38 @@ fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<()> {
 }
 
 /// The join token for `seiji node join --token <arg>`: `-` reads it from stdin (on a terminal,
-/// a prompt without echo); any other value is a file that only its owner may read or write. A
-/// token itself as the argument is refused: a command line is visible to every account of the
-/// host.
+/// a prompt without echo); any other value is a regular file (not a symlink) that only its owner
+/// may read or write, owned by root, by this account or by the account that ran sudo
+/// (`SUDO_UID`), read from the handle it was checked on. A token itself as the argument is
+/// refused: a command line is visible to every account of the host.
 pub fn read_token(arg: &str) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
     if arg == "-" {
         return crate::client::read_token();
     }
     if arg.starts_with(crate::store::JOIN_TOKEN_PREFIX) {
         bail!("never put a join token on the command line: give --token - and paste it, or a file of mode 600");
     }
-    let meta = std::fs::metadata(arg).with_context(|| format!("reading the join token file {arg}"))?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        bail!("the join token file {arg} has mode {:o}; make it 600", meta.permissions().mode() & 0o777);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(arg)
+        .with_context(|| format!("opening the join token file {arg} (a symlink is refused)"))?;
+    let meta = file.metadata().with_context(|| format!("reading the join token file {arg}"))?;
+    if !meta.is_file() {
+        bail!("the join token file {arg} is not a regular file");
     }
-    let token = std::fs::read_to_string(arg).with_context(|| format!("reading the join token file {arg}"))?;
+    let me = unsafe { libc::geteuid() };
+    let sudo = std::env::var("SUDO_UID").ok().and_then(|u| u.parse::<u32>().ok());
+    if meta.uid() != 0 && meta.uid() != me && Some(meta.uid()) != sudo {
+        bail!("the join token file {arg} belongs to uid {}: it must be root's or yours", meta.uid());
+    }
+    if meta.mode() & 0o077 != 0 {
+        bail!("the join token file {arg} has mode {:o}; make it 600", meta.mode() & 0o777);
+    }
+    let mut token = String::new();
+    file.take(64 * 1024).read_to_string(&mut token).with_context(|| format!("reading the join token file {arg}"))?;
     let token = token.trim();
     if token.is_empty() {
         bail!("the join token file {arg} is empty");
@@ -690,12 +915,15 @@ pub async fn enroll(
         bail!("the enrollment URL must start with https://");
     }
     let request = ca::node_request(&node_id)?;
+    // The store key: its certificate comes only with the node's admission.
+    let store = ca::node_request(&node_id)?;
     let body = EnrollRequest {
         token: token.to_string(),
         node_id: node_id.clone(),
         csr_pem: request.csr_pem,
         host: host.clone(),
         advertise: advertise.to_vec(),
+        store_csr_pem: store.csr_pem,
     };
     let res = pinned_client(&pin, control)?
         .post(format!("{url}/node/v1/enroll"))
@@ -727,6 +955,7 @@ pub async fn enroll(
         bail!("{url} answered with a certificate for another node");
     }
     enrollment.key_pem = request.key_pem;
+    enrollment.store_key_pem = store.key_pem;
     Ok(enrollment)
 }
 
@@ -879,5 +1108,16 @@ mod tests {
         assert!(err.contains("has mode 644; make it 600"), "{err}");
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_token(file.to_str().unwrap()).unwrap(), "sjn_0123456789ab_secret");
+
+        // Not through a symlink, and only a regular file.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let err = format!("{:#}", read_token(link.to_str().unwrap()).unwrap_err());
+        assert!(err.contains("a symlink is refused"), "{err}");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = format!("{:#}", read_token(sub.to_str().unwrap()).unwrap_err());
+        assert!(err.contains("not a regular file"), "{err}");
     }
 }

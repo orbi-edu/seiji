@@ -853,9 +853,12 @@ fn ca_init(dir: &Path) -> Result<()> {
     println!("root CA key    {}", files.root_key.display());
     println!("enrollment CA  {}", files.enrollment_cert.display());
     println!("enrollment key {}", files.enrollment_key.display());
+    println!("store CA       {}", files.store_cert.display());
+    println!("store CA key   {}", files.store_key.display());
     println!();
     println!("Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.");
     println!("Every node trusts {}; the enrollment CA signs node certificates.", files.root_cert.display());
+    println!("rqlited trusts only {}: it signs the store certificates of admitted nodes.", files.store_cert.display());
     Ok(())
 }
 
@@ -1088,9 +1091,12 @@ async fn serve(config: Config) -> Result<()> {
     if config.ios.is_some() {
         share_prefs_table();
     }
-    // The store's client reads the node's key too: finish a renewal a crash stopped first.
-    if let Some(api) = &config.node().node_api {
-        seiji::join::finish_key_swap(api)?;
+    // The store opens with the store certificate, which lasts a day: renew it first when it is due
+    // (a node that was off longer finds it expired).
+    match seiji::join::renew_store_if_due(&config, None).await {
+        Ok(Some(not_after)) => tracing::info!(not_after, "renewed this node's store certificate"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("renewing this node's store certificate: {e:#}"),
     }
     let pool = build_pool(config).await?;
     pool.recover().await?;

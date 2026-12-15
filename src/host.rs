@@ -89,15 +89,24 @@ impl Layout {
 /// The node's TLS files in [`Layout::cluster_dir`].
 #[derive(Debug, Clone)]
 pub struct ClusterFiles {
-    /// The cluster's root CA: `nodeApi.caFile`, `store.caFile`.
+    /// The cluster's root CA: `nodeApi.caFile`.
     pub root: PathBuf,
-    /// The node's certificate, then the enrollment CA's: `nodeApi.certFile`, `store.certFile`.
+    /// The node's certificate, then the enrollment CA's: `nodeApi.certFile`.
     pub cert: PathBuf,
-    /// The node's key (mode `600`): `nodeApi.keyFile`, `store.keyFile`.
+    /// The node's key (mode `600`): `nodeApi.keyFile`.
     pub key: PathBuf,
-    /// The enrollment CA, on the node that starts the cluster.
+    /// The store CA: `store.caFile`, and the only issuer `rqlited` trusts.
+    pub store_ca: PathBuf,
+    /// The node's store certificate, then the store CA's: `store.certFile`, `rqlited`'s.
+    pub store_cert: PathBuf,
+    /// The key of the store certificates (mode `600`): `store.keyFile`.
+    pub store_key: PathBuf,
+    /// The nodes that sign store certificates ([`join::ENROLLERS`]).
+    pub enrollers: PathBuf,
+    /// The enrollment CA and the store CA's key, on the node that starts the cluster.
     pub enrollment_cert: PathBuf,
     pub enrollment_key: PathBuf,
+    pub store_ca_key: PathBuf,
 }
 
 impl ClusterFiles {
@@ -106,8 +115,13 @@ impl ClusterFiles {
             root: dir.join(ca::ROOT_CERT),
             cert: dir.join("node.pem"),
             key: dir.join("node-key.pem"),
+            store_ca: dir.join(ca::STORE_CERT),
+            store_cert: dir.join("store.pem"),
+            store_key: dir.join("store-key.pem"),
+            enrollers: dir.join(join::ENROLLERS),
             enrollment_cert: dir.join(ca::ENROLLMENT_CERT),
             enrollment_key: dir.join(ca::ENROLLMENT_KEY),
+            store_ca_key: dir.join(ca::STORE_KEY),
         }
     }
 }
@@ -170,10 +184,12 @@ pub struct RqlitePlan {
 }
 
 impl RqlitePlan {
-    /// `rqlited`'s arguments, the data directory last.
+    /// `rqlited`'s arguments, the data directory last. It shows the store certificate and trusts
+    /// only the store CA, on its HTTP API and between nodes, so no node certificate reaches it.
     pub fn args(&self) -> Vec<String> {
         let path = |p: &Path| p.to_string_lossy().into_owned();
-        let (root, cert, key) = (path(&self.files.root), path(&self.files.cert), path(&self.files.key));
+        let f = &self.files;
+        let (ca, cert, key) = (path(&f.store_ca), path(&f.store_cert), path(&f.store_key));
         let mut args: Vec<String> = vec!["-node-id".into(), self.node_id.clone(), "-fk".into()];
         let pairs = [
             ("-http-addr", host_port(&self.bind, self.http_port)),
@@ -182,10 +198,10 @@ impl RqlitePlan {
             ("-raft-adv-addr", host_port(&self.host, self.raft_port)),
             ("-http-cert", cert.clone()),
             ("-http-key", key.clone()),
-            ("-http-ca-cert", root.clone()),
+            ("-http-ca-cert", ca.clone()),
             ("-node-cert", cert),
             ("-node-key", key),
-            ("-node-ca-cert", root),
+            ("-node-ca-cert", ca),
         ];
         for (flag, value) in pairs {
             args.push(flag.into());
@@ -207,9 +223,9 @@ impl RqlitePlan {
         json!({
             "kind": "rqlite",
             "url": format!("https://{}", host_port(&self.host, self.http_port)),
-            "caFile": self.files.root,
-            "certFile": self.files.cert,
-            "keyFile": self.files.key,
+            "caFile": self.files.store_ca,
+            "certFile": self.files.store_cert,
+            "keyFile": self.files.store_key,
         })
     }
 }
@@ -232,8 +248,9 @@ pub trait HostOps: Send + Sync {
     /// Installs `rqlited` as a service as `plan` says, starts it and waits until it listens.
     /// Returns false when this host keeps the store in the SQLite file instead (tests).
     async fn start_rqlited(&self, plan: &RqlitePlan) -> Result<bool>;
-    /// Installs the daemon (`seiji serve --config <config>`) as a service and (re)starts it.
-    async fn start_daemon(&self, config: &Path) -> Result<()>;
+    /// Installs the daemon (`seiji serve --config <config>`) as a service and (re)starts it. On
+    /// Linux the unit may write only `writable` (the node's TLS directory and `dataDir`).
+    async fn start_daemon(&self, config: &Path, writable: &[PathBuf]) -> Result<()>;
     /// Stops a service and removes it; nothing when it is not installed. Stopping the daemon
     /// releases its leases (`server_shutdown`).
     async fn stop(&self, service: Service) -> Result<()>;
@@ -303,19 +320,27 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
     let ca_files = ca::init(&layout.ca_dir)?;
     let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
     let (enrollment_cert, enrollment_key) = (read(&ca_files.enrollment_cert)?, read(&ca_files.enrollment_key)?);
+    let (store_ca, store_ca_key) = (read(&ca_files.store_cert)?, read(&ca_files.store_key)?);
     let request = ca::node_request(&node_id)?;
     let cert = ca::sign_node(&enrollment_cert, &enrollment_key, &request.csr_pem, &node_id, &hosts)?;
+    let store_request = ca::node_request(&node_id)?;
+    let store_cert = ca::sign_store(&store_ca, &store_ca_key, &store_request.csr_pem, &node_id, &hosts)?;
     let owner = ops.daemon_owner()?;
     let files = ClusterFiles::new(&layout.cluster_dir);
     make_private_dir(&layout.cluster_dir)?;
     write_new(&files.root, &read(&ca_files.root_cert)?, 0o644, owner)?;
     write_new(&files.cert, &cert.chain_pem, 0o644, owner)?;
     write_new(&files.key, &request.key_pem, 0o600, owner)?;
+    write_new(&files.store_ca, &store_ca, 0o644, owner)?;
+    write_new(&files.store_cert, &store_cert.chain_pem, 0o644, owner)?;
+    write_new(&files.store_key, &store_request.key_pem, 0o600, owner)?;
     write_new(&files.enrollment_cert, &enrollment_cert, 0o644, owner)?;
     write_new(&files.enrollment_key, &enrollment_key, 0o600, owner)?;
-    // The daemon's copy is the only one: the enrollment key signs node certificates there.
-    std::fs::remove_file(&ca_files.enrollment_key)
-        .with_context(|| format!("deleting {}", ca_files.enrollment_key.display()))?;
+    write_new(&files.store_ca_key, &store_ca_key, 0o600, owner)?;
+    // The daemon's copies are the only ones: these keys sign node and store certificates there.
+    for key in [&ca_files.enrollment_key, &ca_files.store_key] {
+        std::fs::remove_file(key).with_context(|| format!("deleting {}", key.display()))?;
+    }
     give_dir(&layout.cluster_dir, owner)?;
     ops.say(&format!("cluster CA in {} (root only)", layout.ca_dir.display()));
     ops.say(&format!("node {node_id}: certificate for {}, in {}", hosts.join(", "), layout.cluster_dir.display()));
@@ -365,7 +390,7 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
         }
         say_all(ops, &ops.as_daemon(&strings(&["user", "add", &args.admin, "--config", &path])).await?);
     }
-    ops.start_daemon(&layout.config_file).await?;
+    ops.start_daemon(&layout.config_file, &[layout.cluster_dir.clone(), written.data_dir.clone()]).await?;
     check_node(ops, layout).await?;
     ops.say(&format!(
         "Move {} off this host and keep it offline: it signs only a new enrollment CA.",
@@ -451,6 +476,7 @@ async fn finish_join(
     write_new(&files.root, &e.root_ca_pem, 0o644, owner)?;
     write_new(&files.cert, &e.cert_pem, 0o644, owner)?;
     write_new(&files.key, &e.key_pem, 0o600, owner)?;
+    write_new(&files.store_key, &e.store_key_pem, 0o600, owner)?;
     // The directory is still root's: the client reads files nobody else could change.
     let api = NodeApi {
         listen: String::new(),
@@ -471,6 +497,20 @@ async fn finish_join(
         Some(a) => a.clone(),
         None => wait_for_approval(ops, layout, &client, &args.control, e).await?,
     };
+    // What the control node answered goes into a service file and into account names: check it
+    // before anything starts.
+    check_raft_join(&admission.raft_join)?;
+    let accounts = tenant_accounts(base, &admission.users)?;
+    if admission.store_cert_pem.is_empty() || admission.store_ca_pem.is_empty() {
+        bail!("the control node sent no store certificate with the admission");
+    }
+    if ca::peer_identity(&ca::first_cert(&admission.store_cert_pem)?)?.node_id != e.node_id {
+        bail!("the control node sent a store certificate for another node");
+    }
+    write_new(&files.store_ca, &admission.store_ca_pem, 0o644, owner)?;
+    write_new(&files.store_cert, &admission.store_cert_pem, 0o644, owner)?;
+    let signers: Vec<_> = e.peers.iter().filter(|p| p.id == args.control).collect();
+    write_new(&files.enrollers, &serde_json::to_string(&signers)?, 0o644, owner)?;
     give_dir(&layout.cluster_dir, owner)?;
 
     let host = address_host(&advertise[0]).context("an advertise address")?.to_string();
@@ -495,12 +535,12 @@ async fn finish_join(
     }
     let written = write_config(&layout.config_file, &config)?;
     if written.isolation.mode == IsolationMode::OsUser {
-        for os_user in admission.users.iter().filter_map(|u| u.os_user.as_deref()) {
+        for os_user in &accounts {
             ops.provision(os_user)?;
             ops.say(&format!("tenant account {os_user} ready"));
         }
     }
-    ops.start_daemon(&layout.config_file).await?;
+    ops.start_daemon(&layout.config_file, &[layout.cluster_dir.clone(), written.data_dir.clone()]).await?;
     check_node(ops, layout).await
 }
 
@@ -521,9 +561,10 @@ async fn wait_for_approval(
         "node {} waits as pending: an admin must run `seiji cluster approve {}`; nothing joins the store until then",
         e.node_id, e.node_id
     ));
+    let request = join::AdmissionRequest { store_csr_pem: ca::request_for(&e.store_key_pem, &e.node_id)? };
     loop {
         for addr in &addrs {
-            match client.admission(control, addr).await {
+            match client.admission(control, addr, &request).await {
                 Ok(admission) => {
                     ops.say(&format!("node {} is approved", e.node_id));
                     return Ok(admission);
@@ -534,6 +575,42 @@ async fn wait_for_approval(
         }
         tokio::time::sleep(layout.poll).await;
     }
+}
+
+/// The Raft addresses to join must be `host:port` with an IP address or a DNS name: they go
+/// into `rqlited`'s service file.
+fn check_raft_join(raft_join: &[String]) -> Result<()> {
+    for addr in raft_join {
+        let host = address_host(addr).filter(|_| valid_address(addr));
+        if !host.is_some_and(ca::valid_host) {
+            bail!("the control node sent a Raft address {addr:?} that is not host:port");
+        }
+    }
+    Ok(())
+}
+
+/// The tenant accounts of `users` under this host's `isolation.userPrefix`. Each name must be a
+/// valid user name, and its account the one this host would give it (`admin::os_user_for`), or
+/// the join stops: the names come from the network and become accounts made as root. At most
+/// `seats` of this host's config.
+fn tenant_accounts(config: &Config, users: &[join::TenantUser]) -> Result<Vec<String>> {
+    if users.len() as i64 > config.seats {
+        bail!("the cluster has {} users, more than the {} seats of this host's seiji.json", users.len(), config.seats);
+    }
+    let mut accounts = Vec::new();
+    for u in users {
+        crate::admin::valid_name(&u.name).with_context(|| format!("the cluster's user {:?}", u.name))?;
+        let Some(os_user) = &u.os_user else { continue };
+        let expected = crate::admin::os_user_for(config, &u.name);
+        if *os_user != expected {
+            bail!(
+                "the cluster's user {} has the account {os_user:?}, not {expected:?} as isolation.userPrefix of this host gives",
+                u.name
+            );
+        }
+        accounts.push(expected);
+    }
+    Ok(accounts)
 }
 
 /// The `cluster` section of a node's `seiji.json`. With `enrolls`, the node holds the
@@ -565,6 +642,8 @@ fn cluster_section(
             "listen": host_port(&layout.bind, layout.enrollment_port),
             "caCertFile": files.enrollment_cert,
             "caKeyFile": files.enrollment_key,
+            "storeCaCertFile": files.store_ca,
+            "storeCaKeyFile": files.store_ca_key,
         });
     }
     section
@@ -920,6 +999,9 @@ impl SystemOps {
     fn rqlited_service(&self, plan: &RqlitePlan) -> Result<String> {
         let program = self.rqlited.to_string_lossy().into_owned();
         let args = plan.args();
+        if let Some(bad) = std::iter::once(&program).chain(&args).find(|a| a.chars().any(char::is_control)) {
+            bail!("an rqlited argument holds a control character: {bad:?}");
+        }
         if cfg!(target_os = "macos") {
             let log = "/usr/local/var/log/seiji-rqlited.log";
             if Path::new(log).symlink_metadata().is_err() {
@@ -957,11 +1039,10 @@ impl SystemOps {
                 label = Service::Rqlited.label()
             ))
         } else {
-            let quote = |s: &str| {
-                format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$"))
-            };
-            let exec: Vec<String> =
-                std::iter::once(program.as_str()).chain(args.iter().map(String::as_str)).map(quote).collect();
+            let exec: Vec<String> = std::iter::once(program.as_str())
+                .chain(args.iter().map(String::as_str))
+                .map(systemd_quote)
+                .collect::<Result<_>>()?;
             let data = plan.data_dir.parent().unwrap_or(&plan.data_dir).to_string_lossy().into_owned();
             Ok(format!(
                 "# Written by seiji cluster init or seiji node join: this node's rqlited, as the daemon account.
@@ -986,7 +1067,7 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 ",
                 exec.join(" "),
-                quote(&data)
+                systemd_quote(&data)?
             ))
         }
     }
@@ -1057,6 +1138,33 @@ WantedBy=multi-user.target
     }
 }
 
+/// `s` as one quoted word of a systemd unit (`%` and `$` escaped too). A control character is
+/// refused: a newline would end the line and start a directive of its own.
+fn systemd_quote(s: &str) -> Result<String> {
+    if s.chars().any(char::is_control) {
+        bail!("{s:?} holds a control character, which a systemd unit cannot carry");
+    }
+    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$")))
+}
+
+/// `deploy/seiji.service` for this node: `--config` names `config`, and `ReadWritePaths=` lists
+/// `writable` (the node's TLS directory, where renewal writes, and `dataDir`) instead of the
+/// defaults.
+fn daemon_unit(config: &Path, writable: &[PathBuf]) -> Result<String> {
+    let paths: Vec<String> = writable.iter().map(|p| systemd_quote(&p.to_string_lossy())).collect::<Result<_>>()?;
+    let config = systemd_quote(&config.to_string_lossy())?;
+    let mut unit = String::new();
+    for line in DAEMON_UNIT.lines() {
+        if line.starts_with("ReadWritePaths=") {
+            unit.push_str(&format!("ReadWritePaths={}", paths.join(" ")));
+        } else {
+            unit.push_str(&line.replace(DEFAULT_CONFIG, &config));
+        }
+        unit.push('\n');
+    }
+    Ok(unit)
+}
+
 #[async_trait]
 impl HostOps for SystemOps {
     fn say(&self, line: &str) {
@@ -1112,10 +1220,13 @@ impl HostOps for SystemOps {
         Ok(true)
     }
 
-    async fn start_daemon(&self, config: &Path) -> Result<()> {
-        let config = config.to_string_lossy();
-        let text = if cfg!(target_os = "macos") { DAEMON_PLIST } else { DAEMON_UNIT };
-        self.install(Service::Daemon, &text.replace(DEFAULT_CONFIG, &config)).await
+    async fn start_daemon(&self, config: &Path, writable: &[PathBuf]) -> Result<()> {
+        let text = if cfg!(target_os = "macos") {
+            DAEMON_PLIST.replace(DEFAULT_CONFIG, &config.to_string_lossy())
+        } else {
+            daemon_unit(config, writable)?
+        };
+        self.install(Service::Daemon, &text).await
     }
 
     async fn stop(&self, service: Service) -> Result<()> {
@@ -1143,8 +1254,8 @@ impl HostOps for SystemOps {
             crate::tenant::lookup(DAEMON_ACCOUNT)?.with_context(|| format!("no account {DAEMON_ACCOUNT:?}"))?;
         let me = std::env::current_exe().context("finding the seiji binary")?;
         // As root, `uid` also drops the supplementary groups.
-        let out = tokio::process::Command::new(&me)
-            .args(args)
+        let mut cmd = tokio::process::Command::new(&me);
+        cmd.args(args)
             .uid(account.uid)
             .gid(account.gid)
             .env_clear()
@@ -1152,10 +1263,15 @@ impl HostOps for SystemOps {
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("RUST_LOG", "seiji=warn")
             .current_dir("/")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .with_context(|| format!("running seiji {} as {DAEMON_ACCOUNT}", args.join(" ")))?;
+            .stdin(std::process::Stdio::null());
+        // A session of its own, without the operator's terminal: the child cannot push input into
+        // it (TIOCSTI) for root's shell to run.
+        // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+        unsafe {
+            cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let out =
+            cmd.output().await.with_context(|| format!("running seiji {} as {DAEMON_ACCOUNT}", args.join(" ")))?;
         if !out.status.success() {
             bail!("seiji {}: {}", args.first().map_or("", String::as_str), String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -1362,5 +1478,67 @@ fn expiry(left: i64) -> Level {
         Level::Warn
     } else {
         Level::Ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(prefix: &str, seats: i64) -> Config {
+        let text = json!({
+            "seats": seats,
+            "capacity": { "ios": 0, "android": 0 },
+            "defaultQuota": { "monthlyMinutes": 1, "maxConcurrent": 1, "maxLeaseMinutes": 1, "idleMinutes": 1 },
+            "isolation": { "mode": "shared", "userPrefix": prefix }
+        });
+        Config::parse(&text.to_string(), Path::new("/")).unwrap()
+    }
+
+    fn user(name: &str, os_user: Option<&str>) -> join::TenantUser {
+        join::TenantUser { name: name.into(), os_user: os_user.map(str::to_string) }
+    }
+
+    #[test]
+    fn tenant_accounts_are_only_those_this_host_would_make() {
+        let c = config("seiji-", 3);
+        let ok = [user("alice", Some("seiji-alice")), user("bob", None)];
+        assert_eq!(tenant_accounts(&c, &ok).unwrap(), ["seiji-alice"]);
+        for bad in [user("alice", Some("root")), user("alice", Some("seiji-bob")), user("Alice", Some("seiji-Alice"))] {
+            assert!(tenant_accounts(&c, std::slice::from_ref(&bad)).is_err(), "{bad:?}");
+        }
+        let crowd: Vec<_> = (0..4).map(|i| user(&format!("u{i}"), None)).collect();
+        let err = tenant_accounts(&c, &crowd).unwrap_err().to_string();
+        assert!(err.contains("more than the 3 seats"), "{err}");
+    }
+
+    #[test]
+    fn raft_join_addresses_are_host_and_port() {
+        check_raft_join(&["10.0.0.1:4002".into(), "control-1.example.internal:4002".into(), "[fd7a::1]:4002".into()])
+            .unwrap();
+        for bad in ["10.0.0.1", "host:4002\nExecStartPre=/bin/sh", "a b:4002", "*.example.com:4002", ":4002"] {
+            assert!(check_raft_join(&[bad.into()]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_systemd_word_cannot_carry_a_control_character() {
+        assert_eq!(systemd_quote(r#"a "b" 100% $x\y"#).unwrap(), r#""a \"b\" 100%% $$x\\y""#);
+        for bad in ["a\nExecStartPre=/bin/sh", "a\rb", "a\0b", "a\tb"] {
+            assert!(systemd_quote(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_daemon_unit_writes_where_the_layout_says() {
+        let unit = daemon_unit(
+            Path::new("/etc/x/seiji.json"),
+            &[PathBuf::from("/etc/x/cluster"), PathBuf::from("/srv/seiji data")],
+        )
+        .unwrap();
+        let lines: Vec<&str> = unit.lines().filter(|l| l.starts_with("ReadWritePaths=")).collect();
+        assert_eq!(lines, [r#"ReadWritePaths="/etc/x/cluster" "/srv/seiji data""#]);
+        assert!(unit.contains(r#"--config "/etc/x/seiji.json""#), "{unit}");
+        assert!(daemon_unit(Path::new("/etc/x/seiji.json"), &[PathBuf::from("/a\nb")]).is_err());
     }
 }

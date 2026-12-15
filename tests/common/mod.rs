@@ -663,7 +663,9 @@ pub fn control_node(dir: &Path) -> (Value, seiji::ca::CaFiles) {
             "enrollment": {
                 "listen": "127.0.0.1:0",
                 "caCertFile": ca.enrollment_cert,
-                "caKeyFile": ca.enrollment_key
+                "caKeyFile": ca.enrollment_key,
+                "storeCaCertFile": ca.store_cert,
+                "storeCaKeyFile": ca.store_key
             }
         }
     });

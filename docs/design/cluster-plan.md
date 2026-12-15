@@ -590,16 +590,34 @@ milestone graph, C6 is done when both are.
     has the trade-off). Leaving goes through the store (`seiji cluster remove` as the daemon), not
     a new node API route.
   - rqlited: `-node-id <node id> -fk`, HTTP and Raft bound on `Layout::bind` (`0.0.0.0`) and
-    advertised on the first `advertise` host, node certificate for both HTTP and node-to-node with
-    `-http-verify-client -node-verify-client`, `-join` the admission's `raft_join`,
-    `-raft-non-voter` for a replica, data `<dataDir>/rqlite`. The store URL is
-    `https://<first advertise host>:4001` (a loopback URL would not match the certificate, and
-    `hosts_free` forbids loopback names on two nodes). rqlite ≥ 8.37 reloads its certificates;
-    `Store::reload_identity` rebuilds Seiji's client after `renew_now`, and `serve` runs
-    `finish_key_swap` before the store opens. `deploy/seiji.service` gained
-    `ReadWritePaths=-/usr/local/etc/seiji/cluster` for the renewal. `rqlited` does not check the
-    deny list: a removed node keeps rqlite access until its certificate expires or its `rqlited`
-    stops (documented in security.md's known limits).
+    advertised on the first `advertise` host, the *store* certificate for both HTTP and
+    node-to-node with `-http-verify-client -node-verify-client`, trusting only the store CA,
+    `-join` the admission's `raft_join`, `-raft-non-voter` for a replica, data
+    `<dataDir>/rqlite`. The store URL is `https://<first advertise host>:4001` (a loopback URL
+    would not match the certificate, and `hosts_free` forbids loopback names on two nodes).
+    rqlite ≥ 8.37 reloads its certificates; `Store::reload_identity` rebuilds Seiji's client
+    after a store renewal. The daemon unit's `ReadWritePaths=` is written from the layout
+    (`<config dir>/cluster` and `dataDir`; `deploy/seiji.service` keeps
+    `-/usr/local/etc/seiji/cluster` for a unit installed by hand).
+  - Store trust (security review of #63): the store CA (`ca::STORE_CERT`, made by `ca::init`) is
+    a root of its own, not under the cluster root, so a node certificate (a pending node's, a
+    stolen token's) opens no `rqlited` and a store certificate opens no node API. Store
+    certificates (`ca::sign_store`, 24 h, `ca::STORE_HOURS`) are signed for the node's store key
+    (`store-key.pem`, made by `join::enroll`, kept across renewals; `ca::request_for`) only for
+    an `active`/`draining` node: in an `active` enrollment answer, in `POST /node/v1/admission`
+    (now POST, body `AdmissionRequest { store_csr_pem }`), and at `POST /node/v1/store-cert`
+    (handler checks the state each time; `lost` may renew, to rejoin). `cluster.enrollment`
+    gained the required `storeCaCertFile`/`storeCaKeyFile`. `join::renew_store_if_due` runs in
+    the hourly renewal (12 h margin) and in `serve` before `Store::open`, from the store's
+    enrolling peers or, when the store is unreachable, from `enrollers.json` beside
+    `store.certFile`. A removed node keeps the store for at most 24 h; `rqlited` still does not
+    read the deny list.
+  - Also from that review: `node join` checks `raft_join` (`host:port`, `ca::valid_host`), the
+    users (valid names, `os_user` = this host's `os_user_for`, at most `seats`), and that the
+    store certificate names the node, before it starts anything; service files refuse control
+    characters; `as_daemon` children run in their own session (`setsid`, no terminal);
+    `join::read_token` opens the file with `O_NOFOLLOW`, checks the handle (regular, owner root,
+    this account or `SUDO_UID`, no group/other bits) and reads from it.
   - `GET /node/v1/ping` gained `time` (serde default 0) for clock skew; `doctor --cluster` also
     compares `SELECT unixepoch()`; version skew reads `nodes.commit_sha`; certificate expiry reads
     the node's own file and `Store::cert_expiries()` (newest non-revoked `node_certs` per node).

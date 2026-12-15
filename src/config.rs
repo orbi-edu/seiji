@@ -110,6 +110,11 @@ pub struct Enrollment {
     pub ca_cert_file: PathBuf,
     /// The enrollment CA's private key. It signs node certificates.
     pub ca_key_file: PathBuf,
+    /// The store CA's certificate (`store-ca.pem`): it signs the short store certificates that an
+    /// `active` or `draining` node gets for `rqlited`.
+    pub store_ca_cert_file: PathBuf,
+    /// The store CA's private key.
+    pub store_ca_key_file: PathBuf,
     /// The enrollment URL that join commands name; `https://<first advertise host>:<listen
     /// port>` when unset. Its host must be one of this node's certificate names.
     pub url: Option<String>,
@@ -824,7 +829,9 @@ impl Config {
             None => (None, None),
         };
         let node_api_files = node_api.into_iter().flat_map(|a| [&mut a.ca_file, &mut a.cert_file, &mut a.key_file]);
-        let enrollment_files = enrollment.into_iter().flat_map(|e| [&mut e.ca_cert_file, &mut e.ca_key_file]);
+        let enrollment_files = enrollment.into_iter().flat_map(|e| {
+            [&mut e.ca_cert_file, &mut e.ca_key_file, &mut e.store_ca_cert_file, &mut e.store_ca_key_file]
+        });
         for f in node_api_files.chain(enrollment_files).chain(
             [&mut config.store.ca_file, &mut config.store.cert_file, &mut config.store.key_file].into_iter().flatten(),
         ) {

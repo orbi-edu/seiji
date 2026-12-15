@@ -273,7 +273,7 @@ Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): 
 seiji cluster ca init --dir <dir>
 ```
 
-Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`, which it creates with mode `700` when it is missing. It writes four PEM files, the keys with mode `600` and the certificates with mode `644`:
+Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`, which it creates with mode `700` when it is missing. It writes six PEM files, the keys with mode `600` and the certificates with mode `644`:
 
 | File | What it is |
 |---|---|
@@ -281,17 +281,22 @@ Makes a new [cluster CA](security.md#the-cluster-ca-and-the-node-api) in `<dir>`
 | `root-ca-key.pem` | The root CA's key. It only signs a new enrollment CA: move it off the host and keep it offline. |
 | `enrollment-ca.pem` | The enrollment CA, signed by the root: valid 2 years, path length 0. It goes into every node's certificate chain. |
 | `enrollment-ca-key.pem` | The enrollment CA's key: it signs node certificates, on the node that enrolls the others. |
+| `store-ca.pem` | The [store CA](security.md#the-store-ca): a root of its own, valid 10 years, path length 0. `rqlited` and the store's client trust only it (`store.caFile`). |
+| `store-ca-key.pem` | The store CA's key: it signs the 24-hour store certificates of admitted nodes, next to the enrollment CA's key. |
 
-It refuses to start when any of the four files exists, with `<path> exists; seiji cluster ca init never overwrites a CA`, and writes nothing then. Every file is created only if it does not exist, so two runs at once cannot overwrite each other either.
+It refuses to start when any of the six files exists, with `<path> exists; seiji cluster ca init never overwrites a CA`, and writes nothing then. Every file is created only if it does not exist, so two runs at once cannot overwrite each other either.
 
 ```text
 root CA        /usr/local/etc/seiji/cluster-ca/root-ca.pem
 root CA key    /usr/local/etc/seiji/cluster-ca/root-ca-key.pem
 enrollment CA  /usr/local/etc/seiji/cluster-ca/enrollment-ca.pem
 enrollment key /usr/local/etc/seiji/cluster-ca/enrollment-ca-key.pem
+store CA       /usr/local/etc/seiji/cluster-ca/store-ca.pem
+store CA key   /usr/local/etc/seiji/cluster-ca/store-ca-key.pem
 
 Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.
 Every node trusts /usr/local/etc/seiji/cluster-ca/root-ca.pem; the enrollment CA signs node certificates.
+rqlited trusts only /usr/local/etc/seiji/cluster-ca/store-ca.pem: it signs the store certificates of admitted nodes.
 ```
 
 Node certificates come from the enrollment CA. A joining host makes its key pair and a certificate request, and the control node's [enrollment endpoint](security.md#joining-a-cluster) signs it for 30 days; every node renews its certificate 10 days before it expires.
@@ -306,11 +311,11 @@ Starts a cluster on this host, as its first node. Run it as root. The daemon acc
 
 1. Picks the node id (`--node-id`, else the first label of the host name) and the addresses: `--advertise` (repeat it for more), else what `--network` finds (see [`seiji node join`](#seiji-node-join-and-seiji-node-leave)), with port 4781. It refuses an address this host cannot listen on now.
 2. Makes the cluster CA in `<config dir>/ca/`, root's alone, as [`seiji cluster ca init`](#seiji-cluster-ca-init) does. The root CA's key stays there: move it off the host.
-3. Makes this node's key and certificate, and writes them, the root CA and the enrollment CA (moved out of `ca/`) into `<config dir>/cluster/`, which it then gives to the daemon account (mode `700`; keys `600`).
-4. Installs and starts `rqlited` as a service, as the daemon account: the only voter of a new Raft cluster, node id = the node id, mutual TLS with the node's certificate between nodes and on its HTTP API, `-fk`, data in `<dataDir>/rqlite`, HTTP on port 4001 and Raft on 4002.
+3. Makes this node's key and certificate, a store key and a store certificate (24 h), and writes them, the root CA, the enrollment CA and the store CA (their keys moved out of `ca/`) into `<config dir>/cluster/`, which it then gives to the daemon account (mode `700`; keys `600`).
+4. Installs and starts `rqlited` as a service, as the daemon account: the only voter of a new Raft cluster, node id = the node id, mutual TLS with the store certificate between nodes and on its HTTP API, trusting only the store CA, `-fk`, data in `<dataDir>/rqlite`, HTTP on port 4001 and Raft on 4002.
 5. Writes `cluster` (with `enrollment`: this node enrolls the next ones, on port 4782) and `store` (the local `rqlited` over HTTPS) into `seiji.json`, and adds `--admin` (default `admin`) to `adminUsers`.
 6. As the daemon account: `seiji user add <admin>`, which prints the admin's token once. On a `device` host that has `<dataDir>/seiji.db`, it stops the daemon first (its leases end) and runs [`seiji cluster import`](#seiji-cluster-import) instead: the users keep their tokens.
-7. Installs and starts the daemon (launchd `dev.seiji.daemon` from `deploy/dev.seiji.daemon.plist`, or systemd `seiji.service` from `deploy/seiji.service`), then runs `seiji doctor --cluster --wait 120` as the daemon account.
+7. Installs and starts the daemon (launchd `dev.seiji.daemon` from `deploy/dev.seiji.daemon.plist`, or systemd `seiji.service` from `deploy/seiji.service`, with `ReadWritePaths=` set to `<config dir>/cluster` and `dataDir`), then runs `seiji doctor --cluster --wait 120` as the daemon account.
 
 ```text
 cluster CA in /usr/local/etc/seiji/ca (root only)
@@ -468,9 +473,9 @@ sudo seiji node leave [-c PATH] [--timeout <seconds>] [--force] [--keep-data]
 
 1. Finds the node's addresses: `--advertise` wins; else `--network` (default `auto`) with port 4781. `tailscale`: `tailscale ip -4` and the MagicDNS name of `tailscale status --json`. `mesh`: the Cloudflare One Client's address (`100.96.0.0/12`) on its interface (`CloudflareWARP` on Linux, a `utun` on macOS). `lan`: the address of the default route. `auto`: every address of the three, in that order. Each must be one this host can listen on now, and all share one port.
 2. Enrolls with the control node through `join::enroll`: the key pair is made here and never leaves the host; the enrollment checks the root CA's pin and the control node's id before the token is sent ([security.md](security.md#joining-a-cluster)).
-3. Writes the root CA, the certificate and the key (mode `600`) into `<config dir>/cluster/`, and pings every peer on every address with the new certificate (a failure is a warning).
-4. When the token needs approval, prints `node <id> waits as pending: an admin must run seiji cluster approve <id>; nothing joins the store until then` and asks the control node for its admission every 5 s until an admin approves it. Stop it with Ctrl-C; a removed node stops it with the control node's answer.
-5. Gives `cluster/` to the daemon account, then installs and starts `rqlited` as a service: `-join` the store's voters, `-raft-non-voter` for a token made with `--replica`, node id = the node id, the same TLS as `seiji cluster init`.
+3. Writes the root CA, the certificate, the key and a store key (mode `600`) into `<config dir>/cluster/`, and pings every peer on every address with the new certificate (a failure is a warning).
+4. When the token needs approval, prints `node <id> waits as pending: an admin must run seiji cluster approve <id>; nothing joins the store until then` and asks the control node for its admission every 5 s until an admin approves it. Stop it with Ctrl-C; a removed node stops it with the control node's answer. A pending node has no store certificate, so no `rqlited` takes it.
+5. Checks the admission: every Raft address must be `host:port`, every user name valid with the tenant account this host's `isolation.userPrefix` gives it, at most `seats` users, and the store certificate must name the node. Then it writes the store CA, the store certificate and `enrollers.json` (the control node, for renewals), gives `cluster/` to the daemon account, and installs and starts `rqlited` as a service: `-join` the store's voters, `-raft-non-voter` for a token made with `--replica`, node id = the node id, the same TLS as `seiji cluster init`.
 6. Writes `cluster` (the node id, role and labels of the token, `--labels` over them, the addresses, `nodeApi`) and `store` into `seiji.json`.
 7. Under `os_user`, provisions the tenant account of every user of the cluster, as [`seiji tenant provision`](#seiji-tenant-provision) does. A user added later needs `seiji tenant provision` on each node.
 8. Installs and starts the daemon, then runs `seiji doctor --cluster --wait 120` as the daemon account.
