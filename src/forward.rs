@@ -174,7 +174,7 @@ impl Pool {
         if !self.config.forward.enabled {
             return Err(ForwardError::Disabled);
         }
-        let lease: Lease = self.peek_lease(user, Some(lease_id)).map_err(ForwardError::NotFound)?;
+        let lease: Lease = self.peek_lease(user, Some(lease_id)).await.map_err(ForwardError::NotFound)?;
         let rt = self
             .runtime_of(&lease.id)
             .ok_or_else(|| ForwardError::NotFound(anyhow::anyhow!("lease {} is ending", lease.id)))?;
@@ -259,7 +259,7 @@ where
                 Some(Wire::Closed) | None => break,
             },
             _ = touch.tick() => {
-                let _ = pool.store.touch_lease(&hello.lease_id, now());
+                let _ = pool.store.touch_lease(&hello.lease_id, now()).await;
             }
             _ = cancel.cancelled() => break,
         }

@@ -216,22 +216,23 @@ impl Pool {
         }
     }
 
-    pub(crate) fn fresh_user(&self, user: &User) -> Result<User> {
-        let user = self.store.user_by_id(user.id)?.context("user no longer exists")?;
+    pub(crate) async fn fresh_user(&self, user: &User) -> Result<User> {
+        let user = self.store.user_by_id(user.id).await?.context("user no longer exists")?;
         if user.disabled {
             bail!("user {:?} is disabled", user.name);
         }
         Ok(user)
     }
 
-    pub fn budget(&self, user: &User) -> Result<BudgetView> {
-        let user = self.store.user_by_id(user.id)?.context("user no longer exists")?;
+    pub async fn budget(&self, user: &User) -> Result<BudgetView> {
+        let user = self.store.user_by_id(user.id).await?.context("user no longer exists")?;
         let t = now();
         let (from, to) = month_window(t);
-        let used = self.store.used_seconds(user.id, from, to, t)? as f64 / 60.0;
+        let used = self.store.used_seconds(user.id, from, to, t).await? as f64 / 60.0;
         let active = self
             .store
-            .active_leases()?
+            .active_leases()
+            .await?
             .into_iter()
             .filter(|l| l.user_id == user.id)
             .map(|l| self.view(&l, &user))
@@ -257,8 +258,8 @@ impl Pool {
         })
     }
 
-    pub fn models(&self) -> Result<Vec<ModelsView>> {
-        let active = self.store.active_leases()?;
+    pub async fn models(&self) -> Result<Vec<ModelsView>> {
+        let active = self.store.active_leases().await?;
         Ok([Platform::Ios, Platform::Android]
             .into_iter()
             .filter(|p| self.config.capacity(*p) > 0)
@@ -285,17 +286,21 @@ impl Pool {
     ) -> Result<AdminLimitsOutcome> {
         let _guard = self.admission.lock().await;
         // Re-check caller under the lock: they may have been disabled/deleted while queued.
-        let caller = match self.store.user_by_id(caller_id)? {
+        let caller = match self.store.user_by_id(caller_id).await? {
             Some(u) if !u.disabled => u,
             _ => return Ok(AdminLimitsOutcome::CallerGone),
         };
         if !self.config.admin_users.contains(&caller.name) {
             return Ok(AdminLimitsOutcome::Forbidden);
         }
-        if !self.store.set_admin_limits(target_id, monthly_minutes, monthly_unlimited, max_concurrent, max_builds)? {
+        if !self
+            .store
+            .set_admin_limits(target_id, monthly_minutes, monthly_unlimited, max_concurrent, max_builds)
+            .await?
+        {
             return Ok(AdminLimitsOutcome::NotFound);
         }
-        Ok(AdminLimitsOutcome::Ok(self.store.user_by_id(target_id)?.context("user vanished after update")?))
+        Ok(AdminLimitsOutcome::Ok(self.store.user_by_id(target_id).await?.context("user vanished after update")?))
     }
 
     /// Admits, creates and boots a device. Admission is atomic; boot happens outside the lock.
@@ -314,10 +319,10 @@ impl Pool {
 
         let (lease, user, rt, account, op) = {
             let _guard = self.admission.lock().await;
-            let user = self.fresh_user(user)?;
+            let user = self.fresh_user(user).await?;
             let t = now();
             let (from, to) = month_window(t);
-            let used = self.store.used_seconds(user.id, from, to, t)?;
+            let used = self.store.used_seconds(user.id, from, to, t).await?;
             if !user.quota.monthly_unlimited && budget_exhausted(user.quota.monthly_minutes, used) {
                 bail!(
                     "monthly budget exhausted: {:.1} of {} device-minutes used in {}",
@@ -326,7 +331,7 @@ impl Pool {
                     month_label(t)
                 );
             }
-            let active = self.store.active_leases()?;
+            let active = self.store.active_leases().await?;
             let mine = active.iter().filter(|l| l.user_id == user.id).count() as i64;
             if mine >= user.quota.max_concurrent {
                 bail!(
@@ -370,7 +375,7 @@ impl Pool {
             };
             // Resolve the account before the lease exists, so a missing account leaves no lease.
             let account = self.account(&user)?;
-            self.store.insert_lease(&lease)?;
+            self.store.insert_lease(&lease).await?;
             let rt = Arc::new(LeaseRuntime {
                 op: Arc::new(Mutex::new(())),
                 cancel: CancellationToken::new(),
@@ -388,7 +393,7 @@ impl Pool {
         let _op = op;
         let booted: Result<String> = async {
             let id = self.devices.create(&ctx).await?;
-            self.store.set_device_id(&lease.id, &id)?;
+            self.store.set_device_id(&lease.id, &id).await?;
             ctx.device_id = Some(id.clone());
             self.devices.boot(&ctx, &rt.cancel).await?;
             Ok(id)
@@ -396,8 +401,8 @@ impl Pool {
         .await;
         match booted {
             Ok(id) if !rt.cancel.is_cancelled() => {
-                self.store.mark_ready(&lease.id, &id, now())?;
-                let lease = self.store.lease(&lease.id)?.context("lease vanished")?;
+                self.store.mark_ready(&lease.id, &id, now()).await?;
+                let lease = self.store.lease(&lease.id).await?.context("lease vanished")?;
                 tracing::info!(user = %user.name, lease = %lease.id, device = %id, "lease ready");
                 Ok(self.view(&lease, &user))
             }
@@ -416,7 +421,7 @@ impl Pool {
                             .context("device failed to start (not billed)"),
                     ),
                 };
-                if self.store.end_lease(&lease.id, &reason, now(), billable)? {
+                if self.store.end_lease(&lease.id, &reason, now(), billable).await? {
                     self.devices.destroy(&ctx).await;
                 }
                 tracing::warn!(user = %user.name, lease = %lease.id, reason, "boot did not complete: {err:#}");
@@ -436,13 +441,13 @@ impl Pool {
             }
             None => None,
         };
-        let Some(lease) = self.store.lease(lease_id)? else { return Ok(false) };
-        if !self.store.end_lease(lease_id, reason, now(), true)? {
+        let Some(lease) = self.store.lease(lease_id).await? else { return Ok(false) };
+        if !self.store.end_lease(lease_id, reason, now(), true).await? {
             // With a runtime entry, `acquire` was still booting: it ended the lease with this
             // reason and destroyed the device once the boot stopped.
             return Ok(rt.is_some());
         }
-        let user = self.store.user_by_id(lease.user_id)?.context("lease owner missing")?;
+        let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
         let ctx = self.ctx(&lease, self.account(&user)?);
         self.devices.destroy(&ctx).await;
         tracing::info!(user = %user.name, lease = %lease_id, reason, "lease released");
@@ -450,7 +455,7 @@ impl Pool {
     }
 
     pub async fn release_for(&self, user: &User, lease_id: Option<&str>) -> Result<String> {
-        let lease = self.resolve(user, lease_id, true)?;
+        let lease = self.resolve(user, lease_id, true).await?;
         if !self.release(&lease.id, "released").await? {
             bail!("lease {} was already released", lease.id);
         }
@@ -458,16 +463,17 @@ impl Pool {
     }
 
     /// The caller's lease: the given id (must be theirs), or their only active lease.
-    fn resolve(&self, user: &User, lease_id: Option<&str>, allow_booting: bool) -> Result<Lease> {
+    async fn resolve(&self, user: &User, lease_id: Option<&str>, allow_booting: bool) -> Result<Lease> {
         let lease = match lease_id {
             Some(id) => self
                 .store
-                .lease(id)?
+                .lease(id)
+                .await?
                 .filter(|l| l.user_id == user.id && l.status != LeaseStatus::Ended)
                 .with_context(|| format!("no active lease {id:?} for you"))?,
             None => {
                 let mut mine: Vec<Lease> =
-                    self.store.active_leases()?.into_iter().filter(|l| l.user_id == user.id).collect();
+                    self.store.active_leases().await?.into_iter().filter(|l| l.user_id == user.id).collect();
                 match mine.len() {
                     0 => bail!("you hold no device; call acquire_device first"),
                     1 => mine.remove(0),
@@ -512,36 +518,37 @@ impl Pool {
         F: FnOnce(DeviceCtx, Lease, CancellationToken, Arc<LeaseRuntime>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let user = self.fresh_user(user)?;
-        let lease = self.resolve(&user, lease_id, false)?;
+        let user = self.fresh_user(user).await?;
+        let lease = self.resolve(&user, lease_id, false).await?;
         let rt =
             self.runtime.lock().expect("runtime mutex").get(&lease.id).cloned().context("lease is being released")?;
         let _op = rt.op.lock().await;
         if rt.cancel.is_cancelled() {
             bail!("lease {} was released", lease.id);
         }
-        self.store.touch_lease(&lease.id, now())?;
+        self.store.touch_lease(&lease.id, now()).await?;
         let ctx = self.ctx(&lease, self.account(&user)?);
         let result = f(ctx, lease.clone(), rt.cancel.clone(), rt.clone()).await;
         if fail_if_released && rt.cancel.is_cancelled() {
-            let ended = self.store.lease(&lease.id)?.and_then(|l| l.end_reason).unwrap_or_default();
+            let ended = self.store.lease(&lease.id).await?.and_then(|l| l.end_reason).unwrap_or_default();
             bail!("lease {} was released during the operation ({ended})", lease.id);
         }
-        self.store.touch_lease(&lease.id, now())?;
+        self.store.touch_lease(&lease.id, now()).await?;
         result
     }
 
     /// The caller's lease, checked for ownership and readiness, without taking its op lock.
-    pub(crate) fn peek_lease(&self, user: &User, lease_id: Option<&str>) -> Result<Lease> {
-        self.resolve(&self.fresh_user(user)?, lease_id, false)
+    pub(crate) async fn peek_lease(&self, user: &User, lease_id: Option<&str>) -> Result<Lease> {
+        self.resolve(&self.fresh_user(user).await?, lease_id, false).await
     }
 
     /// Every active lease with its owner, for an admin. The caller checks `adminUsers`.
-    pub fn admin_leases(&self) -> Result<Vec<AdminLeaseView>> {
-        let users: HashMap<i64, User> = self.store.users()?.into_iter().map(|u| (u.id, u)).collect();
+    pub async fn admin_leases(&self) -> Result<Vec<AdminLeaseView>> {
+        let users: HashMap<i64, User> = self.store.users().await?.into_iter().map(|u| (u.id, u)).collect();
         Ok(self
             .store
-            .active_leases()?
+            .active_leases()
+            .await?
             .into_iter()
             .filter_map(|l| {
                 let u = users.get(&l.user_id)?;
@@ -552,10 +559,11 @@ impl Pool {
 
     /// Any user's ready lease and its enabled owner, for an admin. This is the one lookup that
     /// skips the owner check of `resolve`; its callers check `adminUsers` first.
-    pub(crate) fn admin_lease(&self, lease_id: &str) -> Result<(User, Lease)> {
+    pub(crate) async fn admin_lease(&self, lease_id: &str) -> Result<(User, Lease)> {
         let lease = self
             .store
-            .lease(lease_id)?
+            .lease(lease_id)
+            .await?
             .filter(|l| l.status != LeaseStatus::Ended)
             .with_context(|| format!("no active lease {lease_id:?}"))?;
         if lease.status != LeaseStatus::Ready {
@@ -563,7 +571,8 @@ impl Pool {
         }
         let owner = self
             .store
-            .user_by_id(lease.user_id)?
+            .user_by_id(lease.user_id)
+            .await?
             .filter(|u| !u.disabled)
             .with_context(|| format!("the user of lease {} is disabled or removed", lease.id))?;
         Ok((owner, lease))
@@ -589,10 +598,10 @@ impl Pool {
 
     pub async fn install(&self, user: &User, lease_id: Option<&str>, source: AppSource) -> Result<InstalledApp> {
         // Fail fast on a bad lease before a download that may take minutes.
-        self.peek_lease(user, lease_id)?;
+        self.peek_lease(user, lease_id).await?;
         let app = match source {
             AppSource::Uploaded(id) => {
-                self.store.app(&id, user.id)?.with_context(|| format!("no uploaded app {id:?}"))?
+                self.store.app(&id, user.id).await?.with_context(|| format!("no uploaded app {id:?}"))?
             }
             AppSource::Url(url) => self.download_app(user, &url).await?,
         };
@@ -607,8 +616,8 @@ impl Pool {
 
     /// Refuses a new build when the user already keeps its build limit (`maxBuilds`, or
     /// `maxBuildsPerUser`).
-    pub fn check_build_room(&self, user: &User) -> Result<()> {
-        let held = self.store.count_apps(user.id)?;
+    pub async fn check_build_room(&self, user: &User) -> Result<()> {
+        let held = self.store.count_apps(user.id).await?;
         let limit = self.config.max_builds(&user.quota);
         if held >= limit {
             bail!(
@@ -626,8 +635,8 @@ impl Pool {
     /// Deletes one of the user's builds before it expires and frees its place in the build limit.
     /// Returns `false` when the user has no build `app_id`. A device that has the app installed
     /// keeps it: an install copies the build into the lease dir.
-    pub fn delete_build(&self, user: &User, app_id: &str) -> Result<bool> {
-        let Some(app) = self.store.take_app(app_id, user.id)? else { return Ok(false) };
+    pub async fn delete_build(&self, user: &User, app_id: &str) -> Result<bool> {
+        let Some(app) = self.store.take_app(app_id, user.id).await? else { return Ok(false) };
         self.remove_build_files(&app, "deleted");
         Ok(true)
     }
@@ -641,7 +650,7 @@ impl Pool {
     }
 
     async fn download_app(&self, user: &User, url: &str) -> Result<App> {
-        self.check_build_room(user)?;
+        self.check_build_room(user).await?;
         let parsed = reqwest::Url::parse(url).context("invalid url")?;
         if parsed.scheme() != "https" {
             bail!("only https URLs are accepted");
@@ -691,7 +700,7 @@ impl Pool {
             }
         };
         let app = App { id, user_id: user.id, filename, path: path.to_string_lossy().into_owned(), size: size as i64 };
-        self.store.insert_app(&app)?;
+        self.store.insert_app(&app).await?;
         Ok(app)
     }
 
@@ -702,10 +711,10 @@ impl Pool {
         let t = now();
         self.viewers.prune(t);
         self.viewers.recordings.prune(t);
-        for app in self.store.take_apps_before(t - self.config.app_retention_hours * 3600)? {
+        for app in self.store.take_apps_before(t - self.config.app_retention_hours * 3600).await? {
             self.remove_build_files(&app, "expired");
         }
-        for run in self.store.take_runs_before(t - self.config.evidence.retention_hours * 3600)? {
+        for run in self.store.take_runs_before(t - self.config.evidence.retention_hours * 3600).await? {
             let dir = crate::evidence::run_dir(&self.config, run.user_id, &run.id);
             if let Err(e) = std::fs::remove_dir_all(&dir)
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -714,11 +723,11 @@ impl Pool {
             }
         }
         let (from, to) = month_window(t);
-        for lease in self.store.active_leases()? {
-            let Some(user) = self.store.user_by_id(lease.user_id)? else { continue };
+        for lease in self.store.active_leases().await? {
+            let Some(user) = self.store.user_by_id(lease.user_id).await? else { continue };
             let busy =
                 self.runtime.lock().expect("runtime mutex").get(&lease.id).is_some_and(|rt| rt.op.try_lock().is_err());
-            let used = self.store.used_seconds(user.id, from, to, t)?;
+            let used = self.store.used_seconds(user.id, from, to, t).await?;
             let reason = if user.disabled {
                 Some("user_disabled")
             } else if !user.quota.monthly_unlimited && budget_exhausted(user.quota.monthly_minutes, used) {
@@ -745,25 +754,27 @@ impl Pool {
     /// After a restart no device process survives as ours: end recorded leases, then sweep
     /// simulators nobody owns.
     pub async fn recover(&self) -> Result<()> {
-        for run in self.store.fail_running_runs(now())? {
+        for run in self.store.fail_running_runs(now()).await? {
             tracing::warn!(run = %run.id, "run interrupted by the restart is marked as an error");
             let verdict = "server restarted during the run";
             let warning = "the server restarted during the run; only files written before that are kept";
-            if let Err(e) = self.close_run_with_error(&run, verdict, warning) {
+            if let Err(e) = self.close_run_with_error(&run, verdict, warning).await {
                 tracing::warn!(run = %run.id, "writing its manifest: {e:#}");
             }
         }
-        for lease in self.store.active_leases()? {
+        for lease in self.store.active_leases().await? {
             // The crash time is unknown; bill up to the last recorded activity, not the downtime.
-            self.store.end_lease(&lease.id, "server_restart", lease.last_activity_at.max(lease.started_at), true)?;
-            if let Some(user) = self.store.user_by_id(lease.user_id)?
+            self.store
+                .end_lease(&lease.id, "server_restart", lease.last_activity_at.max(lease.started_at), true)
+                .await?;
+            if let Some(user) = self.store.user_by_id(lease.user_id).await?
                 && let Ok(account) = self.account(&user)
             {
                 self.devices.destroy(&self.ctx(&lease, account)).await;
             }
         }
         let mut seen = HashSet::new();
-        for user in self.store.users()? {
+        for user in self.store.users().await? {
             let Ok(account) = self.account(&user) else { continue };
             if seen.insert(account.os_user.clone()) {
                 self.devices.cleanup_orphans(&account, &[]).await;
@@ -792,7 +803,7 @@ impl Pool {
     /// Releases every lease at once (graceful shutdown): cancels running flows and deletes devices.
     pub async fn release_all(&self, reason: &str) {
         let ids: Vec<String> =
-            self.store.active_leases().map(|ls| ls.into_iter().map(|l| l.id).collect()).unwrap_or_default();
+            self.store.active_leases().await.map(|ls| ls.into_iter().map(|l| l.id).collect()).unwrap_or_default();
         futures_util::future::join_all(ids.iter().map(|id| async move {
             if let Err(e) = self.release(id, reason).await {
                 tracing::warn!(lease = %id, "release on shutdown failed: {e:#}");

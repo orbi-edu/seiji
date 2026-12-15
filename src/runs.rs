@@ -230,12 +230,12 @@ impl Pool {
     }
 
     /// The bundle id to act on: the given one, or the app installed last on the lease.
-    pub fn app_or_default(&self, user: &User, lease_id: Option<&str>, given: Option<String>) -> Result<String> {
+    pub async fn app_or_default(&self, user: &User, lease_id: Option<&str>, given: Option<String>) -> Result<String> {
         if let Some(b) = given {
             valid_bundle_id(&b)?;
             return Ok(b);
         }
-        let lease = self.peek_lease(user, lease_id)?;
+        let lease = self.peek_lease(user, lease_id).await?;
         let rt = self.runtime_of(&lease.id).context("lease is being released")?;
         Self::default_app(&rt).context("no bundle_id given and no app installed on this lease")
     }
@@ -328,7 +328,7 @@ impl Pool {
         if !self.config.xctest.enabled {
             bail!("run_xctest is turned off on this host (xctest.enabled)");
         }
-        let app = self.store.app(app_id, user.id)?.with_context(|| format!("no uploaded app {app_id:?}"))?;
+        let app = self.store.app(app_id, user.id).await?.with_context(|| format!("no uploaded app {app_id:?}"))?;
         if let Some(name) = &opts.xctestrun
             && (!name.ends_with(".xctestrun")
                 || name.contains('/')
@@ -361,11 +361,14 @@ impl Pool {
         engine: Engine,
     ) -> Result<RunResult> {
         options.validate()?;
-        let user = self.fresh_user(user)?;
+        let user = self.fresh_user(user).await?;
         let ev = &self.config.evidence;
+        // Read the stored bytes first: the reservation lock is a std mutex and must not be held
+        // across the store await.
+        let kept = self.store.evidence_bytes(user.id).await?.max(0) as u64;
         let budget = {
             let mut reserved = self.evidence_reserved.lock().expect("reservation mutex");
-            let held = self.store.evidence_bytes(user.id)?.max(0) as u64 + reserved.get(&user.id).copied().unwrap_or(0);
+            let held = kept + reserved.get(&user.id).copied().unwrap_or(0);
             if held >= ev.max_bytes_per_user {
                 bail!(
                     "evidence quota full: {held} of {} bytes kept or reserved by running runs; runs expire {}h after they end",
@@ -378,7 +381,7 @@ impl Pool {
             budget
         };
         let _reservation = Reservation { pool: self, user_id: user.id, bytes: budget };
-        let lease = self.peek_lease(&user, lease_id)?;
+        let lease = self.peek_lease(&user, lease_id).await?;
         if !matches!(engine, Engine::Flow { .. }) {
             ios_lease(&lease, engine.tool())?;
         }
@@ -391,11 +394,11 @@ impl Pool {
 
     /// Writes an `error` manifest for a run that did not finish normally, so its partial evidence
     /// stays readable and counts against the quota.
-    pub(crate) fn close_run_with_error(&self, run: &RunRow, verdict: &str, warning: &str) -> Result<()> {
+    pub(crate) async fn close_run_with_error(&self, run: &RunRow, verdict: &str, warning: &str) -> Result<()> {
         let dir = evidence::run_dir(&self.config, run.user_id, &run.id);
         std::fs::create_dir_all(&dir)?;
-        let lease = self.store.lease(&run.lease_id)?;
-        let user = self.store.user_by_id(run.user_id)?.map(|u| u.name).unwrap_or_default();
+        let lease = self.store.lease(&run.lease_id).await?;
+        let user = self.store.user_by_id(run.user_id).await?.map(|u| u.name).unwrap_or_default();
         let device = match &lease {
             Some(l) => self.device_info(l),
             None => DeviceInfo {
@@ -429,7 +432,7 @@ impl Pool {
             warnings: vec![warning.to_string()],
         };
         evidence::write_manifest(&dir, &manifest)?;
-        self.store.finish_run(&run.id, "error", ended_at, dir_size(&dir) as i64, verdict)
+        self.store.finish_run(&run.id, "error", ended_at, dir_size(&dir) as i64, verdict).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -472,12 +475,12 @@ impl Pool {
         std::fs::create_dir_all(run.daemon_dir.join("steps"))?;
         let prepare = CmdSpec::sh(r#"set -e; mkdir -p "$1/steps"; : > "$1/.started""#, [run.tenant_dir.as_os_str()]);
         self.runner.run(&ctx.account, prepare, Duration::from_secs(30), cancel).await?.check("preparing the run")?;
-        self.store.insert_run(&run.row)?;
+        self.store.insert_run(&run.row).await?;
         match self.record_body(&run, options, input, engine).await {
             Ok(r) => Ok(r),
             Err(e) => {
                 let verdict = format!("{e:#}");
-                if let Err(close) = self.close_run_with_error(&run.row, &verdict, "recording the run failed") {
+                if let Err(close) = self.close_run_with_error(&run.row, &verdict, "recording the run failed").await {
                     tracing::warn!(run = %run.row.id, "closing a failed run: {close:#}");
                 }
                 Err(e.context(format!("run {} failed while recording its evidence", run.row.id)))
@@ -605,7 +608,7 @@ impl Pool {
         evidence::write_manifest(daemon_dir, &manifest)?;
         let (_, manifest_sha256) = evidence::sha256_file(&daemon_dir.join(evidence::MANIFEST))?;
         let bytes = dir_size(daemon_dir) as i64;
-        self.store.finish_run(&run.row.id, &manifest.status, manifest.ended_at, bytes, &manifest.verdict)?;
+        self.store.finish_run(&run.row.id, &manifest.status, manifest.ended_at, bytes, &manifest.verdict).await?;
         tracing::info!(run = %run.row.id, lease = %lease.id, status = %manifest.status, bytes, "run recorded");
         Ok(RunResult { manifest, manifest_sha256, screenshot })
     }
@@ -703,18 +706,24 @@ impl Pool {
         }
     }
 
-    pub fn list_runs(&self, user: &User, status: Option<&str>, tag: Option<&str>, limit: i64) -> Result<Vec<RunView>> {
+    pub async fn list_runs(
+        &self,
+        user: &User,
+        status: Option<&str>,
+        tag: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<RunView>> {
         if let Some(s) = status
             && !["running", "passed", "failed", "error", "cancelled"].contains(&s)
         {
             bail!("status must be running, passed, failed, error or cancelled");
         }
-        Ok(self.store.runs(user.id, status, tag, limit.clamp(1, 200))?.into_iter().map(RunView::from).collect())
+        Ok(self.store.runs(user.id, status, tag, limit.clamp(1, 200)).await?.into_iter().map(RunView::from).collect())
     }
 
     /// The manifest of one of the caller's runs.
-    pub fn run_manifest(&self, user: &User, run_id: &str) -> Result<(Manifest, PathBuf)> {
-        let run = self.store.run(run_id, user.id)?.with_context(|| format!("no run {run_id:?} for you"))?;
+    pub async fn run_manifest(&self, user: &User, run_id: &str) -> Result<(Manifest, PathBuf)> {
+        let run = self.store.run(run_id, user.id).await?.with_context(|| format!("no run {run_id:?} for you"))?;
         if run.status == "running" {
             bail!("run {run_id} is still running");
         }
@@ -723,8 +732,8 @@ impl Pool {
     }
 
     /// Absolute path of a file that the run's manifest lists.
-    pub fn run_file(&self, user: &User, run_id: &str, rel: &str) -> Result<(PathBuf, u64)> {
-        let (manifest, dir) = self.run_manifest(user, run_id)?;
+    pub async fn run_file(&self, user: &User, run_id: &str, rel: &str) -> Result<(PathBuf, u64)> {
+        let (manifest, dir) = self.run_manifest(user, run_id).await?;
         if rel == evidence::MANIFEST {
             let path = dir.join(evidence::MANIFEST);
             let len = std::fs::metadata(&path)?.len();

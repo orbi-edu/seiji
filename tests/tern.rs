@@ -173,7 +173,7 @@ async fn the_panel_opens_the_screen_beside_it_and_releases_the_device() {
         return;
     };
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
+    let token = add_user(&env, "alice", QUOTA).await;
     let c = client(&env, &token).await;
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     let lease_id = lease["lease_id"].as_str().unwrap().to_string();
@@ -209,8 +209,8 @@ async fn admin_sees_users_tab_edits_and_saves_limits() {
         return;
     };
     let env = setup_with(2, json!({ "adminUsers": ["alice"], "maxBuildsPerUser": 10 })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    let _bob_token = add_user(&env, "bob", QUOTA);
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    let _bob_token = add_user(&env, "bob", QUOTA).await;
 
     let mut t = Tern::start(bin.clone(), &env, &alice_token).await;
     t.ctl(&["plugins", "run", "plugin.seiji.devices"]).await;
@@ -257,14 +257,14 @@ async fn admin_sees_users_tab_edits_and_saves_limits() {
     t.wait_text("Saved limits", "sf-dock").await;
 
     // Verify DB: bob's quota changed, alice's unchanged.
-    let bob = env.pool.store.user_by_name("bob").unwrap().unwrap();
+    let bob = env.pool.store.user_by_name("bob").await.unwrap().unwrap();
     assert_eq!(bob.quota.max_concurrent, 2, "bob max_concurrent");
     assert_eq!(bob.quota.max_builds, Some(11), "bob max_builds");
     assert!(bob.quota.monthly_unlimited, "bob monthly_unlimited");
     assert_eq!(bob.quota.monthly_minutes, QUOTA.monthly_minutes, "bob monthly_minutes preserved");
     assert_eq!(bob.quota.max_lease_minutes, QUOTA.max_lease_minutes, "bob lease unchanged");
     assert_eq!(bob.quota.idle_minutes, QUOTA.idle_minutes, "bob idle unchanged");
-    let alice = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let alice = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     assert_eq!(alice.quota.max_concurrent, QUOTA.max_concurrent, "alice unchanged");
     assert!(!alice.quota.monthly_unlimited, "alice not unlimited");
 
@@ -275,7 +275,7 @@ async fn admin_sees_users_tab_edits_and_saves_limits() {
     t.ctl(&["key", "escape"]).await;
     t.wait_for("edit dismissed after cancel", ".tn-pane.on .sf-main .sf-card-head", |s| !s.contains("Edit limits"))
         .await;
-    assert_eq!(env.pool.store.user_by_name("bob").unwrap().unwrap().quota.max_concurrent, 2);
+    assert_eq!(env.pool.store.user_by_name("bob").await.unwrap().unwrap().quota.max_concurrent, 2);
 
     // Default drops bob's own build limit.
     t.ctl(&["key", "e"]).await;
@@ -284,7 +284,7 @@ async fn admin_sees_users_tab_edits_and_saves_limits() {
     t.wait_text("(server default)", "sf-main").await;
     t.ctl(&["key", "enter"]).await;
     let deadline = Instant::now() + Duration::from_secs(15);
-    while env.pool.store.user_by_name("bob").unwrap().unwrap().quota.max_builds.is_some() {
+    while env.pool.store.user_by_name("bob").await.unwrap().unwrap().quota.max_builds.is_some() {
         assert!(Instant::now() < deadline, "bob's build limit was not reset");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -305,8 +305,8 @@ async fn admin_watches_another_users_device_from_the_users_tab() {
         return;
     };
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
-    let bob_token = add_user(&env, "bob", QUOTA);
+    let alice_token = add_user(&env, "alice", QUOTA).await;
+    let bob_token = add_user(&env, "bob", QUOTA).await;
     let c = client(&env, &bob_token).await;
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     let lease_id = lease["lease_id"].as_str().unwrap().to_string();
@@ -352,7 +352,7 @@ async fn admin_changes_the_viewer_settings_from_the_users_tab() {
     };
     let webrtc = json!({"enabled": false, "bind": "127.0.0.1", "ports": [50990, 50999]});
     let env = setup_with(2, json!({ "adminUsers": ["alice"], "viewer": {"webrtc": webrtc} })).await;
-    let alice_token = add_user(&env, "alice", QUOTA);
+    let alice_token = add_user(&env, "alice", QUOTA).await;
     let settings = || async {
         let url = format!("{}/v1/admin/viewer", env.url);
         let resp = reqwest::Client::new().get(url).bearer_auth(&alice_token).send().await.unwrap();
@@ -401,8 +401,8 @@ async fn non_admin_does_not_see_users_tab_or_admin_data() {
         return;
     };
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let _alice_token = add_user(&env, "alice", QUOTA);
-    let bob_token = add_user(&env, "bob", QUOTA);
+    let _alice_token = add_user(&env, "alice", QUOTA).await;
+    let bob_token = add_user(&env, "bob", QUOTA).await;
 
     let mut t = Tern::start(bin, &env, &bob_token).await;
     t.ctl(&["plugins", "run", "plugin.seiji.devices"]).await;
