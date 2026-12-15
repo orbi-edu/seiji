@@ -33,7 +33,7 @@
 | `seiji serve` | daemon account `seiji` (launchd `UserName`) | It owns the data directory and is the only account sudoers lets run the root helpers. |
 | `seiji user …`, `seiji usage` | daemon account: `sudo -u seiji seiji …` | They open `seiji.db` for writing (WAL mode, table creation), with umask `077`. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
-| `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates macOS accounts and groups. On Linux it refuses with `os_user isolation is not supported on Linux yet`. |
+| `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
 | `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
@@ -141,19 +141,29 @@ total                3264.0                          40.80
 sudo seiji tenant provision [-c PATH] <name>
 ```
 
-Only for `os_user` isolation. Creates or repairs the tenant account `<isolation.userPrefix><name>`:
+Only for `os_user` isolation. Creates or repairs the tenant account `<isolation.userPrefix><name>`. The account name may use only `[A-Za-z0-9_-]` and may not start with `-`. On macOS:
 
 1. Creates the group `seiji-tenants` if it does not exist (`dseditgroup`).
 2. Creates the account with `dscl` if it does not exist: uid one above the highest existing uid (at least 600), primary group 20 (`staff`), home `/Users/<account>` and shell `/usr/bin/false`. Then adds it to `seiji-tenants`.
 3. Disables authentication (`AuthenticationAuthority ;DisabledUser;`), hides it from the login window (`IsHidden 1`), creates its home and sets the home to mode `700`.
 4. Checks the result with the same rules as the root helpers: the account exists, has uid 501 or more, is in `seiji-tenants` and is not in `admin`.
 
-Running it again on a tenant account is safe; it repairs the disabled authentication authority, the hidden flag, the home and its mode. It refuses an existing account that is not already a tenant account (not in `seiji-tenants`, an admin, or a uid below 501): `"<account>" already exists and is not a Seiji tenant account; refusing to change it`. Without root it fails with `must run as root (through sudo)`.
+On Linux:
+
+1. Creates the group `seiji-tenants` if it does not exist (`groupadd --system`).
+2. Creates the account with `useradd` if it does not exist: uid from `useradd` (1000 or more on common distributions), primary group `seiji-tenants`, home `/home/<account>`.
+3. Locks the password, sets the shell to `/usr/sbin/nologin` and the primary group to `seiji-tenants`, and adds the account to `kvm` when the group exists (`usermod`).
+4. Checks the result with the same rules as the root helpers: the account exists, has uid 1000 or more, is in `seiji-tenants` and is not in `sudo`, `wheel`, `adm` or the root group.
+5. Sets the home to mode `700`. It creates a missing home, and refuses a home that is a symlink, not a directory, or owned by another account.
+
+Running it again on a tenant account is safe; it repairs the disabled authentication (macOS) or locked password and shell (Linux), the hidden flag (macOS), the home and its mode. It refuses an existing account that is not already a tenant account (not in `seiji-tenants`, an admin, or a uid below the minimum): `"<account>" already exists and is not a Seiji tenant account; refusing to change it`. Without root it fails with `must run as root (through sudo)`.
 
 ```text
 macOS account seiji-alice ready (uid 601, home /Users/seiji-alice)
 next: seiji user add alice
 ```
+
+On Linux the first line starts with `Linux account`.
 
 ## `seiji doctor`
 
@@ -361,11 +371,11 @@ Caused by:
 
 ## Root helpers (internal)
 
-`seiji exec-as`, `seiji exec-drop` and `seiji kill-as` are hidden from `--help`. They are internal: only the daemon calls them, and only through sudo. Do not call them by hand or from scripts. They never read the config, because the daemon account can change files it owns. Each one starts by checking that it runs as root (`must run as root (through sudo)`) and that the target is a tenant account: it exists, has uid 501 or more, is in `seiji-tenants` and is not in `admin`.
+`seiji exec-as`, `seiji exec-drop` and `seiji kill-as` are hidden from `--help`. They are internal: only the daemon calls them, and only through sudo. Do not call them by hand or from scripts. They never read the config, because the daemon account can change files it owns. Each one starts by checking that it runs as root (`must run as root (through sudo)`) and that the target is a tenant account: it exists, has uid 501 or more (1000 on Linux), is in `seiji-tenants` and is not an admin (`admin` on macOS; `sudo`, `wheel`, `adm` or the root group on Linux).
 
 | Helper | How the daemon reaches it | What it does |
 |---|---|---|
-| `seiji exec-as <account> [--pidfile P] [--cwd D] [--env K=V]... -- <command>...` | `sudo -n /usr/local/bin/seiji exec-as …`, allowed by `/etc/sudoers.d/seiji` | Re-runs itself as `exec-drop` through `launchctl asuser <uid>`, so the command joins the tenant account's launchd domain, where its CoreSimulator service lives. |
+| `seiji exec-as <account> [--pidfile P] [--cwd D] [--env K=V]... -- <command>...` | `sudo -n /usr/local/bin/seiji exec-as …`, allowed by `/etc/sudoers.d/seiji` | On macOS, re-runs itself as `exec-drop` through `launchctl asuser <uid>`, so the command joins the tenant account's launchd domain, where its CoreSimulator service lives. On Linux, there is no such domain: it does what `exec-drop` does, in the same process. |
 | `seiji exec-drop` (same arguments) | Only from `exec-as`, already root; not in sudoers | Starts a new session, drops to the tenant account and checks that it cannot regain root. Then, as the tenant, it changes to `--cwd` (default: the account's home), writes the process-group id to `--pidfile` (mode `0644`), sets umask `077`, and runs the command with a cleared environment. |
 | `seiji kill-as <account> <pgid> <signal>` | `sudo -n /usr/local/bin/seiji kill-as …`, allowed by sudoers | Drops to the tenant account and signals the process group, so the kernel lets it reach only that account's processes. Refuses a pgid of 1 or less. A group that is already gone is not an error. |
 

@@ -1,0 +1,39 @@
+# /etc/systemd/system/seiji.service: the Seiji daemon on Linux, the counterpart of
+# deploy/dev.seiji.daemon.plist on macOS.
+#   sudo install -m 644 deploy/seiji.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now seiji
+#
+# Hardening keeps sudo working: under os_user the daemon runs `sudo -n seiji exec-as|kill-as`,
+# and sudo is setuid root. So the unit sets no NoNewPrivileges=, and none of the options that
+# systemd may enforce with no_new_privs for a service that does not run as root
+# (PrivateDevices=, ProtectKernelTunables=, ProtectKernelModules=, ProtectKernelLogs=,
+# ProtectClock=, ProtectHostname=, RestrictSUIDSGID=, RestrictNamespaces=, RestrictRealtime=,
+# RestrictAddressFamilies=, LockPersonality=, MemoryDenyWriteExecute=, SystemCallFilter=,
+# SystemCallArchitectures=). PrivateDevices= would also hide /dev/kvm.
+# No ProtectHome= either: tenant homes are under /home, and the emulators write there.
+[Unit]
+Description=Seiji: iOS simulators and Android emulators for AI agents
+Documentation=https://github.com/wiljafor1/seiji/blob/main/docs/install.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=seiji
+Group=seiji
+ExecStart=/usr/local/bin/seiji serve --config /usr/local/etc/seiji/seiji.json
+Environment=RUST_LOG=seiji=info
+Restart=always
+RestartSec=5
+# On SIGTERM Seiji releases every device (server_shutdown) before it exits. Only the daemon gets
+# SIGTERM (mixed); what is left of its processes gets SIGKILL after the timeout.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=120
+# /usr, /boot and /etc read-only for the daemon and everything it starts, root helpers included.
+# The data directory stays writable.
+ProtectSystem=full
+ReadWritePaths=/usr/local/var/seiji
+PrivateTmp=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

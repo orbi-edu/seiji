@@ -1,6 +1,6 @@
 # Install
 
-This document tells you how to install Seiji on one Mac, an AWS EC2 Mac host for production, and how to run it on a laptop for development. You prepare the host (Xcode, AXe, optionally Java and Maestro, optionally the Android SDK), install the binary, create the daemon account, the config, the sudoers rule and the users, check the host with `seiji doctor`, start the launchd service, put TLS in front, and connect the agents. [configuration.md](configuration.md) is the reference of every key, [cli.md](cli.md) of every command, and [security.md](security.md) explains why the accounts and permissions are set up this way.
+This document tells you how to install Seiji on one Mac, an AWS EC2 Mac host for production, and how to run it on a laptop for development. You prepare the host (Xcode, AXe, optionally Java and Maestro, optionally the Android SDK), install the binary, create the daemon account, the config, the sudoers rule and the users, check the host with `seiji doctor`, start the launchd service, put TLS in front, and connect the agents. A Linux host serves Android only; [step 16](#16-linux-host-android-only) lists what differs there. [configuration.md](configuration.md) is the reference of every key, [cli.md](cli.md) of every command, and [security.md](security.md) explains why the accounts and permissions are set up this way.
 
 ## Contents
 
@@ -19,6 +19,7 @@ This document tells you how to install Seiji on one Mac, an AWS EC2 Mac host for
 13. [Upgrade](#13-upgrade)
 14. [Uninstall](#14-uninstall)
 15. [Local development (shared mode)](#15-local-development-shared-mode)
+16. [Linux host (Android only)](#16-linux-host-android-only)
 
 > **Not tested:** These paths have not been verified on a real host. (1) Under `isolation.mode: "os_user"`, Seiji runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. (2) Under `os_user`, AXe and `simctl io recordVideo` run as a tenant account through `exec-as`. `seiji doctor <user>` is the check for both; `isolation.mode: "shared"` is the fallback ([step 9](#9-check-the-host-with-seiji-doctor)). (3) The exact JSON of `xcrun xcresulttool get test-results tests`. Seiji's parser is tolerant: an unknown shape gives a `run_xctest` run without per-test steps, but the `.xcresult` is still kept. (4) Android emulators on an EC2 Mac (Hypervisor.framework on bare metal). Run `seiji doctor <user> --platform android` before you offer Android.
 
@@ -360,7 +361,7 @@ seiji ALL=(root) NOPASSWD: /usr/local/bin/seiji exec-as *, /usr/local/bin/seiji 
    sudo -l -U seiji
    ```
 
-If you change `isolation.helper`, change both paths in the rule to the same value. Both helpers refuse any target account that is not in `seiji-tenants`, is an admin, or has a uid below 501. [cli.md](cli.md#root-helpers-internal) describes them.
+If you change `isolation.helper`, change both paths in the rule to the same value. Both helpers refuse any target account that is not in `seiji-tenants`, is an admin, or has a uid below 501 (1000 on Linux). [cli.md](cli.md#root-helpers-internal) describes them.
 
 ## 8. Add users
 
@@ -657,3 +658,130 @@ Keep these in mind:
 - Every device, every AXe command, every Maestro flow and every XCTest bundle runs as you. They can read what you can read.
 - At each start, `seiji serve` deletes every simulator in your device set whose name starts with `seiji-`. Do not give your own simulators that prefix.
 - `cargo test` runs the end-to-end tests over real HTTP and MCP with a fake device layer (`FakeDevices` in `tests/common/mod.rs`) and a stub `maestro`. It needs no simulator and no AXe.
+
+## 16. Linux host (Android only)
+
+A Linux host runs Android emulators; it has no iOS. It uses the same paths as a Mac: the binary in `/usr/local/bin/seiji`, the config in `/usr/local/etc/seiji/seiji.json` and the data in `/usr/local/var/seiji`. So the same sudoers file and the same `isolation.helper` work. The steps above apply, except the ones below. The commands are for Debian and Ubuntu; other distributions have the same tools under other package names.
+
+> **Not tested:** Android emulators as a tenant account on a real Linux host. Run `seiji doctor <user> --platform android` for each user before you give out the token.
+
+### Packages and KVM
+
+1. Check that the host has KVM. Bare metal has it; a virtual machine needs nested virtualization. The device must exist:
+   ```sh
+   ls -l /dev/kvm
+   ```
+2. Install Java 17 for the SDK tools and Maestro, `zip` for `evidence.zip`, `unzip` for the SDK, and `sudo`:
+   ```sh
+   sudo apt-get install -y openjdk-17-jdk-headless zip unzip sudo
+   ```
+3. Install the Android SDK as in [Android SDK and AVDs](#android-sdk-and-avds-optional), with these changes: the "Command line tools only" package for Linux (`commandlinetools-linux-*_latest.zip`); `JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64` (`-arm64` on arm64); the system image `system-images;android-35;google_apis;x86_64` on an x86_64 host; and the tenant group from `groupadd`:
+   ```sh
+   sudo groupadd --system seiji-tenants
+   ```
+   `chown -R root:seiji-tenants /opt/android-avd` then works as on a Mac.
+4. Check that the emulator can use KVM:
+   ```sh
+   /opt/android-sdk/emulator/emulator -accel-check
+   ```
+
+`/dev/kvm` belongs to the group `kvm` on most distributions. `seiji tenant provision` adds each tenant account to it. In shared mode the emulators run as the daemon account, so add `seiji` to it yourself (after you create the account):
+
+```sh
+sudo usermod --append --groups kvm seiji
+```
+
+### Binary and daemon account
+
+1. Install the binary owned by root (Linux has no `wheel` group on Debian and Ubuntu). There is no `seiji-sim` on Linux:
+   ```sh
+   sudo install -o root -g root -m 755 seiji /usr/local/bin/seiji
+   ```
+2. Create the daemon account, a system account with no login shell. Its home `/var/lib/seiji` holds the emulator and Maestro files in shared mode:
+   ```sh
+   sudo useradd --system --user-group --home-dir /var/lib/seiji --create-home --shell /usr/sbin/nologin seiji
+   ```
+3. Check that it is not in `sudo`, `wheel`, `adm` or `seiji-tenants`:
+   ```sh
+   id seiji
+   ```
+4. Create the directories. There is no log file: the daemon logs to the journal.
+   ```sh
+   sudo mkdir -p /usr/local/var/seiji /usr/local/etc/seiji
+   ```
+   ```sh
+   sudo chown seiji /usr/local/var/seiji
+   ```
+5. Write the config as in [step 6](#6-write-the-config-file), with `sudo install -o root -g root -m 644`. Remove the `ios` section, set `capacity.ios` to `0`, and leave out `axe` and `viewer` (the viewer works on iOS only).
+
+### Sudoers and tenant accounts
+
+[`deploy/sudoers.seiji`](../deploy/sudoers.seiji) works unchanged: the helper path is the same. Install it as in [step 7](#7-install-the-sudoers-rule). Debian, Ubuntu and Fedora read `/etc/sudoers.d` by default; check that `/etc/sudoers` has the line `@includedir /etc/sudoers.d` (or `#includedir`).
+
+`sudo seiji tenant provision alice` works as on a Mac, with the Linux tools ([cli.md](cli.md#seiji-tenant-provision)): it creates the group with `groupadd` if needed, and the account `seiji-alice` with `useradd`: uid 1000 or higher, primary group `seiji-tenants`, home `/home/seiji-alice` with mode `700`. Then it locks the password, sets the shell to `/usr/sbin/nologin`, and adds the account to `kvm` when the group exists. Tenant accounts need uid 1000 or higher and must not be in `sudo`, `wheel`, `adm` or the root group.
+
+### Run the daemon with systemd
+
+[`deploy/seiji.service`](../deploy/seiji.service) is the counterpart of the launchd plist. It runs `/usr/local/bin/seiji serve --config /usr/local/etc/seiji/seiji.json` as `seiji` at boot, restarts it when it exits (`Restart=always`), sends `SIGTERM` to the daemon only and gives it 120 s to release devices (`KillMode=mixed`, `TimeoutStopSec=120`), and sets `RUST_LOG=seiji=info`. It makes `/usr`, `/boot` and `/etc` read-only for the daemon and everything it starts, except `/usr/local/var/seiji` (`ProtectSystem=full`, `ReadWritePaths=`), and gives the service its own `/tmp`. It does not set `NoNewPrivileges=`: under `os_user` the daemon reaches the root helpers through sudo, which is setuid root. The comments in the file list the other options it leaves out and why.
+
+1. Install the unit:
+   ```sh
+   sudo install -m 644 deploy/seiji.service /etc/systemd/system/
+   ```
+2. Load it, and start it now and at boot:
+   ```sh
+   sudo systemctl daemon-reload
+   ```
+   ```sh
+   sudo systemctl enable --now seiji
+   ```
+3. Check that it runs, and read the log. It ends with `seiji listening on http://127.0.0.1:4780/mcp`:
+   ```sh
+   systemctl status seiji
+   ```
+   ```sh
+   journalctl -u seiji -e
+   ```
+
+| Task | Command |
+|---|---|
+| Restart (graceful: devices are released with `server_shutdown`) | `sudo systemctl restart seiji` |
+| Stop | `sudo systemctl stop seiji` |
+| Stop and do not start at boot | `sudo systemctl disable --now seiji` |
+
+To upgrade, install the new binary as above and restart. To uninstall, run `sudo systemctl disable --now seiji`, remove the unit and the sudoers rule, delete each tenant account with `sudo userdel -r seiji-alice`, then `sudo groupdel seiji-tenants`, `sudo userdel -r seiji`, and the directories and the binary as on a Mac.
+
+### Block the instance metadata service
+
+On a cloud instance, a Maestro flow or an app in an emulator can reach the instance metadata service at `169.254.169.254` (and `fd00:ec2::254` on AWS over IPv6). The emulator's network traffic leaves through sockets of the emulator process, so it belongs to the tenant account. This rule refuses both addresses to the daemon account (owner `seiji`) and to every tenant account (primary group `seiji-tenants`). Root and your admin account keep access.
+
+1. Write the rule to `/etc/nftables.d/seiji-metadata.nft` (create the directory with `sudo mkdir -p /etc/nftables.d`):
+   ```text
+   table inet seiji_metadata {
+     chain output {
+       type filter hook output priority filter; policy accept;
+       ip daddr 169.254.169.254 meta skuid "seiji" reject
+       ip daddr 169.254.169.254 meta skgid "seiji-tenants" reject
+       ip6 daddr fd00:ec2::254 meta skuid "seiji" reject
+       ip6 daddr fd00:ec2::254 meta skgid "seiji-tenants" reject
+     }
+   }
+   ```
+2. Check it and load it:
+   ```sh
+   sudo nft -c -f /etc/nftables.d/seiji-metadata.nft && sudo nft -f /etc/nftables.d/seiji-metadata.nft
+   ```
+3. Load it at boot: add `include "/etc/nftables.d/seiji-metadata.nft"` to `/etc/nftables.conf`, then:
+   ```sh
+   sudo systemctl enable nftables
+   ```
+4. Check that the daemon account is refused: curl fails at once with `Couldn't connect to server`. Do the same with `sudo -u seiji-alice` for a tenant account.
+   ```sh
+   sudo -u seiji curl -sS -m 3 http://169.254.169.254/
+   ```
+5. See the uid and gid that nft resolved; with `counter` added before `reject`, it also counts the refused packets:
+   ```sh
+   sudo nft list table inet seiji_metadata
+   ```
+
+Create the accounts before you load the rule: nft resolves the names when it loads the file. The rule does not replace step 8 of the [operator checklist](security.md#operator-checklist): still give the instance no IAM role with permissions.

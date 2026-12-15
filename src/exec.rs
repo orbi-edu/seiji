@@ -1,7 +1,7 @@
 //! Running host commands for a tenant.
 //!
 //! In `os_user` isolation every command goes through `sudo -n <helper> exec-as <account> -- ...`,
-//! which runs it as the tenant's macOS account inside that account's launchd domain (so
+//! which runs it as the tenant's OS account; on macOS inside that account's launchd domain (so
 //! CoreSimulator uses the tenant's own device set). In `shared` isolation commands run directly
 //! as the daemon's account. Either way each command leads its own process group so it can be
 //! killed as a whole on timeout, cancellation or lease release.

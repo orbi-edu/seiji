@@ -63,7 +63,7 @@
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | not started | | |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
-| L2 | not started | | |
+| L2 | done | | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
 | K1 | not started | | |
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
@@ -375,6 +375,32 @@ Behaviour does not change.
 - **Tests:** the helper argument and validation tests on Linux; a root test in CI on the Linux
   runner (it has passwordless sudo) that provisions a tenant and runs a command as it.
 - **Done:** both CI jobs pass; `seiji doctor` for a tenant on a real Linux host at I1.
+- **Notes:**
+  - `src/tenant.rs` has no `mod unsupported` any more. The rules are one pure function,
+    `check_tenant(name, uid, groups, tenant_gid, admin_gids)`, shared by both systems;
+    `validate_tenant`, `exec_drop`, `drop_to`, `kill_as` are shared too. Only `exec_as` (Linux: it
+    calls `exec_drop`), `admin_gids`, `provision` and a few constants (`MIN_TENANT_UID`,
+    `TENANT_PATH`, `TENANT_SHELL`, `OS_NAME`) differ by `cfg(target_os = "macos")`.
+  - Linux admin groups: gid 0 plus `sudo`, `wheel`, `adm` where they exist (looked up by name).
+  - Linux `provision`: `groupadd --system seiji-tenants`; `useradd --create-home --home-dir
+    /home/<account> --gid seiji-tenants`; then `usermod --lock --shell /usr/sbin/nologin --gid
+    seiji-tenants [--append --groups kvm]`; home mode `0700`. The primary group is
+    `seiji-tenants` so the nftables metadata rule in install.md can match tenant sockets with
+    `meta skgid`. Account names may not start with `-` (both systems).
+  - Same paths on Linux as on macOS (`/usr/local/bin/seiji`, `/usr/local/etc/seiji/seiji.json`,
+    `/usr/local/var/seiji`), so the rule in `deploy/sudoers.seiji` is unchanged. The daemon account is a
+    system account with home `/var/lib/seiji`. Logs go to the journal.
+  - `deploy/seiji.service`: `KillMode=mixed` (only the daemon gets `SIGTERM`, like launchd),
+    `TimeoutStopSec=120`, `ProtectSystem=full` with `ReadWritePaths=/usr/local/var/seiji`,
+    `PrivateTmp=yes`, `ProtectControlGroups=yes`. No `NoNewPrivileges=` and no option that may
+    imply it (sudo is setuid), no `ProtectHome=` (tenant homes in `/home`). C6 can install it
+    as is.
+  - `scripts/ci-linux-root.sh <binary>` (root) is the root test; the CI step builds the debug
+    binary first. It changes the machine: run it only on a runner or in a container.
+  - Some user-facing strings still say "macOS account" on Linux: `user … has no macOS account`
+    (`src/exec.rs`, `src/pool.rs`) and `macOS account … is missing` (`src/pool.rs`). They were
+    left as they are because `src/pool.rs` was being rewritten in parallel; a later step can
+    change them with their docs (mcp.md, troubleshooting.md, configuration.md, concepts.md).
 
 ## Control node
 
