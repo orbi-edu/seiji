@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod db;
+pub mod s3;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -446,7 +447,8 @@ pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 /// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the node
 /// API and the enrollment endpoint (reading the deny list and the certificate files every
 /// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
-/// node's HTTP URL. It stops with `shutdown`.
+/// node's HTTP URL. A `storage` section uses the keys of the test's S3 server ([`s3`]). It
+/// stops with `shutdown`.
 async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -458,7 +460,11 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
     let store = Arc::new(Store::open(&config).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
     let fake = Arc::new(fake);
-    let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));
+    let mut pool = Pool::new(config.clone(), store, runner, fake.clone());
+    if let Some(storage) = &config.storage {
+        pool.storage = Some(s3::storage(storage));
+    }
+    let pool = Arc::new(pool);
     seiji::cluster::start(&pool, shutdown.child_token()).await.unwrap();
     let node_api = seiji::node_api::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
     let enroll = seiji::join::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();

@@ -420,7 +420,7 @@ and fix nothing that conditional writes do not.
 | Job | How | Why it is safe from many nodes |
 |---|---|---|
 | Lost nodes | Every node, every 15 s: `UPDATE nodes SET state = 'lost' WHERE state IN ('active', 'draining') AND heartbeat_at < unixepoch() - :lost RETURNING id`, then `end_lease(…, 'worker_lost')` for each active lease of every `lost` node, ended at its last activity. A node with an operator's state (pending, removed) is never marked. | Only one write changes each row. `end_lease` is conditional, so a lease ends once. |
-| Retention | Every node, hourly with jitter: claim due builds and runs with `UPDATE … SET deleting_by = :me, deleting_at = unixepoch() WHERE … AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600) RETURNING id`, delete their S3 objects, then the rows. Until builds and evidence move to S3 (C10), a node claims only the items on its own disk (`apps.node_id`, the home node of a run's lease). | A claim gives each item to one node; an item whose node died is claimed again after 10 minutes; deleting a missing S3 object is not an error. |
+| Retention | Every node, hourly with jitter: claim due builds and runs with `UPDATE … SET deleting_by = :me, deleting_at = unixepoch() WHERE … AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600) RETURNING id`, delete their S3 objects, then the rows. A node with `storage` claims any item in S3; an item not in S3 (no `storage`, or an upload that has not gone through) only the node whose disk has it (`apps.node_id`, the home node of a run's lease). | A claim gives each item to one node; an item whose node died is claimed again after 10 minutes; deleting a missing S3 object is not an error. |
 | Schema migrations | The first node that starts with a newer schema runs each migration as one request that checks and raises `meta.schema_version`. | A second node finds the version already raised. |
 | Model checks | Every node, for itself, at start and when the catalog changes. | Nothing shared. |
 | Update rollout | The `rollout` row and the nodes themselves ([The rollout](#the-rollout)). | A node may start its update only by taking its turn in one conditional write. |
@@ -518,17 +518,25 @@ Whatever the packaging:
 
 | Object | Key | Written by | Read by |
 |---|---|---|---|
-| A build | `apps/<user id>/<app id>/<file name>` | the receiving node of `POST /v1/apps`, or the home node for `install_app` with `url` | the home node at install time |
-| A run's files | `runs/<user id>/<run id>/<path>`, plus `manifest.json` | the home node, after the evidence copy (`copy_out`), before the run is marked ended | any node, for the downloads |
+| A build | `<prefix>apps/<user id>/<app id>/<file name>` | the receiving node of `POST /v1/apps`, or the home node for `install_app` with `url` | the home node at install time |
+| A run's files | `<prefix>runs/<user id>/<run id>/<path>`, plus `manifest.json` | the home node, after the evidence copy (`copy_out`), before the run is marked ended | any node, for the downloads |
 
 - Every rule of [Evidence](../../AGENTS.md) stays: files come out of the tenant only through
   `copy_out`, only manifest files are served, only to their owner, and every byte counts against
   `evidence.maxBytesPerUser` (now summed over `runs` across the cluster).
 - Downloads stream from S3 through the node; S3 is never exposed and links stay Seiji URLs.
+  `evidence.zip` is built from the run's objects at each request, not kept, and `report.md`
+  comes from the stored manifest, so neither costs budget.
+- A run in progress is refused on every node. A build or a run whose upload failed waits on its
+  node, which serves it and uploads it later; other nodes refuse it until then.
 - Retention deletes the rows and the objects (any node, each item claimed once). A lifecycle rule on the bucket
   deletes anything older than the longest retention, as a backstop.
-- Nodes outside AWS (Mac minis) get credentials through IAM Roles Anywhere with a certificate
-  from Seiji's CA, so no long-lived access key sits on a host.
+- Credentials come from the AWS chain of the daemon account, never from `seiji.json`. Nodes
+  outside AWS (Mac minis) get them through IAM Roles Anywhere (`credential_process` with
+  `aws_signing_helper`) with a certificate the trust anchor accepts, so no long-lived access key
+  sits on a host.
+- Built in C10: `src/storage.rs` (SigV4-signed URLs with `rusty-s3` over the daemon's `reqwest`),
+  [configuration.md](../configuration.md#storage), [architecture.md](../architecture.md#builds-and-run-files-in-storage).
 
 ## Networks
 
@@ -650,9 +658,9 @@ them, `seiji serve` runs as today: one node, a local SQLite file.
       "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
     },
     "heartbeatSeconds": 5,
-    "workerLostSeconds": 60,
-    "blobs": { "s3Bucket": "…", "region": "…", "prefix": "seiji/" }
+    "workerLostSeconds": 60
   },
+  "storage": { "bucket": "…", "region": "…", "prefix": "seiji/" },
   "store": {
     "kind": "rqlite",
     "url": "https://127.0.0.1:4001",

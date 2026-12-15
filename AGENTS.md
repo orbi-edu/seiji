@@ -25,6 +25,7 @@ Read these documents before you change a component:
 | `src/ca.rs`, `src/node_api.rs`, `src/join.rs`, `/node/v1/…` routes | [docs/security.md](docs/security.md#the-cluster-ca-and-the-node-api), [docs/security.md](docs/security.md#joining-a-cluster), [docs/design/cluster.md](docs/design/cluster.md) |
 | `tern-plugin/`, `src/client.rs` | [docs/tern.md](docs/tern.md), [docs/cli.md](docs/cli.md) |
 | `src/forward.rs`, `seiji forward`, `/v1/leases/{lease_id}/forward` | [docs/apps.md](docs/apps.md), [docs/security.md](docs/security.md#tunnels-seiji-forward), [docs/mcp.md](docs/mcp.md#get-v1leaseslease_idforward) |
+| `src/storage.rs`, `src/storage/`, the `storage` config section | [docs/security.md](docs/security.md#builds-and-run-files-in-storage), [docs/architecture.md](docs/architecture.md#builds-and-run-files-in-storage) |
 | `src/release.rs`, `release/`, `.github/workflows/release.yml` | [docs/security.md](docs/security.md#release-signing), [docs/design/cluster.md](docs/design/cluster.md#releases) |
 | `src/updater.rs`, `deploy/dev.seiji.updater.plist`, `deploy/seiji-updater.*` | [docs/security.md](docs/security.md#the-root-updater), [docs/configuration.md](docs/configuration.md#the-updater-config) |
 | Config keys | [docs/configuration.md](docs/configuration.md) |
@@ -53,6 +54,7 @@ document in the same commit.
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
 | `src/actions.rs` | The `run_actions` step model: `Action`, `Selector`, validation, execution, `render_tree`, redaction. |
 | `src/evidence.rs` | Evidence: copy-out from the tenant, manifest and SHA-256s, Markdown summary, step parsers, zip. |
+| `src/storage.rs`, `src/storage/credentials.rs` | Storage: builds and run files in an S3 bucket (`storage`), streaming uploads and downloads as signed URLs (`rusty-s3`) over `reqwest`, and the AWS credentials chain (environment, shared config files with `credential_process`, container, instance). |
 | `src/devices.rs` | The `Devices` trait and `HostDevices`: lifecycle, input, captures, device ops, XCTest, crashes. |
 | `src/ios.rs` | Command builders for `simctl`, AXe and `seiji-sim`, and the install, XCTest and crash scripts. |
 | `src/jpeg.rs` | The JPEG of screenshots and run image previews: decode PNG or JPEG, fit in 2000 px, quality 85. |
@@ -71,7 +73,7 @@ document in the same commit.
 | `src/updater.rs` | The root updater `seiji updater`: its root-owned config (`updater.json`), one check (verify, decide, download, atomic install, restart, health, rollback), and the daemon's question socket (`<dataDir>/run/update.sock`). Security-critical. |
 | `release/` | `signing.pub`, the release public key the binary pins (a placeholder until the operator commits the real one), and `requirements.json`, the `updates_from` and host minimums of the next release. |
 | `tern-plugin/` | The Tern plugin: `plugin.toml`, `host.luau`, `window.luau`, `styles.css`, `lib/*.luau`. |
-| `tests/common/mod.rs`, `tests/common/db.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`. |
+| `tests/common/mod.rs`, `tests/common/db.rs`, `tests/common/s3.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`; the S3-compatible server of the storage tests (`SEIJI_TEST_S3_URL`, or `minio` on `PATH`). |
 | `tests/e2e.rs`, `tests/runs.rs` | End-to-end tests: leases and billing; recorded runs and evidence. |
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
@@ -82,6 +84,7 @@ document in the same commit.
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, placement and routing between nodes, with several nodes in one process. |
 | `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
 | `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off. |
+| `tests/storage.rs` | Builds and run files in S3 between two nodes: a build installed on a node that did not receive it, a run read through a node that did not run it, retention on any node, files that wait while the bucket is unreachable, the `storage` config checks. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plists and systemd units of the daemon and the root updater. |
 | `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). `release-manifest.sh`: writes a release's `release-manifest.json` (the release workflow runs it). |
@@ -97,7 +100,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api` (needs `rqlited` on `PATH`) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test storage` (needs `rqlited` on `PATH`; the storage tests also an S3-compatible server, [docs/testing.md](docs/testing.md#s3-for-the-storage-tests)) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |

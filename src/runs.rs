@@ -2,14 +2,18 @@
 //!
 //! A run happens under the lease's op lock. Around the engine it starts a screen recording and a
 //! log stream, collects crash reports afterwards, copies the tenant's files into the daemon's
-//! evidence directory, and writes a manifest with a SHA-256 for every file.
+//! evidence directory, and writes a manifest with a SHA-256 for every file. With storage, the
+//! home node then uploads the files, and every node serves them from there.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::actions::{self, Action, Plan, RunDirs, StepStatus, valid_bundle_id, valid_name};
@@ -18,8 +22,12 @@ use crate::devices::{Capture, DeviceCtx, DeviceOp, XctestOptions};
 use crate::evidence::{self, DeviceInfo, Manifest};
 use crate::exec::CmdSpec;
 use crate::ios;
-use crate::pool::{LeaseRuntime, Pool};
-use crate::store::{App, Lease, RunRow, User, now};
+use crate::pool::{LeaseRuntime, LocalBuild, Pool};
+use crate::storage::Storage;
+use crate::store::{Lease, RunRow, User, now};
+
+/// Objects of one run that go to or come from storage at once.
+const STORAGE_PARALLEL: usize = 4;
 
 const MAX_TAGS: usize = 10;
 const MAX_LOG_TEXT: usize = 200_000;
@@ -67,7 +75,7 @@ pub struct RunResult {
 enum Engine {
     Actions { actions: Vec<Action>, screenshot_each_step: bool, continue_on_error: bool },
     Flow { yaml_file: PathBuf, env: BTreeMap<String, String> },
-    Xctest { app: App, opts: XctestOptions },
+    Xctest { filename: String, build: LocalBuild, opts: XctestOptions },
 }
 
 impl Engine {
@@ -349,7 +357,11 @@ impl Pool {
             "only_testing": opts.only_testing, "skip_testing": opts.skip_testing,
             "test_configuration": opts.test_configuration,
         });
-        self.record(user, lease_id, options, input, Engine::Xctest { app, opts }).await
+        // Fail fast on a bad lease before a download that may take minutes.
+        self.peek_lease(user, lease_id).await?;
+        let build = self.local_build(&app).await?;
+        let engine = Engine::Xctest { filename: app.filename, build, opts };
+        self.record(user, lease_id, options, input, engine).await
     }
 
     async fn record(
@@ -431,7 +443,89 @@ impl Pool {
             warnings: vec![warning.to_string()],
         };
         evidence::write_manifest(&dir, &manifest)?;
-        self.store.finish_run(&run.id, "error", ended_at, dir_size(&dir) as i64, verdict).await
+        self.end_run(run, &dir, &manifest, dir_size(&dir) as i64).await
+    }
+
+    /// Ends a run whose manifest `dir` has: with storage, uploads its files first, so that the
+    /// row names them as soon as the run reads as ended; then the row; then the directory, once
+    /// storage has its files. After a failed upload the files wait here for
+    /// [`Pool::upload_pending`].
+    async fn end_run(&self, run: &RunRow, dir: &Path, manifest: &Manifest, bytes: i64) -> Result<()> {
+        let key = match &self.storage {
+            Some(storage) => match self.upload_run_files(storage, run, dir, manifest).await {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    tracing::warn!(run = %run.id, "the run's files stay on this node until storage takes them: {e:#}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let (status, verdict) = (&manifest.status, &manifest.verdict);
+        self.store.finish_run(&run.id, status, manifest.ended_at, bytes, verdict, key.as_deref()).await?;
+        if key.is_some()
+            && let Err(e) = std::fs::remove_dir_all(dir)
+        {
+            tracing::warn!(run = %run.id, "deleting the run's directory after its upload: {e}");
+        }
+        Ok(())
+    }
+
+    /// Uploads the files `manifest` lists from `dir`, then `manifest.json`, and returns their key
+    /// prefix. The manifest goes last: a prefix with a manifest has every file it lists.
+    pub(crate) async fn upload_run_files(
+        &self,
+        storage: &Storage,
+        run: &RunRow,
+        dir: &Path,
+        manifest: &Manifest,
+    ) -> Result<String> {
+        let prefix = storage.run_prefix(run.user_id, &run.id);
+        stream::iter(&manifest.files)
+            .map(Ok)
+            .try_for_each_concurrent(STORAGE_PARALLEL, |f| {
+                let (key, path) = (format!("{prefix}{}", f.path), dir.join(&f.path));
+                async move { storage.put_file(&key, &path).await }
+            })
+            .await?;
+        storage.put_file(&format!("{prefix}{}", evidence::MANIFEST), &dir.join(evidence::MANIFEST)).await?;
+        Ok(prefix)
+    }
+
+    /// Deletes a run's objects (the files its stored manifest lists, then the manifest), or its
+    /// directory while storage does not have it. Fails only when storage does; objects that are
+    /// gone already are fine.
+    pub(crate) async fn remove_run_files(&self, run: &RunRow) -> Result<()> {
+        let Some(prefix) = &run.object_key else {
+            let dir = evidence::run_dir(&self.config, run.user_id, &run.id);
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(run = %run.id, "deleting the run's directory: {e}");
+            }
+            return Ok(());
+        };
+        let storage = self.stored()?;
+        let key = format!("{prefix}{}", evidence::MANIFEST);
+        let Some(object) = storage.get(&key, None).await? else { return Ok(()) };
+        match serde_json::from_slice::<Manifest>(&object.bytes().await?) {
+            Ok(manifest) => {
+                stream::iter(&manifest.files)
+                    .map(Ok)
+                    .try_for_each_concurrent(STORAGE_PARALLEL, |f| {
+                        let key = format!("{prefix}{}", f.path);
+                        async move { storage.delete(&key).await }
+                    })
+                    .await?
+            }
+            Err(e) => tracing::warn!(run = %run.id, "its stored manifest is not valid ({e}); only the manifest goes"),
+        }
+        storage.delete(&key).await
+    }
+
+    /// This node's storage, for an item that storage has.
+    fn stored(&self) -> Result<&Storage> {
+        self.storage.as_ref().context("the files are in storage, and this node has no storage section")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -459,6 +553,7 @@ impl Pool {
             ended_at: None,
             bytes: 0,
             summary: None,
+            object_key: None,
         };
         let run = Run {
             daemon_dir: evidence::run_dir(&self.config, lease.user_id, &row.id),
@@ -607,7 +702,7 @@ impl Pool {
         evidence::write_manifest(daemon_dir, &manifest)?;
         let (_, manifest_sha256) = evidence::sha256_file(&daemon_dir.join(evidence::MANIFEST))?;
         let bytes = dir_size(daemon_dir) as i64;
-        self.store.finish_run(&run.row.id, &manifest.status, manifest.ended_at, bytes, &manifest.verdict).await?;
+        self.end_run(&run.row, daemon_dir, &manifest, bytes).await?;
         tracing::info!(run = %run.row.id, lease = %lease.id, status = %manifest.status, bytes, "run recorded");
         Ok(RunResult { manifest, manifest_sha256, screenshot })
     }
@@ -676,13 +771,10 @@ impl Pool {
                 };
                 Ok(Outcome { status, verdict, steps: Steps::Maestro })
             }
-            Engine::Xctest { app, opts } => {
+            Engine::Xctest { filename, build, opts } => {
                 let out_dir = dirs.tenant.join("xctest");
                 let timeout = Duration::from_secs(self.config.xctest.timeout_seconds);
-                let r = self
-                    .devices
-                    .run_xctest(ctx, Path::new(&app.path), &app.filename, &opts, &out_dir, timeout, cancel)
-                    .await?;
+                let r = self.devices.run_xctest(ctx, &build.path, &filename, &opts, &out_dir, timeout, cancel).await?;
                 std::fs::create_dir_all(dirs.daemon.join("xctest"))?;
                 std::fs::write(dirs.daemon.join("xctest/output-tail.txt"), &r.output_tail)?;
                 let (status, verdict) = match r.exit_code {
@@ -720,26 +812,128 @@ impl Pool {
         Ok(self.store.runs(user.id, status, tag, limit.clamp(1, 200)).await?.into_iter().map(RunView::from).collect())
     }
 
-    /// The manifest of one of the caller's runs.
-    pub async fn run_manifest(&self, user: &User, run_id: &str) -> Result<(Manifest, PathBuf)> {
+    /// One of the caller's finished runs: its manifest, and where its files are. The files are
+    /// in storage once the run ended, or, while storage does not have them (no `storage`
+    /// section, or an upload that failed), on its home node only; another node refuses then.
+    pub async fn run_manifest(&self, user: &User, run_id: &str) -> Result<RunEvidence> {
         let run = self.store.run(run_id, user.id).await?.with_context(|| format!("no run {run_id:?} for you"))?;
         if run.status == "running" {
             bail!("run {run_id} is still running");
         }
-        let dir = evidence::run_dir(&self.config, user.id, run_id);
-        Ok((evidence::read_manifest(&dir)?, dir))
+        let (bytes, files) = match &run.object_key {
+            Some(prefix) => {
+                let key = format!("{prefix}{}", evidence::MANIFEST);
+                let object = self.stored()?.get(&key, None).await?;
+                let object = object.with_context(|| format!("the manifest of run {run_id} is missing from storage"))?;
+                (object.bytes().await?.to_vec(), Place::Stored(prefix.clone()))
+            }
+            None => {
+                let home = self.store.lease(&run.lease_id).await?.map(|l| l.node_id);
+                if let Some(node) = home.filter(|n| *n != self.config.node().node_id) {
+                    match self.storage {
+                        Some(_) => bail!(
+                            "the files of run {run_id} are on node {node} and not in storage yet; try again later"
+                        ),
+                        None => bail!(
+                            "the files of run {run_id} are on node {node}; this cluster has no storage section, so only that node reads them"
+                        ),
+                    }
+                }
+                let dir = evidence::run_dir(&self.config, user.id, run_id);
+                (std::fs::read(dir.join(evidence::MANIFEST)).context("the run has no manifest yet")?, Place::Local(dir))
+            }
+        };
+        Ok(RunEvidence {
+            manifest: serde_json::from_slice(&bytes).context("reading the run's manifest")?,
+            manifest_sha256: hex::encode(Sha256::digest(&bytes)),
+            manifest_bytes: bytes.len() as u64,
+            files,
+        })
     }
 
-    /// Absolute path of a file that the run's manifest lists.
-    pub async fn run_file(&self, user: &User, run_id: &str, rel: &str) -> Result<(PathBuf, u64)> {
-        let (manifest, dir) = self.run_manifest(user, run_id).await?;
+    /// A file of one of the caller's finished runs that its manifest lists, or `manifest.json`.
+    pub async fn run_file(&self, user: &User, run_id: &str, rel: &str) -> Result<RunFile> {
+        let ev = self.run_manifest(user, run_id).await?;
         if rel == evidence::MANIFEST {
-            let path = dir.join(evidence::MANIFEST);
-            let len = std::fs::metadata(&path)?.len();
-            return Ok((path, len));
+            return Ok(RunFile { bytes: ev.manifest_bytes, place: ev.files.join(evidence::MANIFEST) });
         }
-        let entry = evidence::listed(&manifest, rel)?;
-        Ok((dir.join(&entry.path), entry.bytes))
+        let entry = evidence::listed(&ev.manifest, rel)?;
+        Ok(RunFile { bytes: entry.bytes, place: ev.files.join(&entry.path) })
+    }
+
+    /// A run file as a stream, with its length when known.
+    pub async fn open_run_file(
+        &self,
+        file: &RunFile,
+    ) -> Result<(BoxStream<'static, std::io::Result<Bytes>>, Option<u64>)> {
+        match &file.place {
+            Place::Local(path) => {
+                let f = tokio::fs::File::open(path).await.context("opening the file")?;
+                let len = f.metadata().await?.len();
+                Ok((tokio_util::io::ReaderStream::new(f).boxed(), Some(len)))
+            }
+            Place::Stored(key) => {
+                let object = self.stored()?.get(key, None).await?.context("the file is missing from storage")?;
+                let len = object.content_length();
+                Ok((object.into_stream().boxed(), len))
+            }
+        }
+    }
+
+    /// The bytes of a run file: all of them, or with `tail` only the last `tail`.
+    pub async fn read_run_file(&self, file: &RunFile, tail: Option<u64>) -> Result<Vec<u8>> {
+        match &file.place {
+            Place::Local(path) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(path).context("opening the file")?;
+                let len = f.metadata()?.len();
+                let max = tail.unwrap_or(len);
+                f.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+                let mut buf = Vec::with_capacity(max.min(len) as usize);
+                f.take(max).read_to_end(&mut buf)?;
+                Ok(buf)
+            }
+            Place::Stored(key) => {
+                let object = self.stored()?.get(key, tail).await?.context("the file is missing from storage")?;
+                Ok(object.bytes().await?.to_vec())
+            }
+        }
+    }
+
+    /// Builds `evidence.zip` of a finished run at `dest`: its files and `manifest.json`, under a
+    /// top folder named `run_id`. A run in storage is fetched into `<dataDir>/run/` first, and
+    /// that copy deleted after.
+    pub async fn evidence_zip(&self, run_id: &str, ev: &RunEvidence, dest: &Path) -> Result<()> {
+        let prefix = match &ev.files {
+            Place::Local(dir) => return evidence::zip(dir, dest).await,
+            Place::Stored(prefix) => prefix,
+        };
+        let storage = self.stored()?;
+        let scratch = self.config.data_dir.join("run").join(format!("zip-{}", uuid::Uuid::new_v4().simple()));
+        let dir = scratch.join(run_id);
+        let fetched = async {
+            for f in &ev.manifest.files {
+                crate::storage::check_relative(&f.path)?;
+                std::fs::create_dir_all(dir.join(&f.path).parent().context("a file without a directory")?)?;
+            }
+            std::fs::create_dir_all(&dir)?;
+            let paths = ev.manifest.files.iter().map(|f| f.path.as_str()).chain([evidence::MANIFEST]);
+            stream::iter(paths)
+                .map(Ok)
+                .try_for_each_concurrent(STORAGE_PARALLEL, |rel| {
+                    let (key, path) = (format!("{prefix}{rel}"), dir.join(rel));
+                    async move { storage.download(&key, &path).await.map(|_| ()) }
+                })
+                .await
+        };
+        let zipped = match fetched.await {
+            Ok(()) => evidence::zip(&dir, dest).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = std::fs::remove_dir_all(&scratch) {
+            tracing::warn!(run = run_id, "deleting the copy behind evidence.zip: {e}");
+        }
+        zipped
     }
 
     /// Base URL of a run's HTTP files (absolute with `listen.publicUrl`).
@@ -747,6 +941,39 @@ impl Pool {
         let base = self.config.listen.public_url.as_deref().unwrap_or("").trim_end_matches('/');
         format!("{base}/v1/runs/{run_id}")
     }
+}
+
+/// Where the files of a finished run are, or one of them.
+#[derive(Debug, Clone)]
+pub enum Place {
+    /// This node's disk: the run dir, or a file in it.
+    Local(PathBuf),
+    /// Storage: the key prefix of the run's objects, or one object's key.
+    Stored(String),
+}
+
+impl Place {
+    fn join(&self, rel: &str) -> Place {
+        match self {
+            Place::Local(dir) => Place::Local(dir.join(rel)),
+            Place::Stored(prefix) => Place::Stored(format!("{prefix}{rel}")),
+        }
+    }
+}
+
+/// A finished run as its readers see it.
+pub struct RunEvidence {
+    pub manifest: Manifest,
+    /// The SHA-256 of `manifest.json` as kept.
+    pub manifest_sha256: String,
+    manifest_bytes: u64,
+    pub files: Place,
+}
+
+/// One file of a finished run: its size, and where it is.
+pub struct RunFile {
+    pub bytes: u64,
+    place: Place,
 }
 
 fn test_verdict(steps: &serde_json::Value) -> String {

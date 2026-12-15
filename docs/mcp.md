@@ -96,7 +96,7 @@ Unknown top-level argument names are ignored. Inside an action, a selector or `s
 - A lease is never idle while a call on it runs.
 - If the client gives up before a result comes back (for example a short tool timeout during `acquire_device`), the server still finishes the call. The device still boots and counts against the budget. Call `budget_status` to find the lease in `active_leases`, then use it or release it. A run that the client gave up on still appears in `list_runs`.
 - In a cluster, every call on a lease runs on the lease's home node, the node that runs its device ([concepts.md](concepts.md#placement-and-the-home-node)). The node that receives the call checks that the lease is yours, then forwards the call to the home node and waits; the SSE keepalives go on meanwhile. Errors are the same as on one host. When the home node does not answer, the call fails with `node <node> answers on none of its addresses (...)` or `node <node> at <address> did not answer: ...`.
-- Builds and run files stay on the node that received them until they move to S3 (cluster step C10). In a cluster, `install_app` or `run_xctest` with an `app_id` that another node received fails on the home node, because the build file is not on its disk; install from an https `url` instead. `get_run`, `get_run_artifact`, `export_evidence` and the run downloads read the run on the node that receives the request: a run on another node is not found there.
+- With a [`storage`](configuration.md#storage) section, builds and the files of ended runs are in S3, so any node installs a build that another node received, and serves `get_run`, `get_run_artifact`, `export_evidence` and the run downloads of a run that another node ran. A build or a run whose upload has not gone through yet (S3 unreachable) is on the node that received or ran it only: on another node `install_app` and `run_xctest` fail with `build <app id> is on node <node> and not in storage yet; upload it again, or install from a url`, and the run calls with `the files of run <run id> are on node <node> and not in storage yet; try again later`. That node uploads it as soon as S3 answers. Without `storage`, a cluster keeps builds and runs on that node for good, and the same calls fail on every other node (`... not in storage (this cluster has no storage section) ...`, `... this cluster has no storage section, so only that node reads them`): install from an https `url` instead.
 
 ### Which calls count as activity
 
@@ -1131,6 +1131,9 @@ The texts of `warnings`:
 | `no run "<run id>" for you` | The run does not exist, was deleted after `evidence.retentionHours`, or belongs to another user |
 | `run <run id> is still running` | The run has not ended |
 | `the run has no manifest yet: <cause>` | The run has no `manifest.json` |
+| `the files of run <run id> are on node <node> and not in storage yet; try again later` | In a cluster with `storage`: the run ended on another node, whose upload has not gone through yet |
+| `the files of run <run id> are on node <node>; this cluster has no storage section, so only that node reads them` | In a cluster without `storage`: the run ran on another node |
+| `the manifest of run <run id> is missing from storage` | The row names an S3 prefix without a manifest, for example after someone deleted the objects |
 
 **Example:**
 
@@ -1335,7 +1338,7 @@ flowchart TD
 6. For a `failed` or `error` run, Seiji takes a JPEG screenshot for the result.
 7. Seiji cuts `app.log` to half the byte budget when it is larger.
 8. Seiji copies every regular file of the tenant's run dir into the daemon's run dir (`copy_out`). It reads each file as the tenant account with `cat`, so a symlink reaches only what the tenant can read. It cleans each path: characters other than `A-Z`, `a-z`, `0-9`, `.`, `-` and `_` become `_`, each part is cut to 128 characters and loses leading dots, and a path with an empty part, `.`, `..` or more than 8 levels is skipped. A file never replaces one already in the evidence: Seiji's own files (`app.log`, trees, outputs) and the first tenant file of a cleaned name keep their place. A file that does not fit in the rest of the budget is listed in `dropped`. Then Seiji deletes the tenant's run dir.
-9. Seiji hashes every file with SHA-256 and writes `manifest.json`. It sets the row's status, end time, size and verdict.
+9. Seiji hashes every file with SHA-256 and writes `manifest.json`. With [`storage`](configuration.md#storage), it uploads the listed files and then `manifest.json` to S3, and deletes the daemon's run dir once they are there; a failed upload keeps the files on this node, which uploads them later. It sets the row's status, end time, size, verdict and, after an upload, the files' place in S3.
 
 The video and the log stream grow while the run executes. The byte budget applies only at the end: `app.log` is cut, and a `video.mp4` that does not fit is dropped. Until then, both use disk space on the host.
 
@@ -1575,12 +1578,12 @@ Seiji checks the header, then the build count, then reads the body. After a `400
 
 #### Builds
 
-- Seiji stores the file at `<dataDir>/apps/<user id>/<app_id>/<filename>`.
+- Seiji stores the file at `<dataDir>/apps/<user id>/<app_id>/<filename>`. With [`storage`](configuration.md#storage), it uploads it to S3 before it answers and then deletes that copy; the node that runs `install_app` or `run_xctest` downloads it for the install and deletes that copy afterwards. When the upload fails, the upload still succeeds and the build waits on this node until S3 takes it.
 - A build belongs to the user who uploaded it. Another user's `app_id` gives `no uploaded app "<app id>"`.
 - You can install one build on many leases until it expires. An XCTest bundle is a build too, and `run_xctest` takes its `app_id`.
 - The reaper deletes a build `appRetentionHours` (default 72) after it arrived. Upload it again after that. A device that has the app installed keeps it.
 - Your **build limit** is the number of builds you can keep at the same time, uploads and `url` downloads together: your quota's `maxBuilds`, or `maxBuildsPerUser` (default 10) when it has none. `budget_status` (`max_builds`) and `GET /v1/me` (`quota.maxBuilds`) show it. Older builds free their place when they expire, or earlier with [`DELETE /v1/apps/{app_id}`](#delete-v1appsapp_id).
-- `seiji user remove` deletes the user's builds and runs (`<dataDir>/apps/<user id>` and `<dataDir>/runs/<user id>`).
+- `seiji user remove` deletes the user's builds and runs (`<dataDir>/apps/<user id>` and `<dataDir>/runs/<user id>`). Their objects in S3 stay until the bucket's lifecycle rule deletes them.
 
 **File name sanitizing:** Seiji replaces each character other than `A-Z`, `a-z`, `0-9`, `.`, `-` and `_` with `_`, then removes leading dots. An empty result becomes `app`. `My App.zip` becomes `My_App.zip`. The same rule applies to the last path segment of a `url`.
 
@@ -1631,7 +1634,7 @@ If an archive has more than one `.app`, Seiji installs the first one that `find`
 
 ### `DELETE /v1/apps/{app_id}`
 
-Deletes one of your builds before it expires: its row and `<dataDir>/apps/<user id>/<app_id>/`. Its place in your build limit is free at once, so the next upload succeeds.
+Deletes one of your builds before it expires: its row and `<dataDir>/apps/<user id>/<app_id>/`, or its object in S3. Its place in your build limit is free at once, so the next upload succeeds.
 
 | Header | Required | Meaning |
 |---|---|---|
@@ -1669,6 +1672,7 @@ Returns one file of a run: `manifest.json`, or a path that the manifest lists. T
 | `404` | `{"error": "the run has no file \"<path>\""}` | The manifest does not list the path, for example `../../seiji.db` |
 | `404` | `{"error": "the run has no manifest yet: <cause>"}` | The run has no manifest |
 | `500` | `{"error": "opening the file: <cause>"}` | The file could not be opened |
+| `500` | `{"error": "the file is missing from storage"}`, or `storage answered <status> ...` | With `storage`: S3 does not have the object, or refused or did not answer |
 
 ```sh
 curl -s -H "Authorization: Bearer $SEIJI_TOKEN" -o video.mp4 https://seiji.example.com/v1/runs/r_9b2c4e1f0a37/files/video.mp4
@@ -1676,7 +1680,7 @@ curl -s -H "Authorization: Bearer $SEIJI_TOKEN" -o video.mp4 https://seiji.examp
 
 ### `GET /v1/runs/{run_id}/evidence.zip`
 
-Returns the whole run dir, `manifest.json` included, as a zip that `ditto -c -k --keepParent` makes (`zip -r -y` on Linux). The top folder of the zip is the run id. The response has `Content-Type: application/zip` and `Content-Disposition: attachment; filename="<run id>-evidence.zip"`. Seiji builds the zip in `<dataDir>/run/` for every request and deletes it while it streams. A large run costs the same work at each download, so download it once and keep the file.
+Returns the whole run dir, `manifest.json` included, as a zip that `ditto -c -k --keepParent` makes (`zip -r -y` on Linux). The top folder of the zip is the run id. The response has `Content-Type: application/zip` and `Content-Disposition: attachment; filename="<run id>-evidence.zip"`. Seiji builds the zip in `<dataDir>/run/` for every request and deletes it while it streams; a run in S3 is first downloaded into `<dataDir>/run/` and that copy deleted after. A large run costs the same work at each download, so download it once and keep the file.
 
 | Status | Body | Cause |
 |---|---|---|

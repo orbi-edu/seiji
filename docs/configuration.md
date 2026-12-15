@@ -9,6 +9,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 - [`listen`](#listen)
 - [`dataDir`](#datadir)
 - [`store`](#store)
+- [`storage`](#storage)
 - [`seats`](#seats)
 - [`costPerDeviceHourUsd`](#costperdevicehourusd)
 - [`capacity`](#capacity)
@@ -85,6 +86,13 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `store.url` starts with `https://` or `http://` | `store.url must start with https:// or http://` |
 | `store.caFile`, `certFile` and `keyFile` come with an `https://` `store.url` | `store.caFile, certFile and keyFile need an https:// store.url` |
 | `store.certFile` and `store.keyFile` are set together or not at all | `store.certFile and store.keyFile must be set together` |
+| `storage.bucket` is 3–63 characters of `[a-z0-9.-]` and starts and ends with a letter or digit | `storage.bucket must be 3-63 chars of [a-z0-9.-], starting and ending with a letter or digit` |
+| `storage.region` is a region name of `[a-z0-9-]` | `storage.region must be a region name such as "eu-west-1"` |
+| `storage.endpoint`, when set, is a URL | `storage.endpoint must be a URL` |
+| `storage.endpoint` is `https://`, or `http://` to `localhost` or a loopback address | `storage.endpoint must be https://, or http:// to a loopback address` |
+| `storage.prefix` is empty, or of `[A-Za-z0-9/-_.]`, ends with `/`, has no leading `/` and no `//` | `storage.prefix must be empty or like "seiji/": [A-Za-z0-9/-_.], ending with /` |
+| The bucket has a URL: a virtual-hosted bucket (`pathStyle` false) needs an endpoint with a host name, not an IP address | `storage: <reason>` |
+| With `storage`, `maxUploadBytes` and `evidence.maxRunBytes` are at most 5 GiB, the largest object one S3 upload takes | `with storage, maxUploadBytes and evidence.maxRunBytes must be at most 5368709120 (5 GiB)` |
 
 Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile` or `cluster.enrollment.caKeyFile` becomes absolute (see [`dataDir`](#datadir)).
 
@@ -138,6 +146,47 @@ A relative path is resolved against the directory of the config file, like `data
   "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
   "certFile": "/usr/local/etc/seiji/cluster/node.pem",
   "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+}
+```
+
+## `storage`
+
+An S3 bucket, or a bucket of an S3-compatible server, for builds and run files, so that every node of a cluster reads them. The whole section is optional: without it, builds and runs stay in `dataDir` as before ([The data directory](#the-data-directory)), and in a cluster a node reads only the builds it received and the runs it ran.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `storage.bucket` | string | required | The bucket's name. Seiji does not create it. |
+| `storage.region` | string | required | Its region, for example `"eu-west-1"`. Requests are signed for it (AWS Signature Version 4). |
+| `storage.endpoint` | string | `https://s3.<region>.amazonaws.com` | Another S3-compatible server, for example `"https://s3.example.com"`. `https://`, or `http://` only to `localhost` or a loopback address (a server on the same host, as in the tests). A path in it is kept before the bucket. |
+| `storage.prefix` | string | `""` | Put before every key, for example `"seiji/"`, so that Seiji can share a bucket. |
+| `storage.pathStyle` | boolean | `false` | `<endpoint>/<bucket>/<key>` instead of `<bucket>.<endpoint host>/<key>`. Most S3-compatible servers need `true`. |
+
+The keys are `<prefix>apps/<user id>/<app id>/<file name>` for a build and `<prefix>runs/<user id>/<run id>/<path>` for each file of a run and its `manifest.json`. The objects are private: Seiji never hands out a bucket URL, and every download goes through a Seiji route ([security.md](security.md#builds-and-run-files-in-storage)). The rows `apps.object_key` and `runs.object_key` name them ([architecture.md](architecture.md#builds-and-run-files-in-storage)).
+
+The credentials never go into `seiji.json`. Seiji looks for them as the AWS SDKs do, in this order, and keeps temporary ones until 5 minutes before they expire:
+
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with `AWS_SESSION_TOKEN` for temporary keys, in the daemon's environment.
+2. The profile `AWS_PROFILE` (else `default`) of the shared files `~/.aws/credentials` and `~/.aws/config` of the daemon account (`AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` move them): `aws_access_key_id` and `aws_secret_access_key` (and `aws_session_token`), or a `credential_process`. Seiji runs the process with `sh -c` as the daemon account, waits at most 60 s, and reads the JSON it prints (`Version` 1).
+3. The container endpoint: `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (ECS) or `AWS_CONTAINER_CREDENTIALS_FULL_URI` with `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` or `AWS_CONTAINER_AUTHORIZATION_TOKEN` (EKS Pod Identity).
+4. The instance's role through the instance metadata (IMDSv2), unless `AWS_EC2_METADATA_DISABLED=true`.
+
+Web identity (`AWS_WEB_IDENTITY_TOKEN_FILE`) and SSO profiles are not read. A host outside AWS, such as a Mac, gets temporary credentials through [IAM Roles Anywhere](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/introduction.html) with no long-lived key on it: the profile's `credential_process` runs AWS's `aws_signing_helper` with a certificate the trust anchor accepts and its key, readable only by the daemon account:
+
+```ini
+# ~seiji/.aws/config
+[default]
+credential_process = /usr/local/bin/aws_signing_helper credential-process --certificate /usr/local/etc/seiji/storage/cert.pem --private-key /usr/local/etc/seiji/storage/key.pem --trust-anchor-arn <trust anchor ARN> --profile-arn <profile ARN> --role-arn <role ARN>
+```
+
+A node needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the keys under `<prefix>`, and `s3:ListBucket` on the bucket so that a missing key answers `404` ([security.md](security.md#builds-and-run-files-in-storage) has the policy). Every node of a cluster uses the same section. A lifecycle rule on the bucket that deletes objects older than the longest retention (`appRetentionHours`, `evidence.retentionHours`) is a backstop for objects a node could not delete.
+
+Without credentials, or with storage unreachable, a build or a run is kept on the node's disk, as without the section, and that node uploads it later ([architecture.md](architecture.md#builds-and-run-files-in-storage)).
+
+```json
+"storage": {
+  "bucket": "seiji-evidence",
+  "region": "eu-west-1",
+  "prefix": "seiji/"
 }
 ```
 
@@ -278,13 +327,13 @@ Seiji runs every AXe command as `<axe.bin> --output json <command> … --udid=<u
 
 ## `evidence`
 
-Optional section. Every run (`run_actions`, `run_flow`, `run_xctest`) keeps its evidence under `<dataDir>/runs/<user id>/<run id>/` ([The data directory](#the-data-directory)). These keys bound how much and for how long.
+Optional section. Every run (`run_actions`, `run_flow`, `run_xctest`) keeps its evidence under `<dataDir>/runs/<user id>/<run id>/` ([The data directory](#the-data-directory)), and with [`storage`](#storage) in the bucket once it ended. These keys bound how much and for how long.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `evidence.retentionHours` | integer | `168` (7 days) | The reaper deletes a run (its row and its directory) this many hours after it ended. After that, the run is gone from `list_runs` and `get_run` fails with `no run "<run id>" for you`. Above 0. |
 | `evidence.maxBytesPerUser` | integer | `5368709120` (5 GiB) | Evidence one user may keep, all runs together, counting the budget that running runs reserve. When it is reached, a new run fails before it starts with `evidence quota full: <held> of <maxBytesPerUser> bytes kept or reserved by running runs; runs expire <retentionHours>h after they end`. Above 0. |
-| `evidence.maxRunBytes` | integer | `2147483648` (2 GiB) | Files one run may keep. Above 0. |
+| `evidence.maxRunBytes` | integer | `2147483648` (2 GiB) | Files one run may keep. Above 0; at most 5 GiB with [`storage`](#storage). |
 | `evidence.maxRunSeconds` | integer | `1800` | Time limit of one `run_actions` call, all steps included. A step that runs past it fails with `the run reached evidence.maxRunSeconds`. When the limit falls between steps, the rest are skipped and the run is `failed` with `<P> of <N> steps ran: the run reached evidence.maxRunSeconds`. Above 0. |
 | `evidence.maxSteps` | integer | `200` | Most actions in one `run_actions` call. More fail with `run_actions takes 1-<maxSteps> actions`. Above 0. |
 
@@ -294,7 +343,7 @@ The budget applies only at the end of the run. While the run executes, the scree
 
 `evidence.maxRunSeconds` does not apply to `run_flow` (`maestro.flowTimeoutSeconds`) or `run_xctest` (`xctest.timeoutSeconds`).
 
-On a host, plan the disk for `seats × evidence.maxBytesPerUser` (50 GiB with ten seats and the default).
+On a host, plan the disk for `seats × evidence.maxBytesPerUser` (50 GiB with ten seats and the default). With [`storage`](#storage), a run's files leave the disk when they reach the bucket, and the bucket holds at most that much; `maxBytesPerUser` counts the same bytes there.
 
 ## `xctest`
 
@@ -368,7 +417,7 @@ Each tunnel listens on a new port on `127.0.0.1`, which the OS picks. It ends wh
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `maxUploadBytes` | integer | `1073741824` (1 GiB) | Largest build. |
+| `maxUploadBytes` | integer | `1073741824` (1 GiB) | Largest build. At most 5 GiB with [`storage`](#storage). |
 
 `POST /v1/apps` checks the size while it streams the body. Past the limit it stops, deletes the partial file and answers `413` with `upload exceeds maxUploadBytes (<maxUploadBytes> bytes)`.
 
@@ -570,6 +619,7 @@ The smallest valid file, for a laptop in shared mode with iOS only:
 |---|---|---|
 | `SEIJI_CONFIG` | every command that takes `--config` | Path of the config file. `--config` wins over it. `sudo` drops it (`env_reset`), so pass `-c` to commands you run with `sudo`. |
 | `RUST_LOG` | `seiji serve`, `seiji doctor`, `seiji updater` | Log filter ([`tracing` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax). Default `seiji=info`. Use `seiji=debug` for more detail, or `seiji=info,rmcp=warn` to also see the MCP library's warnings, such as rejected `Host` headers. The launchd plists set `seiji=info`. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONTAINER_*`, `AWS_EC2_METADATA_DISABLED` | `seiji serve`, with [`storage`](#storage) | Where the bucket's credentials come from ([`storage`](#storage)). |
 
 ## Environment of host commands
 
@@ -595,9 +645,9 @@ Seiji controls the environment of every command it runs for a user:
 |---|---|---|
 | `dataDir` itself | `0711`, set at each start of `serve` and `doctor` | Tenant accounts can pass through it to reach `run/pids`, but cannot list it. Its parent directories must also let them pass. |
 | `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode, with `store.kind` `"sqlite"` (the default). Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog), `revoked_certs` (the deny list), `join_tokens` (join tokens: the SHA-256 of each secret, role, labels, uses left, expiry), `node_certs` (the serial and expiry of every certificate issued to a node) and `meta` (the schema version). With `"rqlite"` the same tables live in rqlite, and Seiji does not create this file. |
-| `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. |
-| `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. |
-| `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
+| `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. With [`storage`](#storage), a build stays here only until it is in the bucket. |
+| `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. With [`storage`](#storage), it stays here only until its files are in the bucket. |
+| `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), with [`storage`](#storage) the run files it is built from (`zip-<uuid>/`) and a build fetched for one install or XCTest run (`build-<uuid>/`), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
 | `run/pids/` | `1733`, set at each start | Under `os_user`, `exec-drop` writes the process-group id of each command here as the tenant account (`<uuid>.pid`, mode `0644`), so the daemon can signal the group through `kill-as`. The daemon deletes the file when the command ends. The mode lets tenant accounts create files but not list or remove other files. |
 | `run/update.sock` | `0600`, made at each start of `serve` | The question socket of the [root updater](#the-updater-config): at each connection the daemon writes one JSON line, `{"active_leases":0,"draining":false,"may_restart":true}`, and closes it. Only the daemon account and root can connect. It is not on the HTTP listener. |
 | `tenants/<user>/` | `0700` | Only under `shared`: the user's workspace. Lease dirs are `tenants/<user>/leases/<lease id>/`. |
@@ -625,7 +675,7 @@ Commands that run as a tenant account also run with umask `077`, so the files th
 
 Under `os_user` the workspace is `~<tenant account>/seiji` (for example `/Users/seiji-alice/seiji`), and lease dirs are `~<tenant account>/seiji/leases/<lease id>/`. A lease dir holds the copied build (`app/`), the tenant's side of each run while it runs (`runs/<run id>/`) and screenshots while they are encoded. Seiji deletes the lease dir at release.
 
-`seiji user remove` deletes `apps/<user id>/` and `runs/<user id>/` with the user's rows.
+`seiji user remove` deletes `apps/<user id>/` and `runs/<user id>/` with the user's rows. It does not delete the user's objects in [`storage`](#storage): the bucket's lifecycle rule does.
 
 Seiji creates the database tables when they are missing and applies the schema migrations the database lacks when it opens the store ([architecture.md](architecture.md#meta)). To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
 

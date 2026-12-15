@@ -269,6 +269,7 @@ async fn a_run_cut_by_a_restart_stays_readable_and_counts_against_the_quota() {
         ended_at: None,
         bytes: 0,
         summary: None,
+        object_key: None,
     };
     env.pool.store.insert_run(&run).await.unwrap();
     let dir = seiji::evidence::run_dir(&env.pool.config, user.id, &run.id);

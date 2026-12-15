@@ -21,6 +21,7 @@ pub mod routing;
 pub mod runs;
 #[cfg(target_os = "macos")]
 pub mod simprefs;
+pub mod storage;
 pub mod store;
 pub mod tenant;
 pub mod updater;

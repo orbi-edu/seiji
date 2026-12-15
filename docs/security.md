@@ -16,6 +16,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Android and the shared adb server](#android-and-the-shared-adb-server)
 - [Simulators share one preferences table](#simulators-share-one-preferences-table)
 - [Uploads and downloads](#uploads-and-downloads)
+- [Builds and run files in storage](#builds-and-run-files-in-storage)
 - [The viewer](#the-viewer)
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
 - [The cluster CA and the node API](#the-cluster-ca-and-the-node-api)
@@ -75,6 +76,7 @@ flowchart LR
 | Tenant → tenant | `os_user` only: separate OS accounts, homes with mode `700`, separate CoreSimulator device sets (macOS), separate process ownership. This does not cover the shared adb server or the loopback ports of other devices. |
 | Tenant → daemon data | Builds, flows, typed text and push payloads reach the tenant account as a file descriptor on stdin. A tenant account never needs to read `<dataDir>/apps`. Run files travel the other way: Seiji reads them with `cat` as the tenant account, cleans their paths and bounds their size (see [Recorded runs and evidence](#recorded-runs-and-evidence)). |
 | Daemon → internet | Build downloads accept only `https`, for the URL and every redirect (at most 5), with a 600 s timeout. The host is not restricted. The cheat sheet comes from one fixed `https` URL. |
+| Daemon → storage | With `storage`: HTTPS to the bucket (plain HTTP only to a loopback server), each request signed with the node's AWS credentials, which come from its environment, never from `seiji.json`. The objects are private; only nodes read or write them ([Builds and run files in storage](#builds-and-run-files-in-storage)). |
 
 ## Credentials
 
@@ -236,13 +238,13 @@ Seiji treats every tenant-written file as untrusted. At the end of a run, `copy_
 | Only listed files are served | `get_run_artifact` and `GET /v1/runs/{run_id}/files/{*path}` serve a path only when it is exactly a `path` in the manifest's `files`, plus `manifest.json`. Anything else fails with `the run has no file "..."`, so `../../seiji.db` gets nothing. `evidence.zip` holds the daemon run dir, which holds only the listed files and the manifest. |
 | Owner only | Every tool and route finds the run by id and owner together. Another user's run fails with `no run "r_..." for you` (HTTP `404` on the downloads). A run that is still `running` is refused ("run r_... is still running"). |
 | Response headers | File downloads, `evidence.zip` and `report.md` carry `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`. The content type of a file comes from its extension. Only images, `text/plain; charset=utf-8` (`.txt`, `.log`, `.ips`) and JSON are shown inline; everything else, unknown extensions included, is an attachment (`Content-Disposition: attachment`). No extension maps to HTML, so a tenant file cannot become a page on Seiji's origin. `report.md` is generated Markdown (`text/markdown; charset=utf-8`). |
-| Bounded reads | `get_run_artifact` reads at most the last 200 000 bytes of a large text file (`evidence::read_tail`) and gives a download link for the rest. |
+| Bounded reads | `get_run_artifact` reads at most the last 200 000 bytes of a large text file (`Pool::read_run_file`: a seek on disk, a range request to storage) and gives a download link for the rest. |
 
 What the controls do not give:
 
 - **Authorship.** The SHA-256s are computed by Seiji after the copy. They prove that a file did not change after Seiji stored it, not who wrote it. A process of the tenant account (the user's XCTest code, for example) can write any new file into its tenant run dir during the run, and it lands in the evidence. It cannot replace a file that Seiji wrote. Treat the tenant files of a run as a statement of its user, recorded by Seiji.
 - **Image parsing.** Seiji decodes images in its own process, as the daemon account, with the `image` crate (PNG and JPEG only): the preview of `get_run_artifact`, from the daemon's copy of a tenant-written file, and every screenshot, from the PNG that the device tool wrote and the daemon read back as the account with `cat`. Both parse data that the tenant controls.
-- **Download cost.** Each `evidence.zip` request builds a new zip with `ditto` (`zip` on Linux) in `<dataDir>/run/`. Seiji has no cache and no rate limit for it.
+- **Download cost.** Each `evidence.zip` request builds a new zip with `ditto` (`zip` on Linux) in `<dataDir>/run/`; with `storage`, it first downloads the run's files there. Seiji has no cache and no rate limit for it.
 
 ### Typed text and payloads
 
@@ -318,6 +320,47 @@ Limits of these controls:
 - Seiji does not restrict the download host. An agent can make the daemon fetch an `https` URL inside your network.
 - The disk can hold up to the user's build limit × `maxUploadBytes` of builds for each user until retention deletes them. Builds do not count against the budget. Watch the free disk space.
 - Evidence adds up to `evidence.maxBytesPerUser` for each user, kept `evidence.retentionHours`. The quota counts the finished runs and the byte budget that each running run reserves, so parallel runs cannot overshoot it together. A running capture still grows on disk until the run ends; only then is `app.log` cut and the budget applied.
+
+## Builds and run files in storage
+
+With a [`storage`](configuration.md#storage) section, builds and the files of ended runs live in an S3 bucket ([architecture.md](architecture.md#builds-and-run-files-in-storage)).
+
+| Concern | Control |
+|---|---|
+| Who reads the objects | Only nodes, with their own credentials. No route hands out a bucket URL or a presigned link: the downloads stream from the bucket through the node, so every rule of [Recorded runs and evidence](#recorded-runs-and-evidence) holds as on one host. A run is found by id and owner together; only `manifest.json` and the paths it lists are served, and the objects' keys come from the row and the manifest, never from the request. |
+| What goes in | Only what the daemon already kept: a build after its size check, and a run's files after `copy_out`, its byte budget and its manifest. A tenant never writes to the bucket. |
+| Integrity | The manifest's SHA-256s cover the stored files as on disk. A run's files are uploaded before `manifest.json`, and the row names the prefix only after both, so a reader never sees a manifest whose files are not there yet. `evidence.zip` fetches only listed paths that are clean relative paths (`clean_relative`), so a changed manifest cannot write outside its scratch directory. |
+| Credentials | From the AWS chain of the daemon account: environment, shared config files (static keys or a `credential_process`, such as IAM Roles Anywhere's `aws_signing_helper` with a certificate and key that only the daemon account reads), container, instance. Seiji keeps them in memory, never logs them, and never passes them to a device command. A `credential_process` runs as the daemon account, not as a tenant. |
+| Transport | Signed URLs (SigV4) valid 15 minutes, over HTTPS; `storage.endpoint` may be plain HTTP only to a loopback address. The signature never carries the secret key. |
+| Deletion | Retention deletes the objects before the rows; an object that is gone counts as deleted, and an item whose delete failed keeps its row for a later pass. `seiji user remove` does not delete the user's objects. |
+
+The policy a node's role needs, and nothing more (`<prefix>` is `storage.prefix`). Seiji never lists the bucket; `s3:ListBucket` is there because without it S3 answers a read of a missing key with `403` instead of `404`, and Seiji takes only `404` as "missing". It has no prefix condition: S3 checks it for a read without a prefix, and it shows only key names, of objects every node may read anyway:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::<bucket>/<prefix>*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::<bucket>"
+    }
+  ]
+}
+```
+
+Keep the bucket's public access blocked and its objects owned by the bucket owner (ACLs off), with server-side encryption on. Add a lifecycle rule that deletes objects older than the longest retention (`appRetentionHours`, `evidence.retentionHours`) plus a margin: it catches objects that no node deleted, such as those of a removed user.
+
+Limits:
+
+- **Every node reads every object.** Any node of the cluster can read every user's builds and evidence, as it already reads every row of the store. A node's root account or daemon account holds its credentials.
+- **No per-user isolation in the bucket.** The policy is per node, not per user; the owner check is Seiji's.
+- **A removed user's objects stay** until the lifecycle rule.
 
 ## The viewer
 
@@ -584,6 +627,7 @@ Tests: `tests/updater.rs` runs the updater against a release server in the test,
 - **Simulators share one preferences table.** Every account can write it. See [Simulators share one preferences table](#simulators-share-one-preferences-table).
 - **Tunnels use the shared loopback.** Any local process can connect to an open tunnel's port on the host while it is open, and so reach the developer's dev server. See [Tunnels (`seiji forward`)](#tunnels-seiji-forward).
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
+- **Storage is readable by every node.** See [Builds and run files in storage](#builds-and-run-files-in-storage).
 - **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes, but its lease requests are refused from then on. A node certificate is valid 30 days.
 - **A join token is pasted on the new host.** `seiji node join --token -` reads it from stdin; it is never on a command line. Whoever can read that terminal can see it; it is short-lived and single-use by default.
 - **The root updater restarts between two answers.** It asks the daemon before the download and right before the restart; a lease that starts in between ends with `server_shutdown`. Its health check sees `seiji --version` of the file and `/healthz`, not which commit the running daemon reports. See [The root updater](#the-root-updater).

@@ -62,7 +62,7 @@
 | C7 | done | | `src/routing.rs`: placement (`Pool::acquire`), `home_of`/`on_peer`; node API `POST /node/v1/leases/{id}/boot` and `…/call` (`LeaseOp`, `LeaseTool`, `Answer`); the home node runs the admission; forward `307`; `dial_order`; see [C7 notes](#c7-placement-and-routing) |
 | C8 | done | | Activity in `LeaseRuntime` (`Pool::record_activity`, `Pool::touch`); `last_activity_at` written at most every 30 s (`ACTIVITY_WRITE_EVERY`) and at release; the idle check takes the later of memory and store; see [C8 notes](#c8-activity-on-the-home-node-split-reaper) |
 | C9 | done | | Schema 7 (retention claims, `apps.node_id`). `Pool::end_lost_nodes`, `sweep_ended`, `fence`, `retention`; `cluster::spawn_jobs`; the heartbeat fences and rejoins; stuck `booting` leases end `boot_failed`; `worker_lost` documented; see [C9 notes](#c9-lost-nodes-and-cluster-jobs-with-no-leader) |
-| C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
+| C10 | done | | Schema 8 (`apps.object_key`, `runs.object_key`). Top-level `storage` section; `src/storage.rs` (`rusty-s3` signed URLs over `reqwest`, the AWS credentials chain); uploads with a local fallback and `Pool::upload_pending`; any node reads stored builds and runs; retention on any node for stored items. Tested against MinIO; a real bucket at I5. See [C10 notes](#c10-builds-and-evidence-in-s3) |
 | C11 | done | #58 | `/v1/admin/…` for users (add, remove, quota, disable/enable, token), usage, nodes (list, drain, undrain), models; `--remote` on `seiji user`, `usage`, `cluster nodes\|drain\|undrain\|models`. Join-token endpoints come with C6, rollouts with the updater steps. See [C11 notes](#c11-admin-api-and-a-remote-cli) |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
@@ -132,7 +132,7 @@ redoing a step.
 | Update mode | `approve`: a person starts each rollout | the first releases went through without trouble; then `auto` |
 | Canary | the node with the fewest users | the cluster grows |
 | Isolation on Linux | `shared` first | a second team uses Android |
-| Builds and evidence | on the node's disk until C10 | the bucket exists (I5) |
+| Builds and evidence | in S3 with a `storage` section (C10); on the node's disk without it | the bucket exists (I5): add `storage` to every node |
 | Versions | one version for the binary, the plugin and the release tag (`vX.Y.Z`) | never |
 
 ## Shared contracts
@@ -776,6 +776,75 @@ milestone graph, C6 is done when both are.
 - **Tests:** against an S3-compatible server when one is on `PATH` (skipped otherwise): a run's
   files download from a node that did not run it; retention deletes the objects.
 - **Done:** the suite passes; a real bucket only at I5.
+- **Notes:**
+  - Dependency: `rusty-s3` 0.12 without default features, with `aws-lc-rs` (already in the tree
+    through `rustls`): it only signs URLs (SigV4, `UNSIGNED-PAYLOAD`), and the daemon's `reqwest`
+    sends them, so bodies stream both ways. It adds `rusty-s3`, `jiff` and `jiff-core` to the
+    build (`jiff-static` and `portable-atomic*` are in the lock but not built here); `jiff` is
+    also a direct dependency for credential expiry times. `reqwest` gained `stream` (no new
+    crates). `aws-sdk-s3` with `aws-config` would add about 80 crates for the same four calls.
+    No XML parsing: nothing lists the bucket; a run's objects are known from its stored manifest.
+  - Config: top-level `storage` (`bucket`, `region`, `endpoint`, `prefix`, `pathStyle`), not
+    `cluster.blobs` as cluster.md first had (a single host may use it too). `endpoint` is https,
+    or http only to loopback. With `storage`, `maxUploadBytes` and `evidence.maxRunBytes` are at
+    most 5 GiB (one `PUT`; no multipart). Credentials: env, shared files (static keys or
+    `credential_process`), container (ECS, EKS Pod Identity), IMDSv2; not web identity or SSO.
+    `Storage::with_keys` is the seam for tests; `Pool.storage` is `pub` so the harness sets it.
+  - Schema 8 (`MIGRATIONS[7]`): `apps.object_key` (the key) and `runs.object_key` (the key prefix,
+    ending in `/`). `App` gained `node_id` and `object_key`, `RunRow` `object_key`;
+    `insert_app(&app)` takes the node from the row; `finish_run(…, object_key)`. New:
+    `pending_apps`, `pending_runs`, `set_app_object_key`, `set_run_object_key`;
+    `claim_expired_apps/runs(node, before, stored)` claim `CASE WHEN object_key IS NULL THEN
+    <holder> ELSE :stored END`. Migrations from other steps go after this one; renumber at merge
+    (`tests/store.rs` `two_nodes_that_start_with_a_newer_schema_migrate_once` drops the newest
+    migration's columns: update `NEWEST_COLUMNS` with it).
+  - Builds: `Pool::keep_build` uploads before the row (`POST /v1/apps`, `install_app` with
+    `url`), then the local copy goes. `Pool::local_build` gives the file for an install or
+    `run_xctest`: the local path when this node received it and storage does not have it, else a
+    download into `<dataDir>/run/build-<uuid>/` deleted on drop (`LocalBuild`). Each install
+    downloads again; no cache.
+  - Runs: `end_run` uploads the listed files (4 at once) then `manifest.json`, then `finish_run`
+    with the prefix, then deletes the run dir; `close_run_with_error` and `record_body` both use
+    it. `run_manifest` returns `RunEvidence` (`manifest`, `manifest_sha256` of the bytes as kept,
+    `files: Place::Local | Stored`); `run_file` returns `RunFile`; `open_run_file` (stream) and
+    `read_run_file` (whole or tail, a range request) read either place; `evidence_zip` fetches a
+    stored run into scratch and zips it. `evidence.zip` and `report.md` are not stored (the
+    assignment listed them; building them per request keeps the budget equal to the run's
+    bytes and the report's URL current). `evidence::read_tail` is gone; `preview_jpeg` takes
+    bytes. A run in progress is refused everywhere as before; an ended run not in storage is
+    served by its home node and refused elsewhere.
+  - Failures: `Storage::put_file` tries 3 times (1 s, 2 s) unless the answer is a 4xx. A failed
+    upload keeps the item local (`object_key` NULL); `spawn_reaper` runs
+    `Pool::upload_pending` every 15 s on its own task (stops at the first failure). The harness
+    does not start it: tests call it. Every reqwest error drops its URL (signed URLs carry the
+    session token).
+  - Retention without the holder for stored items; items not uploaded keep the holder rule.
+    A storage failure keeps the row and the claim (retried after 10 minutes); a missing object
+    is fine. `DELETE /v1/apps/{id}` deletes the row, then the object (a failure is logged).
+  - Tests: `tests/storage.rs` (5 tests) with `tests/common/s3.rs`: `SEIJI_TEST_S3_URL` (keys
+    `SEIJI_TEST_S3_ACCESS_KEY`/`SECRET_KEY`, default `minioadmin`), else `minio` on `PATH`, else
+    skip. MinIO no longer publishes images or binaries (Docker Hub denies `minio/minio`,
+    `dl.min.io` answers 410); CI and the local run use `pgsty/minio` (a MinIO build), pinned by
+    digest in `ci.yml`. CI's Linux job starts it and runs `--test storage` in both passes.
+  - Open: `seiji user remove` deletes rows but not the user's objects (the bucket's lifecycle
+    rule does); `seiji doctor --cluster` (C6b) should check storage (a `PUT`, `GET`, `DELETE` of
+    a probe key under the prefix); K3's backups can reuse `Storage` (`put_file`) for the rqlite
+    backup file.
+  - **I5 (the bucket):** one bucket (region of the Linux host), Block Public Access on, ACLs
+    off (bucket owner enforced), default encryption, a lifecycle rule that expires objects under
+    `<prefix>` after the longest retention plus a margin (e.g. 8 days with the defaults) and
+    aborts incomplete uploads. One IAM role for the nodes with `s3:PutObject`, `s3:GetObject`,
+    `s3:DeleteObject` on `arn:aws:s3:::<bucket>/<prefix>*`, and `s3:ListBucket` on the bucket
+    (no prefix condition; the policy is in
+    [security.md](../security.md#builds-and-run-files-in-storage)). Seiji never lists, but
+    without `ListBucket` S3 answers a `GET` of a missing key with 403, not 404, and Seiji takes
+    only 404 as missing: retention of a run whose manifest is gone would then fail for good. The
+    Mac gets the role through IAM Roles Anywhere: a
+    trust anchor on the cluster root CA or a dedicated CA, a profile for the role, and
+    `aws_signing_helper credential-process` in `~seiji/.aws/config`
+    ([configuration.md](../configuration.md#storage)); an EC2 Linux host uses its instance
+    role; the control node in Kubernetes Pod Identity or Roles Anywhere. Then `storage` with
+    the same values on every node.
 
 ### C11. Admin API and a remote CLI
 

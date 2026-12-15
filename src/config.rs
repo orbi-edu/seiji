@@ -587,6 +587,75 @@ impl Store {
     }
 }
 
+/// The largest object one S3 `PUT` takes.
+pub const MAX_OBJECT_BYTES: u64 = 5 << 30;
+
+/// The S3 bucket (or S3-compatible server) that keeps builds and run files, so that every node
+/// reads them. The credentials come from the environment, never from this file
+/// ([`crate::storage`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Storage {
+    pub bucket: String,
+    pub region: String,
+    /// An S3-compatible server instead of `https://s3.<region>.amazonaws.com`.
+    pub endpoint: Option<String>,
+    /// Put before every key, e.g. `seiji/`.
+    #[serde(default)]
+    pub prefix: String,
+    /// `<endpoint>/<bucket>/<key>` instead of `<bucket>.<endpoint host>/<key>`.
+    #[serde(default)]
+    pub path_style: bool,
+}
+
+impl Storage {
+    /// Why this section is wrong; `None` when it is fine.
+    fn problem(&self) -> Option<String> {
+        let b = self.bucket.as_bytes();
+        let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        if !(3..=63).contains(&b.len())
+            || !b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-')
+            || !edge(b.first())
+            || !edge(b.last())
+        {
+            return Some(
+                "storage.bucket must be 3-63 chars of [a-z0-9.-], starting and ending with a letter or digit".into(),
+            );
+        }
+        if self.region.is_empty()
+            || !self.region.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Some("storage.region must be a region name such as \"eu-west-1\"".into());
+        }
+        if let Some(endpoint) = &self.endpoint {
+            let Ok(url) = reqwest::Url::parse(endpoint) else {
+                return Some("storage.endpoint must be a URL".into());
+            };
+            let loopback = match url.host_str() {
+                Some("localhost") => true,
+                Some(h) => h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+                None => false,
+            };
+            if !(url.scheme() == "https" || url.scheme() == "http" && loopback) {
+                return Some("storage.endpoint must be https://, or http:// to a loopback address".into());
+            }
+        }
+        let p = &self.prefix;
+        if !p.is_empty()
+            && (!p.ends_with('/')
+                || p.starts_with('/')
+                || p.contains("//")
+                || !p.chars().all(|c| c.is_ascii_alphanumeric() || "/-_.".contains(c)))
+        {
+            return Some("storage.prefix must be empty or like \"seiji/\": [A-Za-z0-9/-_.], ending with /".into());
+        }
+        if let Err(e) = crate::storage::bucket(self) {
+            return Some(format!("storage: {e}"));
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -596,6 +665,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub store: Store,
+    /// The S3 bucket of builds and run files; absent: they stay in `dataDir`.
+    pub storage: Option<Storage>,
     /// Maximum number of Seiji users (seats).
     pub seats: i64,
     /// Price of one device-hour, used to estimate spend.
@@ -756,6 +827,16 @@ impl Config {
         }
         if let Some(problem) = config.store.problem() {
             bail!("{problem}");
+        }
+        if let Some(s) = &config.storage {
+            if let Some(problem) = s.problem() {
+                bail!("{problem}");
+            }
+            if config.max_upload_bytes > MAX_OBJECT_BYTES || ev.max_run_bytes > MAX_OBJECT_BYTES {
+                bail!(
+                    "with storage, maxUploadBytes and evidence.maxRunBytes must be at most {MAX_OBJECT_BYTES} (5 GiB)"
+                );
+            }
         }
         if let Some(c) = &config.cluster {
             let id = &c.node_id;
