@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use seiji::config::{Config, IsolationMode, Platform, Quota};
+use seiji::cluster::{self, ACTIVE, CatalogModel, DRAINING, ModelSpec};
+use seiji::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{self, Pool, account_for, free_console_port};
@@ -51,6 +52,13 @@ enum Cmd {
         /// YYYY-MM (UTC); current month by default.
         #[arg(long)]
         month: Option<String>,
+    },
+    /// The cluster: nodes, drain, the model catalog, the store.
+    Cluster {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(subcommand)]
+        cmd: ClusterCmd,
     },
     /// macOS tenant accounts (os_user isolation). Run with sudo.
     Tenant {
@@ -240,6 +248,44 @@ enum TenantCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// The nodes: role, state, devices in use, commit, heartbeat age, models.
+    Nodes,
+    /// The store's schema version, the nodes and the model catalog.
+    Status,
+    /// Stop new leases on a node; its leases run to their end.
+    Drain { node: String },
+    /// Let a drained node take new leases again.
+    Undrain { node: String },
+    /// The model catalog; without a subcommand, the list.
+    Models {
+        #[command(subcommand)]
+        cmd: Option<ModelsCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// Add a model to the catalog, or change it.
+    Set {
+        name: String,
+        #[arg(long, value_parser = ["ios", "android"])]
+        platform: String,
+        /// iOS: the simulator device type, e.g. `com.apple.CoreSimulator.SimDeviceType.iPhone-16`.
+        #[arg(long)]
+        device_type: Option<String>,
+        /// iOS: the simulator runtime, e.g. `com.apple.CoreSimulator.SimRuntime.iOS-18-5`.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Android: the AVD's name under `android.avdHome`.
+        #[arg(long)]
+        avd: Option<String>,
+    },
+    /// Remove a model from the catalog.
+    Remove { name: String },
+}
+
 fn valid_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 32
@@ -279,6 +325,7 @@ fn main() -> Result<()> {
         Cmd::Doctor { config, user, platform } => {
             runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
         }
+        Cmd::Cluster { config, cmd } => runtime()?.block_on(cluster_cmd(&Config::load(&config.config)?, cmd)),
         Cmd::Login { url } => runtime()?.block_on(seiji::client::login(&url)),
         Cmd::Logout => seiji::client::logout(),
         Cmd::Token { cmd: TokenCmd::Print { json } } => seiji::client::token_print(json),
@@ -422,6 +469,123 @@ async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
+    match cmd {
+        ClusterCmd::Nodes => cluster_nodes(config).await,
+        ClusterCmd::Status => cluster_status(config).await,
+        ClusterCmd::Drain { node } => cluster_set_state(config, &node, DRAINING).await,
+        ClusterCmd::Undrain { node } => cluster_set_state(config, &node, ACTIVE).await,
+        ClusterCmd::Models { cmd } => cluster_models(config, cmd).await,
+    }
+}
+
+async fn cluster_nodes(config: &Config) -> Result<()> {
+    let store = Store::open(&config.db_path()).await?;
+    let nodes = store.nodes().await?;
+    let active = store.active_leases().await?;
+    println!(
+        "{:<16} {:<8} {:<9} {:>7} {:>7} {:<12} {:>9}  models",
+        "id", "role", "state", "ios", "android", "commit", "heartbeat"
+    );
+    for n in &nodes {
+        // In use / capacity per platform the node runs.
+        let devices = |p: Platform| {
+            n.capabilities.platforms.get(p.as_str()).map_or("-".to_string(), |c| {
+                let in_use = active.iter().filter(|l| l.node_id == n.id && l.platform == p).count();
+                format!("{in_use}/{}", c.capacity)
+            })
+        };
+        let models: Vec<&str> =
+            n.capabilities.platforms.values().flat_map(|c| c.models.iter().map(String::as_str)).collect();
+        println!(
+            "{:<16} {:<8} {:<9} {:>7} {:>7} {:<12} {:>9}  {}",
+            n.id,
+            n.capabilities.role.as_str(),
+            n.state,
+            devices(Platform::Ios),
+            devices(Platform::Android),
+            n.commit.get(..12).unwrap_or(&n.commit),
+            format!("{}s ago", n.heartbeat_age),
+            if models.is_empty() { "-".to_string() } else { models.join(",") }
+        );
+    }
+    if nodes.is_empty() {
+        println!("no node has written a heartbeat yet; nodes appear once `seiji serve` runs");
+    }
+    Ok(())
+}
+
+async fn cluster_status(config: &Config) -> Result<()> {
+    let store = Store::open(&config.db_path()).await?;
+    // The store line is where a replicated store reports its leader and voters.
+    println!("store           sqlite {}", config.db_path().display());
+    println!("schema version  {}", store.schema_version().await?);
+    let nodes = store.nodes().await?;
+    let lost_after = config.node().worker_lost_seconds;
+    let count = |state: &str| nodes.iter().filter(|n| n.state == state).count();
+    let fresh = nodes.iter().filter(|n| n.heartbeat_age <= lost_after as i64).count();
+    println!(
+        "nodes           {}: {} active, {} draining; {fresh} with a heartbeat in the last {lost_after}s",
+        nodes.len(),
+        count(ACTIVE),
+        count(DRAINING)
+    );
+    let models = store.models().await?;
+    let of = |p: Platform| models.iter().filter(|m| m.spec.platform() == p).count();
+    println!("models          {}: {} ios, {} android", models.len(), of(Platform::Ios), of(Platform::Android));
+    Ok(())
+}
+
+async fn cluster_set_state(config: &Config, node: &str, state: &str) -> Result<()> {
+    let store = Store::open(&config.db_path()).await?;
+    if !store.set_node_state(node, state).await? {
+        bail!("no node {node:?}; see `seiji cluster nodes`");
+    }
+    if state == DRAINING {
+        println!("node {node} is draining: it takes no new leases; its leases run to their end");
+    } else {
+        println!("node {node} is {state}");
+    }
+    Ok(())
+}
+
+async fn cluster_models(config: &Config, cmd: Option<ModelsCmd>) -> Result<()> {
+    let store = Store::open(&config.db_path()).await?;
+    match cmd {
+        None => {
+            println!("{:<20} {:<8} spec", "name", "platform");
+            for m in store.models().await? {
+                println!("{:<20} {:<8} {}", m.name, m.spec.platform().as_str(), m.spec.describe());
+            }
+        }
+        Some(ModelsCmd::Set { name, platform, device_type, runtime, avd }) => {
+            if name.is_empty()
+                || name.len() > 64
+                || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
+            {
+                bail!("model names must be 1-64 chars of [a-z0-9._-]");
+            }
+            let spec = match (Platform::parse(&platform)?, device_type, runtime, avd) {
+                (Platform::Ios, Some(device_type), Some(runtime), None) => {
+                    ModelSpec::Ios(IosModel { device_type, runtime })
+                }
+                (Platform::Android, None, None, Some(avd)) => ModelSpec::Android(AndroidModel { avd }),
+                (Platform::Ios, ..) => bail!("an iOS model takes --device-type and --runtime"),
+                (Platform::Android, ..) => bail!("an Android model takes --avd"),
+            };
+            store.set_model(&CatalogModel { name: name.clone(), spec }).await?;
+            println!("model {name} set; each node offers it from its next heartbeat if its host runs it");
+        }
+        Some(ModelsCmd::Remove { name }) => {
+            if !store.remove_model(&name).await? {
+                bail!("no model {name:?} in the catalog");
+            }
+            println!("model {name} removed; its leases run to their end");
+        }
+    }
+    Ok(())
+}
+
 fn init_tracing() {
     use tracing_subscriber::{EnvFilter, fmt};
     fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "seiji=info".into())).init();
@@ -445,6 +609,7 @@ async fn serve(config: Config) -> Result<()> {
     let pool = build_pool(config).await?;
     pool.recover().await?;
     let shutdown = CancellationToken::new();
+    cluster::start(&pool, shutdown.clone()).await?;
     pool.spawn_reaper(shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
@@ -536,8 +701,23 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
         }
     }
 
+    step("catalog models this host runs");
+    store.seed_models(&cluster::config_catalog(&config)).await?;
+    let catalog: Vec<_> =
+        store.models().await?.into_iter().filter(|m| config.capacity(m.spec.platform()) > 0).collect();
+    let runnable = devices.runnable_models(&catalog).await;
+    for m in &catalog {
+        let runs = if runnable.contains(&m.name) { "runs" } else { "missing on this host" };
+        println!("{:<20} {:<8} {}: {runs}", m.name, m.spec.platform().as_str(), m.spec.describe());
+    }
     let model =
         config.default_model(platform).with_context(|| format!("{} not configured", platform.as_str()))?.to_string();
+    let spec = catalog
+        .iter()
+        .find(|m| m.name == model && m.spec.platform() == platform)
+        .with_context(|| format!("the default model {model:?} is not in the model catalog"))?
+        .spec
+        .clone();
     let lease_id = format!("doctor-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let mut ctx = DeviceCtx {
         lease_id: lease_id.clone(),
@@ -548,7 +728,7 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
             Platform::Ios => None,
             Platform::Android => {
                 let used: HashSet<u16> = store
-                    .active_leases()
+                    .active_leases_on(&config.node().node_id)
                     .await?
                     .iter()
                     .flat_map(|l| [l.console_port, l.console_port.map(|p| p + 1)])
@@ -561,7 +741,7 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
     };
     step(&format!("create {} {}", platform.as_str(), ctx.model));
     let result: Result<()> = async {
-        ctx.device_id = Some(devices.create(&ctx).await?);
+        ctx.device_id = Some(devices.create(&ctx, &spec).await?);
         println!("device {}", ctx.device_id.as_deref().unwrap_or("?"));
         step("boot");
         let started = std::time::Instant::now();

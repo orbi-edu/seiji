@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +18,7 @@ use rmcp::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use seiji::cluster::{CatalogModel, HostFacts, ModelSpec};
 use seiji::config::{Config, Quota};
 use seiji::devices::{
     Capture, DeviceCtx, DeviceOp, Devices, InstalledApp, ScreenCommand, ScreenEvent, ScreenFormat, StreamOpts, UiInput,
@@ -61,6 +63,11 @@ pub struct FakeDevices {
     pub no_pasteboard: AtomicBool,
     /// Pads each frame to this many bytes, to fill a socket that the page does not read.
     pub frame_bytes: AtomicUsize,
+    /// Device types, runtimes and AVDs this host lacks: catalog models that need one are not
+    /// runnable here.
+    pub missing: Mutex<Vec<String>>,
+    /// Leases whose device exists: created and not destroyed since.
+    pub live: Mutex<Vec<String>>,
 }
 
 impl FakeDevices {
@@ -77,9 +84,10 @@ impl FakeDevices {
 
 #[async_trait]
 impl Devices for FakeDevices {
-    async fn create(&self, ctx: &DeviceCtx) -> Result<String> {
+    async fn create(&self, ctx: &DeviceCtx, _model: &ModelSpec) -> Result<String> {
         std::fs::create_dir_all(ctx.dir())?;
         self.created.fetch_add(1, Ordering::SeqCst);
+        self.live.lock().unwrap().push(ctx.lease_id.clone());
         Ok(format!("FAKE-{}", ctx.lease_id))
     }
     async fn boot(&self, _ctx: &DeviceCtx, cancel: &CancellationToken) -> Result<()> {
@@ -95,6 +103,7 @@ impl Devices for FakeDevices {
     }
     async fn destroy(&self, ctx: &DeviceCtx) {
         self.destroyed.lock().unwrap().push(ctx.lease_id.clone());
+        self.live.lock().unwrap().retain(|l| *l != ctx.lease_id);
     }
     async fn install(&self, _ctx: &DeviceCtx, app: &std::path::Path, filename: &str) -> Result<InstalledApp> {
         let bytes = std::fs::read(app)?;
@@ -110,6 +119,26 @@ impl Devices for FakeDevices {
         Ok(self.frames.lock().unwrap().first().cloned().unwrap_or_else(|| vec![0xff, 0xd8, 0xff, 0xd9]))
     }
     async fn cleanup_orphans(&self, _account: &Account, _keep: &[String]) {}
+    async fn runnable_models(&self, models: &[CatalogModel]) -> Vec<String> {
+        let missing = self.missing.lock().unwrap();
+        let lacks = |s: &String| missing.contains(s);
+        models
+            .iter()
+            .filter(|m| match &m.spec {
+                ModelSpec::Ios(s) => !lacks(&s.device_type) && !lacks(&s.runtime),
+                ModelSpec::Android(s) => !lacks(&s.avd),
+            })
+            .map(|m| m.name.clone())
+            .collect()
+    }
+    async fn host_facts(&self) -> HostFacts {
+        HostFacts {
+            os: "fakeos 1.0".into(),
+            xcode: Some("26.2".into()),
+            axe: Some("1.0.0".into()),
+            arch: "arm64".into(),
+        }
+    }
 
     async fn ui(&self, _ctx: &DeviceCtx, input: &UiInput) -> Result<()> {
         match input {
@@ -357,14 +386,14 @@ pub async fn setup(ios_capacity: i64) -> Env {
     setup_with(ios_capacity, json!({})).await
 }
 
-/// `extra` overrides top-level config keys.
-pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    let stub = dir.path().join("maestro");
+/// The test config: shared isolation, the stub `maestro`, one iOS model. `extra` overrides
+/// top-level config keys.
+fn test_config(dir: &Path, ios_capacity: i64, extra: &Value) -> Value {
+    let stub = dir.join("maestro");
     std::fs::write(&stub, MAESTRO_STUB).unwrap();
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let mut config = json!({
-        "dataDir": dir.path().join("data"),
+        "dataDir": dir.join("data"),
         "seats": 3,
         "costPerDeviceHourUsd": 1.5,
         "capacity": { "ios": ios_capacity, "android": 0 },
@@ -381,12 +410,25 @@ pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     for (k, v) in extra.as_object().unwrap() {
         config[k] = v.clone();
     }
-    let config = Arc::new(Config::parse(&config.to_string(), dir.path()).unwrap());
+    config
+}
+
+/// One Seiji node in this process: its pool, its fake host and its HTTP URL.
+pub struct Node {
+    pub pool: Arc<Pool>,
+    pub fake: Arc<FakeDevices>,
+    pub url: String,
+}
+
+/// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the HTTP
+/// server. It stops with `shutdown`.
+async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
+    let config = Arc::new(Config::parse(&config.to_string(), base).unwrap());
     let store = Arc::new(Store::open(&config.db_path()).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
-    let fake = Arc::new(FakeDevices::default());
+    let fake = Arc::new(fake);
     let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));
-    let shutdown = CancellationToken::new();
+    seiji::cluster::start(&pool, shutdown.child_token()).await.unwrap();
     let app = seiji::http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -394,7 +436,61 @@ pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     tokio::spawn(async move {
         axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await.unwrap();
     });
+    Node { pool, fake, url }
+}
+
+/// `extra` overrides top-level config keys.
+pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path(), ios_capacity, &extra);
+    let shutdown = CancellationToken::new();
+    let Node { pool, fake, url } = start_node(&config, dir.path(), FakeDevices::default(), &shutdown).await;
     Env { _dir: dir, pool, fake, url, shutdown }
+}
+
+/// Several nodes in one process on one database: they share the `dataDir`, so `seiji.db`.
+pub struct Nodes {
+    _dir: tempfile::TempDir,
+    pub nodes: Vec<Node>,
+    /// The first node's config file, for the CLI.
+    pub config_path: PathBuf,
+    shutdown: CancellationToken,
+}
+
+impl Drop for Nodes {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+impl Nodes {
+    /// Runs `seiji <args> --config <first node's config>`; returns its stdout, or its stderr
+    /// as the error.
+    pub fn cli(&self, args: &[&str]) -> Result<String, String> {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"))
+            .args(args)
+            .arg("--config")
+            .arg(&self.config_path)
+            .output()
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
+        if out.status.success() { Ok(text(out.stdout)) } else { Err(text(out.stderr)) }
+    }
+}
+
+/// Starts one node per `(extra, fake)`, in order: each with its own config (the test config,
+/// 2 iOS slots, `extra` over its top-level keys, e.g. `cluster`) and its own fake host.
+pub async fn start_nodes(nodes: Vec<(Value, FakeDevices)>) -> Nodes {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let mut started = Vec::new();
+    for (i, (extra, fake)) in nodes.into_iter().enumerate() {
+        let config = test_config(dir.path(), 2, &extra);
+        std::fs::write(dir.path().join(format!("node-{i}.json")), config.to_string()).unwrap();
+        started.push(start_node(&config, dir.path(), fake, &shutdown).await);
+    }
+    let config_path = dir.path().join("node-0.json");
+    Nodes { _dir: dir, nodes: started, config_path, shutdown }
 }
 
 pub async fn add_user(env: &Env, name: &str, quota: Quota) -> String {

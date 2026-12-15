@@ -59,11 +59,12 @@ CI (`.github/workflows/ci.yml`) runs on `macos-15` with `RUSTFLAGS=-D warnings`.
 
 | Path | Covers |
 |---|---|
-| `tests/common/mod.rs` | The harness: `FakeDevices`, the stub `maestro`, `setup`, `setup_with` and the client helpers. It has no tests |
+| `tests/common/mod.rs` | The harness: `FakeDevices`, the stub `maestro`, `setup`, `setup_with`, `start_nodes` and the client helpers. It has no tests |
 | `tests/e2e.rs` | Leases, budgets, uploads, the reaper and `run_flow`. Real HTTP server, real MCP client, real SQLite and real `Pool` |
 | `tests/admin.rs` | Admin authorization (401/403), admin listing, admin PUT limits, `/v1/me` `is_admin`, unlimited budget admission and metering, zero-vs-unlimited, concurrency/capacity/time enforcement with unlimited budgets, CLI partial update preservation, and the SQLite migration |
 | `tests/runs.rs` | Recorded runs (`run_actions`, `run_xctest`), evidence files and hashes, the HTTP downloads, the evidence quota and retention, and the native device tools |
 | `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations |
+| `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain: several nodes in one process on one database, the `seiji cluster` CLI, and the `cluster` config checks |
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
@@ -91,6 +92,7 @@ Each test starts its own server on `127.0.0.1` and a free port, with a temporary
 | `reaper_ends_leases_of_disabled_users_and_overlong_leases` | Alice is disabled while she holds a lease. Bob's lease is 31 minutes old (limit 30) and was used a minute ago. One reaper pass ends Alice's lease as `user_disabled` and Bob's as `max_lease_duration`. `release_device` on Bob's ended lease then fails with `no active lease` |
 | `releasing_during_boot_is_billed_and_destroys_the_device` | With `hang_boot` set, `Pool::acquire` blocks in the boot. `Pool::release` with `released` returns `true`. `acquire` then fails with `released while the device booted`. The lease ends as `released`, is billable (`billable = 1`), and its device is destroyed exactly once |
 | `sse_streams_headers_and_keepalive_before_tool_completes` | With `hang_boot` set, a raw `POST /mcp` with `MCP-Protocol-Version: 2025-11-25` for `acquire_device` returns HTTP `200` with `Content-Type: text/event-stream`, `Cache-Control: no-cache` and `X-Accel-Buffering: no` at once. `boot_entered` confirms the boot is active. At least one SSE keepalive comment (`:`) arrives before the tool completes. After `Pool::release` unblocks the boot, the `data:` event carries a JSON-RPC result with `isError` and `released while the device booted`. The matching lease is destroyed and ended as `released`. All phases have bounded timeouts |
+| `a_release_during_admission_never_orphans_a_device` | 100 rounds of `Pool::acquire` against a loop of `release_for` with no lease id for the same user. An acquire that succeeds returns a `ready` lease, never an `ended` one; after each round no lease is active and no fake device is `live`. Before the op lock was taken ahead of `admit`, the first round failed with `acquire returned a lease that is ended` |
 
 ### `tests/admin.rs`
 
@@ -123,7 +125,21 @@ Each test opens a `Store` on a temporary file. No server runs, and no `Pool` loc
 | `admission_refusals_say_why` | `Store::admit` refuses with today's messages: the budget (`monthly budget exhausted: 2.0 of 1 device-minutes used in 2026-11`, and a zero budget), concurrency across platforms, a disabled user, a user that no longer exists, capacity per platform, and an Android lease without a console port. An unlimited budget admits. A second active lease on a used driver port fails on the unique index. No refused lease is in the ledger |
 | `a_lease_ends_once` | Two concurrent `end_lease` calls on one lease: exactly one returns `true`. Later calls, and calls for an unknown lease, return `false` |
 | `a_user_with_an_active_lease_is_not_removed` | `remove_user` refuses with `"alice" holds 1 device(s); ...` and keeps the user. After the lease ends it removes the user and the user's leases and returns the id; a second call fails with `no user "alice"` |
-| `databases_from_before_schema_versions_open_and_migrate_once` | A database with the first release's `users` table and one with the last columns, both without `meta`, open three times each. The user survives and `schema_version` is 3. Two stores that create one database at the same time both open it |
+| `databases_from_before_schema_versions_open_and_migrate_once` | A database with the first release's `users` table and one with the last columns, both without `meta`, open three times each. The user survives and `schema_version` is 4. Two stores that create one database at the same time both open it |
+| `a_database_from_before_nodes_gets_nodes_models_and_lease_homes` | A version-3 database (ports unique across all active leases) with an active lease migrates to 4: the lease's `node_id` is `local`, `nodes` and `models` exist and are empty. Another node may then admit a lease on the same driver port; the same node may not (unique index) |
+
+### `tests/cluster.rs`
+
+The tests start nodes with [`start_nodes`](#start_nodes) or `setup`.
+
+| Test | What it checks |
+|---|---|
+| `two_nodes_list_each_other_with_models_and_capacity` | Nodes `mac-a` (2 iOS slots) and `mac-b` (1, with a label) each read both rows: capacity, offered models, labels, `advertise`, state `active`, a fresh heartbeat. A lease on `mac-b` has `node_id` `mac-b`, shows as `1/1` in `seiji cluster nodes`, fills `mac-b` (`host is full: 1/1 ...`) and leaves room on `mac-a`. `seiji cluster status` shows schema version 4, two active nodes and the catalog |
+| `a_node_without_a_models_runtime_does_not_offer_it` | With two catalog models and `mac-b`'s host lacking runtime `iOS-17`, `mac-b` publishes and lists only `iphone-16`. Acquiring `iphone-15` on `mac-b` fails with `ios model "iphone-15" is not available on this host; available: ["iphone-16"]` and creates no device; an unknown name keeps `unknown ios model ...`; `mac-a` boots `iphone-15`. After `seiji cluster models set` and `remove`, each node's next catalog read offers the new catalog ∩ its host |
+| `drain_shows_in_nodes_and_refuses_new_leases_on_that_node` | `seiji cluster drain mac-b` shows `draining` in `seiji cluster nodes`; `mac-b` refuses `acquire` with `this host (node "mac-b") is draining ...` while `mac-a` admits. Two heartbeats later `mac-b` is still draining and its heartbeat is fresh. `undrain` lets `mac-b` admit again; draining an unknown node fails with `no node "mac-z"` |
+| `the_single_host_is_node_local` | `setup` (no `cluster` section) writes one row `local`: role `device`, `active`, iOS capacity 2 with `iphone-16`, the fake host facts, `shared` isolation, a commit. The catalog is the config's model, and a lease has `node_id` `local` |
+| `a_control_node_runs_no_devices` | A node with `role: "control"` and no `ios` section shows as `control` with no platforms and no models |
+| `the_cluster_section_is_checked` | `Config::parse` refuses a section without `nodeId`, a bad `nodeId`, an `advertise` entry without a port, `workerLostSeconds` below twice `heartbeatSeconds`, a control node with `ios`, and an unknown key |
 
 ### `tests/runs.rs`
 
@@ -216,6 +232,7 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/ios.rs` | `log_predicate_escapes_quotes` | `app_log_predicate` escapes `"` in the executable name |
 | `src/devices.rs` | `helper_messages_reach_viewers_only_when_well_formed` | A `format` from `seiji-sim` passes with an `avc1.` codec, sizes in range and a base64 record; a codec with markup, another codec, a zero or huge size, a non-base64 record or bad JSON fail. A `frame` keeps its keyframe flag, capture time, sample and repeat flag (bit 4); a frame without a sample or an unknown kind fails. `status` maps to ready or a warning |
 | `src/devices.rs` | `helper_stderr_lines_reach_the_trace_as_plain_text` | A helper stderr line loses its control characters (escape, bell, carriage return) and outer spaces, invalid UTF-8 becomes `�`, and a blank line becomes empty |
+| `src/devices.rs` | `simctl_lists_give_identifiers_and_names_of_available_entries`, `os_release_gives_the_distribution_and_version` | The host probe reads identifiers and names from `simctl list -j`, without entries marked unavailable; `/etc/os-release` gives `ubuntu 24.04` |
 | `src/evidence.rs` | `tenant_paths_are_cleaned_and_bounded` | `clean_relative` keeps `steps/001-tap.png`, turns `Login screen ✓.png` into `Login_screen__.png`, rejects `../etc/passwd` and `a//b`, turns `.hidden` into `hidden`, and rejects 9 levels |
 | `src/evidence.rs` | `xcresult_tests_become_steps` | `xctest_steps` turns two `Test Case` nodes into steps named `AppUITests/LoginTests/testLogin()` (3500 ms) and a `failed` step with the error `XCTAssertTrue failed` |
 | `src/viewer/mp4.rs` | `header_has_ftyp_then_moov_with_avcc`, `one_fragment_per_sample_with_durations_from_timestamps`, `a_single_sample_lasts_one_thirtieth`, `leading_non_keyframes_are_dropped`, `non_increasing_timestamps_get_one_millisecond`, `create_fails_if_the_file_exists`, `bytes_counts_what_is_written` | The MP4 starts with `ftyp`, then a `moov` with the given avcC; each sample is one `moof` + `mdat`, lasting until the next sample's capture time (1/30 s for the last alone); the video starts at its first keyframe; a time that does not move on gets 1 ms more; an existing file is not overwritten |
@@ -226,7 +243,7 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/viewer/recording.rs` | `a_recording_stops_at_the_byte_budget`, `an_expired_recording_is_deleted` | Past `maxBytes` a recording ends with `budget` and no new one starts; the reaper deletes a recording `retentionHours` after it ended and keeps a live one |
 | `src/viewer/recording.rs` | `only_a_recordings_own_files_are_served`, `the_app_log_keeps_each_line_once` | Only the fixed file names of a checked id are served; overlapping looks at the log add each line once |
 
-The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with a direct SQLite `UPDATE`, then call `Pool::reap()` once.
+The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with a direct SQLite `UPDATE`, then call `Pool::reap()` once. The one exception is the drain test of `tests/cluster.rs`, which waits 2.2 s for two heartbeats of 1 s.
 
 ## The harness
 
@@ -234,7 +251,7 @@ The tests do not wait for time to pass. They move `started_at`, `last_activity_a
 
 ### `setup` and `setup_with`
 
-`setup(ios_capacity)` starts a server with this config. `setup_with(ios_capacity, extra)` overrides top-level keys with `extra`, for example `{"evidence": {"maxBytesPerUser": 600}}`.
+`setup(ios_capacity)` starts a server with this config, as `seiji serve` does: the store, `cluster::start` (the catalog from the config and the first heartbeat of node `local`) and the router. `setup_with(ios_capacity, extra)` overrides top-level keys with `extra`, for example `{"evidence": {"maxBytesPerUser": 600}}`.
 
 | Key | Value |
 |---|---|
@@ -261,19 +278,25 @@ The helpers:
 | `text`, `ok_json`, `any_json`, `is_err`, `has_image` | Read a result: the text blocks, the JSON of a success, the JSON of any result, the `isError` flag, an image block |
 | `upload(env, token, name, body)` | `POST /v1/apps` and the JSON body |
 
+### `start_nodes`
+
+`start_nodes(vec![(extra, fake), …])` starts one node per entry in one process, in order. Each node gets the test config above with 2 iOS slots and `extra` over its top-level keys (for example `{"cluster": {"nodeId": "mac-b"}}`), its own `FakeDevices`, its own `Pool` and HTTP server. All share one `dataDir`, so one `seiji.db`. The first node fills the catalog. `Nodes::nodes[i]` holds each node's `pool`, `fake` and `url`; `Nodes::cli(args)` runs the real `seiji` binary with the first node's config file and returns its stdout, or its stderr on failure.
+
 ### `FakeDevices`
 
 `FakeDevices` implements the `Devices` trait of `src/devices.rs` in memory. `Pool` uses it in place of `HostDevices`, so no `simctl`, AXe, `xcodebuild`, `emulator` or `adb` runs. It simulates a login screen: a `Sign In` button, and the text `Welcome, Ana!` after a tap on `Sign In`.
 
 | Method | Fake behavior |
 |---|---|
-| `create` | Makes the lease dir, counts the call in `created`, returns the device id `FAKE-<lease id>` |
+| `create` | Makes the lease dir, counts the call in `created`, adds the lease to `live`, returns the device id `FAKE-<lease id>` |
 | `boot` | Succeeds. Fails with `runtime missing` when `fail_boot` is set. Blocks until the lease is released, then fails, when `hang_boot` is set; notifies `boot_entered` before blocking |
-| `destroy` | Records the lease id in `destroyed` |
+| `destroy` | Records the lease id in `destroyed` and removes it from `live` |
 | `install` | Records `<filename>:<file contents>` in `installed`. Returns `bundle_id: "com.example.demo"`, `executable: "Demo"`, `version: "1.2.3"` |
 | `screenshot` | Returns four bytes: an empty JPEG (`FF D8 FF D9`) |
 | `screen` | Like `seiji-sim`: `Ready`, a `format`, a keyframe, then frames at the `fps` it is given (every odd delta has `nal_ref_idc` 0, like the encoder's second temporal layer), and a keyframe at once on request (counted in `keyframes`). With `still` set, frames only on request. On `debug true` it sends one helper log line. Logs `touch <phase> <x>,<y>` (with ` edge <edge>`), `hid key <usage> down|up`, `hid button <name> down|up`, `debug <on>` and `encode <fps> <scale> <bitrate>`. Counts each start in `streams_started` |
 | `cleanup_orphans` | Does nothing |
+| `runnable_models` | Every catalog model whose device type, runtime or AVD is not in `missing` |
+| `host_facts` | `os: "fakeos 1.0"`, `xcode: "26.2"`, `axe: "1.0.0"`, `arch: "arm64"` |
 | `ui` | A tap on the label `Missing` fails with `tap failed (elementNotFound): No accessibility element matched --label 'Missing'.`. A tap on `Sign In` sets `signed_in`. Logs `tap label=<label>`, `tap <x>,<y>` (with ` hold <seconds>` for a long press) for a tap on a point, `type <text read from the stdin file>`, `key <code>`, or the debug form of other inputs |
 | `describe_ui` | An `Application` `Demo` with a `Button` `Sign In` (`AXUniqueId` `signin`, with a frame). After the sign-in, also a `StaticText` `Welcome, Ana!` |
 | `save_screenshot` | Writes a valid 1×1 PNG (`PNG`), so image previews work |

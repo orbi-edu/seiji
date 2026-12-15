@@ -25,6 +25,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 - [`maxUploadBytes`](#maxuploadbytes)
 - [`appRetentionHours`](#appretentionhours)
 - [`maxBuildsPerUser`](#maxbuildsperuser)
+- [`cluster`](#cluster)
 - [Full example](#full-example)
 - [Environment variables](#environment-variables)
 - [Environment of host commands](#environment-of-host-commands)
@@ -66,6 +67,12 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `forward.maxPerLease` is above 0 | `forward.maxPerLease must be > 0` |
 | `listen.publicUrl`, when set, starts with `https://` or `http://` | `listen.publicUrl must start with https:// or http://` |
 | Every name in `adminUsers` is a valid user name (1–32 chars of `[a-z0-9-]`) | `adminUsers: "<name>" is not a valid user name (1-32 chars of [a-z0-9-])` |
+| `cluster.nodeId` is 1–63 chars of `[a-z0-9-]` and does not start with `-` | `cluster.nodeId "<id>" must be 1-63 chars of [a-z0-9-], not starting with -` |
+| Every entry of `cluster.advertise` is `host:port` | `cluster.advertise: "<entry>" is not host:port` |
+| `cluster.publicUrl`, when set, starts with `https://` or `http://` | `cluster.publicUrl must start with https:// or http://` |
+| No name in `cluster.labels` is empty | `cluster.labels: a label name must not be empty` |
+| `cluster.heartbeatSeconds` is above 0 and `cluster.workerLostSeconds` is at least twice it | `cluster.heartbeatSeconds must be > 0 and cluster.workerLostSeconds at least twice it` |
+| A node with `cluster.role` `"control"` has no `ios` and no `android` section | `cluster.role "control" runs no devices: remove the ios and android sections` |
 
 Then a relative `dataDir` becomes absolute (see [`dataDir`](#datadir)).
 
@@ -118,10 +125,10 @@ The rate does not change what you pay AWS. An EC2 Mac dedicated host has a 24-ho
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `capacity.ios` | integer | required | Host-wide limit of iOS simulators at the same time. At least 0. |
-| `capacity.android` | integer | required | Host-wide limit of Android emulators at the same time. At least 0. |
+| `capacity.ios` | integer | required | Limit of iOS simulators at the same time on this host (node). At least 0. |
+| `capacity.android` | integer | required | Limit of Android emulators at the same time on this host (node). At least 0. |
 
-Both keys are required, also when a platform is not configured. A platform without its section (`ios`, `android`) has capacity 0, whatever this value is. `list_device_models` shows only platforms with a capacity above 0.
+Both keys are required, also when a platform is not configured. A platform without its section (`ios`, `android`) has capacity 0, whatever this value is. `list_device_models` shows only platforms with a capacity above 0. The limit counts the active leases of this node only (`leases.node_id`), so each node of a cluster has its own.
 
 The limit is RAM-bound. Rule of thumb from the code: about 1.5 GiB of memory per iOS simulator and about 4 GiB per Android emulator. Keep `1.5 × capacity.ios + 4 × capacity.android` well below the host's memory, with room for Xcode services, Maestro (one JVM per running operation) and macOS. A full host fails `acquire_device` at once with `host is full: <in use>/<capacity> <platform> devices in use; try again later`. There is no queue.
 
@@ -172,10 +179,10 @@ Optional. Without it, iOS is not offered: `acquire_device` with `platform: "ios"
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `ios.models` | object | required | Map of model name → model. The names are what agents pass as `model` and see in `list_device_models`. |
+| `ios.models` | object | required | Map of model name → model. The names are what agents pass as `model` and see in `list_device_models`. They fill the [model catalog](concepts.md#the-model-catalog) when it is empty, at the first start; after that, `seiji cluster models` edits the catalog ([cli.md](cli.md#seiji-cluster)) and this map is not read again by `seiji serve`. |
 | `ios.models.<name>.deviceType` | string | required | Simulator device type identifier, for example `com.apple.CoreSimulator.SimDeviceType.iPhone-16`. List them with `xcrun simctl list devicetypes`. |
 | `ios.models.<name>.runtime` | string | required | Simulator runtime identifier, for example `com.apple.CoreSimulator.SimRuntime.iOS-18-5`. List them with `xcrun simctl list runtimes`. |
-| `ios.defaultModel` | string | required | Model used when `acquire_device` has no `model`. Must be a key of `ios.models`. |
+| `ios.defaultModel` | string | required | Model used when `acquire_device` has no `model`. Must be a key of `ios.models`. The host must also offer it (it is in the catalog and the host runs it); otherwise `list_device_models` shows no default and `acquire_device` without `model` fails with `ios model "<name>" is not available on this host; available: [...]`. |
 | `ios.bootTimeoutSeconds` | integer | `180` | Time limit of `xcrun simctl bootstatus <udid> -b`, which boots the simulator and waits until it is ready. Above 0. |
 | `ios.stopPushDaemon` | boolean | `true` | After boot, stop the simulator's push daemon with `xcrun simctl spawn <udid> launchctl bootout system/com.apple.apsd`. Where the host cannot give a simulator its push certificate, as for a tenant account that never logged in (`Failed to create reference key.` in the device log), `apsd` reconnects several times a second and floods `cfprefsd`, which every app waits on: on one production host its errors fell from about 1500 to 1 a second. In a local test, `simctl push` (Seiji's `push_notification`) reached the device's notification system with `apsd` stopped as with it running. Turn it off only for apps that must get real remote notifications from APNs, on a host where the simulator can. A failure to stop it is logged as `cannot stop the push daemon` and the boot goes on. |
 
@@ -191,9 +198,9 @@ Optional. Without it, Android is not offered.
 |---|---|---|---|
 | `android.sdkRoot` | path | required | Android SDK root. Seiji runs `<sdkRoot>/emulator/emulator` and `<sdkRoot>/platform-tools/adb`. |
 | `android.avdHome` | path | required | Directory of the AVDs, passed as `ANDROID_AVD_HOME`. Emulators run with `-read-only`, so Seiji never writes it. Under `os_user` it must be readable by the `seiji-tenants` group. |
-| `android.models` | object | required | Map of model name → model. |
+| `android.models` | object | required | Map of model name → model. Fills an empty model catalog, as `ios.models` does. |
 | `android.models.<name>.avd` | string | required | AVD name in `avdHome`, for example `pixel_8_api_35`. |
-| `android.defaultModel` | string | required | Model used when `acquire_device` has no `model`. Must be a key of `android.models`. |
+| `android.defaultModel` | string | required | Model used when `acquire_device` has no `model`. Must be a key of `android.models`, and offered by the host, as `ios.defaultModel`. |
 | `android.consolePortRange` | `[first, last]` | `[5600, 5640]` | Even console ports Seiji may give to emulators. The first port must be even, the last larger, and both within 5554–5682. |
 | `android.bootTimeoutSeconds` | integer | `240` | How long Seiji polls `adb -s emulator-<port> shell getprop sys.boot_completed` (every 2 s) for `1`. Above 0. |
 | `android.emulatorArgs` | list of strings | `["-gpu", "swiftshader_indirect", "-no-audio", "-no-boot-anim"]` | Extra emulator flags. The default renders on the CPU, which works on a headless host. A value replaces the whole list. |
@@ -347,6 +354,30 @@ The reaper checks every 15 s. A build already installed on a device stays on tha
 
 When the user already keeps its limit of builds, `POST /v1/apps` answers `429` and `install_app` with a `url` fails, both with `you already keep <N> builds, the limit is <limit>; they expire <appRetentionHours>h after upload`. Builds leave the count when the reaper deletes them after `appRetentionHours`, or earlier when the user deletes one with `DELETE /v1/apps/{app_id}` ([mcp.md](mcp.md#delete-v1appsapp_id)). `GET /v1/me` (`quota.maxBuilds`, `app_retention_hours`) and `budget_status` (`max_builds`, `app_retention_hours`) report the user's limit and the retention.
 
+## `cluster`
+
+This host as a node of a cluster ([design/cluster.md](design/cluster.md)). Optional. Without it the host is the single node `local` with the defaults below: it writes its `nodes` row and heartbeat, and its leases have `node_id` `local`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `cluster.nodeId` | string | required in the section | The node's id in every table (`nodes.id`, `leases.node_id`). Unique in the cluster and stable: a lease belongs to the node that runs its device. 1–63 chars of `[a-z0-9-]`. |
+| `cluster.role` | `"device"` or `"control"` | `"device"` | `device` runs simulators and emulators. `control` runs no devices: it must have no `ios` and no `android` section. |
+| `cluster.advertise` | list of `host:port` | `[]` | Addresses other nodes reach this node on, in order of preference. Published in the node's row; the node API (later steps) uses them. |
+| `cluster.publicUrl` | string | `listen.publicUrl` | The node's own base URL, for viewer and forward links. Published in the node's row (empty when neither is set). |
+| `cluster.labels` | object of strings | `{}` | Free key-value pairs, for example `{"site": "lab"}`. Published in the node's capabilities. |
+| `cluster.heartbeatSeconds` | integer | `5` | How often the node writes its row: capabilities, commit, `heartbeat_at` from the database clock. It reads the model catalog at each beat, and probes the host again when the catalog changed. Above 0. |
+| `cluster.workerLostSeconds` | integer | `60` | A node without a heartbeat for this long counts as lost. `seiji cluster status` counts the nodes with a fresher heartbeat. At least twice `heartbeatSeconds`. |
+
+```json
+"cluster": {
+  "nodeId": "mac-a",
+  "role": "device",
+  "advertise": ["mac-a.example.internal:4781"],
+  "publicUrl": "https://seiji-mac-a.example.com",
+  "labels": { "site": "lab" }
+}
+```
+
 ## Full example
 
 This is [`deploy/seiji.example.json`](../deploy/seiji.example.json): ten seats, `os_user` isolation, two iOS models and one Android model.
@@ -489,7 +520,7 @@ Seiji controls the environment of every command it runs for a user:
 | Path | Mode | Contents |
 |---|---|---|
 | `dataDir` itself | `0711`, set at each start of `serve` and `doctor` | Tenant accounts can pass through it to reach `run/pids`, but cannot list it. Its parent directories must also let them pass. |
-| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode. Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its times, ports, end reason and whether it is billed), `apps` (builds) and `runs` (every run with its kind, name, tags, status, times, bytes and verdict). |
+| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode. Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog) and `meta` (the schema version). |
 | `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. |
 | `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. |
 | `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
@@ -521,7 +552,7 @@ Under `os_user` the workspace is `~<tenant account>/seiji` (for example `/Users/
 
 `seiji user remove` deletes `apps/<user id>/` and `runs/<user id>/` with the user's rows.
 
-Seiji creates the database tables with `CREATE TABLE IF NOT EXISTS` when it opens the store. There are no schema migrations. To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
+Seiji creates the database tables when it opens the store, then applies the schema migrations the database lacks, each once (`meta.schema_version`). To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
 
 ```sh
 sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seiji/backup.db"

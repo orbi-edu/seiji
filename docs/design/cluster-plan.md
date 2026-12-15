@@ -54,7 +54,7 @@
 | C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
 | C2 | done | | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
 | C3 | not started | | |
-| C4 | not started | | |
+| C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
 | C5 | not started | | |
 | C6 | not started | | |
 | C7 | not started | | |
@@ -255,6 +255,46 @@ Behaviour does not change.
 - **Tests:** two in-process nodes list each other with models and capacity; a node without a
   model's runtime does not offer it; drain shows in `nodes`.
 - **Done:** the suite passes, plus the new tests; the single host shows itself as node `local`.
+- **Notes:**
+  - Node identity: `Config::node()` is the `cluster` section or the single host `local`
+    (`config::LOCAL_NODE`); `Config::node_public_url()` falls back to `listen.publicUrl`. A
+    `control` node must have no `ios`/`android` section (validation), so its capacity is 0.
+  - Store: `heartbeat(&Beat)` upserts and keeps `state`; `nodes()` returns `NodeRow` with
+    `heartbeat_age = unixepoch() - heartbeat_at`; `set_node_state`, `schema_version`, `models`,
+    `seed_models` (assertion `models_empty`, then the inserts), `set_model` (upsert),
+    `remove_model`, `active_leases_on(node)`; `fail_running_runs(at, node)` fails only runs of the
+    node's leases. `Lease` has `node_id`. `admit` asserts `node_active` (no row passes, so a store
+    without heartbeats still admits) before `capacity_left`, which counts `(platform, node_id)`.
+  - Devices: `create(ctx, &ModelSpec)` takes the spec from the catalog; `runnable_models` and
+    `host_facts` are new trait methods; `HostDevices` probes through `Runner::run_host` (the daemon
+    account in either isolation mode). A probe failure offers no model of that platform and logs
+    a warning; `seiji doctor` prints the probe (`catalog models this host runs`). Not verified on a
+    real host yet: run `seiji doctor` on the Mac, under `os_user`, before the release.
+  - The node offers catalog ∩ host for platforms with capacity; `Pool` caches it and re-probes
+    only when the catalog changes (each heartbeat reads the catalog). A catalog model the host
+    lacks: `<platform> model "<m>" is not available on this host; available: [...]`.
+  - **C5/C6:** `cluster.advertise` and `publicUrl` are validated and published but unused; the
+    node API reads `NodeRow.advertise`. A joining node still needs `ios.models`/`defaultModel` in
+    its config (validation unchanged); relax that when `node join` writes the config.
+  - **C7:** `list_device_models` and admission are still per node (`Pool::models`,
+    `Pool::offered`). Placement reads `Store::nodes()`: `capabilities.platforms[p].models`,
+    `capacity`, `labels`, `state`, `heartbeat_age` vs `workerLostSeconds`; in use per node from
+    `active_leases` by `node_id`. The default model per platform is still the node's config
+    `defaultModel`; move it into the catalog. `budget_status`, `resolve` and the admin views see
+    leases of every node; operations on another node's lease fail with `lease is being released`
+    (no runtime) until routing lands.
+  - **C8/C9:** the reaper already takes only the node's leases (`active_leases_on`), as do
+    recovery and `release_all`. Nothing sets `lost` yet, and a heartbeat does not change `state`:
+    C9 decides what a returning `lost` node does. `cluster status` counts nodes with a heartbeat
+    within the local `workerLostSeconds`.
+  - **C3:** `seiji cluster status` prints `store  sqlite <path>` first; the rqlite leader and voters
+    go on that line. The CLI functions open the store with `Store::open(&config.db_path())`;
+    switch them to C3's `Store::open(config)`. The heartbeat uses `unixepoch()` in an upsert and
+    `nodes()` reads `unixepoch()`; `seed_models` uses an assertion.
+  - Acquire/release race (found in review of C2): `acquire` now registers the runtime and holds the
+    op lock before `admit`, and removes it (and ends a committed lease as unbilled `boot_failed`)
+    when `admit` fails. `tests/e2e.rs` `a_release_during_admission_never_orphans_a_device` fails
+    in round 0 on the old order.
 
 ### C5. Cluster CA and the node API
 

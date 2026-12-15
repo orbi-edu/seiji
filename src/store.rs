@@ -1,4 +1,4 @@
-//! SQLite persistence: users, leases (the usage ledger) and uploaded apps.
+//! Persistence: users, leases (the usage ledger), uploaded apps, runs, nodes and the model catalog.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
+use crate::cluster::{Beat, CatalogModel, ModelSpec, NodeRow};
 use crate::config::{Platform, Quota};
 
 pub fn now() -> i64 {
@@ -98,6 +99,8 @@ pub struct Lease {
     pub last_activity_at: i64,
     pub ended_at: Option<i64>,
     pub end_reason: Option<String>,
+    /// The node that runs the lease's device (`cluster.nodeId`).
+    pub node_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -412,13 +415,33 @@ const MIGRATIONS: &[&[&str]] = &[
         "CREATE UNIQUE INDEX leases_driver_port ON leases(driver_port) WHERE status != 'ended'",
         "CREATE UNIQUE INDEX leases_console_port ON leases(console_port) WHERE status != 'ended'",
     ],
+    // Nodes and the model catalog. Leases gain their home node; ports are unique per node.
+    &[
+        "ALTER TABLE leases ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local'",
+        "DROP INDEX leases_driver_port",
+        "DROP INDEX leases_console_port",
+        "CREATE UNIQUE INDEX leases_driver_port ON leases(node_id, driver_port) WHERE status != 'ended'",
+        "CREATE UNIQUE INDEX leases_console_port ON leases(node_id, console_port) WHERE status != 'ended'",
+        "CREATE INDEX leases_active_node ON leases(node_id) WHERE status != 'ended'",
+        "CREATE TABLE nodes (
+  id TEXT PRIMARY KEY,
+  advertise TEXT NOT NULL,
+  public_url TEXT NOT NULL,
+  capabilities TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  state TEXT NOT NULL,
+  heartbeat_at INTEGER NOT NULL,
+  started_at INTEGER NOT NULL
+)",
+        "CREATE TABLE models (name TEXT PRIMARY KEY, platform TEXT NOT NULL, spec TEXT NOT NULL)",
+    ],
 ];
 
 /// The statement that adds `lease` to the ledger.
 fn insert_lease(lease: &Lease) -> Stmt {
     Stmt::new(
-        "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at, node_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         vec![
             lease.id.clone().into(),
             lease.user_id.into(),
@@ -430,12 +453,23 @@ fn insert_lease(lease: &Lease) -> Stmt {
             lease.status.as_str().into(),
             lease.started_at.into(),
             lease.last_activity_at.into(),
+            lease.node_id.clone().into(),
         ],
     )
 }
 
+/// The statement that adds `model` to the catalog.
+fn insert_model(model: &CatalogModel) -> Stmt {
+    Stmt::new(
+        "INSERT INTO models (name, platform, spec) VALUES (?1, ?2, ?3)",
+        vec![model.name.clone().into(), model.spec.platform().as_str().into(), model.spec.to_json().into()],
+    )
+}
+
 const USER_COLS: &str = "id, name, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, disabled, max_builds";
-const LEASE_COLS: &str = "id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at, ended_at, end_reason";
+const LEASE_COLS: &str = "id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at, ended_at, end_reason, node_id";
+const NODE_COLS: &str =
+    "id, advertise, public_url, capabilities, commit_sha, state, heartbeat_at, started_at, unixepoch() - heartbeat_at";
 
 fn user_row(r: &Row) -> Result<User> {
     Ok(User {
@@ -468,7 +502,30 @@ fn lease_row(r: &Row) -> Result<Lease> {
         last_activity_at: i64_at(r, 9)?,
         ended_at: opt_i64_at(r, 10)?,
         end_reason: opt_text_at(r, 11)?,
+        node_id: text_at(r, 12)?,
     })
+}
+
+fn node_row(r: &Row) -> Result<NodeRow> {
+    let id = text_at(r, 0)?;
+    Ok(NodeRow {
+        advertise: serde_json::from_str(&text_at(r, 1)?).with_context(|| format!("node {id:?}: advertise"))?,
+        public_url: text_at(r, 2)?,
+        capabilities: serde_json::from_str(&text_at(r, 3)?).with_context(|| format!("node {id:?}: capabilities"))?,
+        commit: text_at(r, 4)?,
+        state: text_at(r, 5)?,
+        heartbeat_at: i64_at(r, 6)?,
+        started_at: i64_at(r, 7)?,
+        heartbeat_age: i64_at(r, 8)?,
+        id,
+    })
+}
+
+fn model_row(r: &Row) -> Result<CatalogModel> {
+    let name = text_at(r, 0)?;
+    let spec = ModelSpec::from_json(Platform::parse(&text_at(r, 1)?)?, &text_at(r, 2)?)
+        .with_context(|| format!("catalog model {name:?}"))?;
+    Ok(CatalogModel { name, spec })
 }
 
 fn app_row(r: &Row) -> Result<App> {
@@ -726,9 +783,9 @@ impl Store {
 
     /// Admits `lease` as `booting` in one request. The request asserts, in this order: the owner
     /// exists and is not disabled; has budget left this month, unless unlimited; holds fewer
-    /// leases than `maxConcurrent`; the platform has fewer active leases than `capacity`; an
-    /// Android lease has a console port. Then it inserts the lease. Returns the owner as it is
-    /// after admission.
+    /// leases than `maxConcurrent`; the lease's node is not draining or lost; the platform has
+    /// fewer active leases on that node than `capacity`; an Android lease has a console port.
+    /// Then it inserts the lease. Returns the owner as it is after admission.
     pub async fn admit(&self, lease: &Lease, capacity: i64) -> Result<User> {
         let (uid, t) = (lease.user_id, lease.started_at);
         let (from, to) = month_window(t);
@@ -748,9 +805,14 @@ impl Store {
             vec![uid.into()],
         ));
         stmts.extend(assertion(
+            "node_active",
+            "SELECT NOT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND state != 'active')",
+            vec![lease.node_id.clone().into()],
+        ));
+        stmts.extend(assertion(
             "capacity_left",
-            "SELECT COUNT(*) < ?2 FROM leases WHERE platform = ?1 AND status != 'ended'",
-            vec![lease.platform.as_str().into(), capacity.into()],
+            "SELECT COUNT(*) < ?2 FROM leases WHERE platform = ?1 AND node_id = ?3 AND status != 'ended'",
+            vec![lease.platform.as_str().into(), capacity.into(), lease.node_id.clone().into()],
         ));
         if lease.platform == Platform::Android {
             stmts.extend(assertion(
@@ -798,10 +860,15 @@ impl Store {
                         user.quota.max_concurrent
                     )
                 }
+                "node_active" => {
+                    let rows = self.query("SELECT state FROM nodes WHERE id = ?1", vec![lease.node_id.clone().into()]);
+                    let state = first(rows.await?, |r| text_at(r, 0))?.unwrap_or_default();
+                    anyhow!("this host (node {:?}) is {state} and takes no new leases; try again later", lease.node_id)
+                }
                 "capacity_left" => {
                     let platform = lease.platform.as_str();
-                    let sql = "SELECT COUNT(*) FROM leases WHERE platform = ?1 AND status != 'ended'";
-                    let in_use = self.count(sql, vec![platform.into()]).await?;
+                    let sql = "SELECT COUNT(*) FROM leases WHERE platform = ?1 AND node_id = ?2 AND status != 'ended'";
+                    let in_use = self.count(sql, vec![platform.into(), lease.node_id.clone().into()]).await?;
                     anyhow!("host is full: {in_use}/{capacity} {platform} devices in use; try again later")
                 }
                 _ => err,
@@ -853,6 +920,87 @@ impl Store {
         let rows =
             self.query(format!("SELECT {LEASE_COLS} FROM leases WHERE status != 'ended' ORDER BY started_at"), vec![]);
         decode(rows.await?, lease_row)
+    }
+
+    /// The active leases whose device runs on `node_id`.
+    pub async fn active_leases_on(&self, node_id: &str) -> Result<Vec<Lease>> {
+        let rows = self.query(
+            format!("SELECT {LEASE_COLS} FROM leases WHERE status != 'ended' AND node_id = ?1 ORDER BY started_at"),
+            vec![node_id.into()],
+        );
+        decode(rows.await?, lease_row)
+    }
+
+    // ---- nodes ----
+
+    /// Writes the node's row. A new row starts `active`; an existing row keeps its state, so a
+    /// drain outlives the node's heartbeats. `heartbeat_at` comes from the database clock.
+    pub async fn heartbeat(&self, beat: &Beat) -> Result<()> {
+        self.execute_one(
+            "INSERT INTO nodes (id, advertise, public_url, capabilities, commit_sha, state, heartbeat_at, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', unixepoch(), ?6)
+             ON CONFLICT (id) DO UPDATE SET advertise = excluded.advertise, public_url = excluded.public_url,
+               capabilities = excluded.capabilities, commit_sha = excluded.commit_sha,
+               heartbeat_at = excluded.heartbeat_at, started_at = excluded.started_at",
+            vec![
+                beat.id.clone().into(),
+                serde_json::to_string(&beat.advertise)?.into(),
+                beat.public_url.clone().into(),
+                serde_json::to_string(&beat.capabilities)?.into(),
+                beat.commit.clone().into(),
+                beat.started_at.into(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn nodes(&self) -> Result<Vec<NodeRow>> {
+        decode(self.query(format!("SELECT {NODE_COLS} FROM nodes ORDER BY id"), vec![]).await?, node_row)
+    }
+
+    /// Sets a node's state (`active`, `draining`). Returns false when there is no such node.
+    pub async fn set_node_state(&self, id: &str, state: &str) -> Result<bool> {
+        let out = self.execute_one("UPDATE nodes SET state = ?2 WHERE id = ?1", vec![id.into(), state.into()]).await?;
+        Ok(out.rows_affected > 0)
+    }
+
+    pub async fn schema_version(&self) -> Result<i64> {
+        let rows = self.query("SELECT value FROM meta WHERE key = 'schema_version'", vec![]).await?;
+        first(rows, |r| i64_at(r, 0))?.context("schema_version missing")
+    }
+
+    // ---- model catalog ----
+
+    pub async fn models(&self) -> Result<Vec<CatalogModel>> {
+        decode(self.query("SELECT name, platform, spec FROM models ORDER BY name", vec![]).await?, model_row)
+    }
+
+    /// Fills the catalog with `models` when it is empty. Returns false when it was not empty.
+    pub async fn seed_models(&self, models: &[CatalogModel]) -> Result<bool> {
+        if models.is_empty() {
+            return Ok(false);
+        }
+        let mut stmts = assertion("models_empty", "SELECT NOT EXISTS (SELECT 1 FROM models)", vec![]);
+        stmts.extend(models.iter().map(insert_model));
+        match self.db.execute(stmts, true).await {
+            Ok(_) => Ok(true),
+            Err(e) if failed_check(&e) == Some("models_empty") => Ok(false),
+            Err(e) => Err(e.context("filling the model catalog")),
+        }
+    }
+
+    /// Adds `model` to the catalog or replaces the model of that name.
+    pub async fn set_model(&self, model: &CatalogModel) -> Result<()> {
+        let mut stmt = insert_model(model);
+        stmt.sql.push_str(" ON CONFLICT (name) DO UPDATE SET platform = excluded.platform, spec = excluded.spec");
+        self.db.execute(vec![stmt], false).await?;
+        Ok(())
+    }
+
+    /// Removes a model from the catalog. Returns false when there is no such model.
+    pub async fn remove_model(&self, name: &str) -> Result<bool> {
+        Ok(self.execute_one("DELETE FROM models WHERE name = ?1", vec![name.into()]).await?.rows_affected > 0)
     }
 
     // ---- apps ----
@@ -971,14 +1119,15 @@ impl Store {
         decode(out.await?.returning, run_row)
     }
 
-    /// After a restart no run is still executing: marks them `error` and returns them.
-    pub async fn fail_running_runs(&self, at: i64) -> Result<Vec<RunRow>> {
+    /// After a restart no run of this node is still executing: marks them `error` and returns them.
+    pub async fn fail_running_runs(&self, at: i64, node_id: &str) -> Result<Vec<RunRow>> {
         let out = self.execute_one(
             format!(
                 "UPDATE runs SET status = 'error', ended_at = ?1, summary = 'server restarted during the run'
-                 WHERE status = 'running' RETURNING {RUN_COLS}"
+                 WHERE status = 'running' AND lease_id IN (SELECT id FROM leases WHERE node_id = ?2)
+                 RETURNING {RUN_COLS}"
             ),
-            vec![at.into()],
+            vec![at.into(), node_id.into()],
         );
         decode(out.await?.returning, run_row)
     }

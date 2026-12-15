@@ -8,6 +8,8 @@ This document explains how Seiji lends devices to AI agents and how it limits th
 - [Tenant accounts](#tenant-accounts)
 - [Leases](#leases)
 - [Devices](#devices)
+- [The model catalog](#the-model-catalog)
+- [Nodes and drain](#nodes-and-drain)
 - [Quotas and budget](#quotas-and-budget)
 - [Capacity and admission](#capacity-and-admission)
 - [The reaper](#the-reaper)
@@ -103,7 +105,23 @@ A **device** is an iOS simulator or an Android emulator. Seiji creates a fresh d
 - On iOS, `inspect_screen` reads the accessibility tree with AXe `describe-ui`. On Android it runs `maestro hierarchy`.
 - The device tools, `run_actions` and `run_xctest` work on iOS simulators only. On an Android lease they fail with "`<tool>` supports iOS simulators only for now" (for example "run_actions supports iOS simulators only for now"). `run_flow`, `inspect_screen` and `take_screenshot` work on both platforms.
 
-[configuration.md](configuration.md) describes the device models.
+[configuration.md](configuration.md) describes the device models, and [The model catalog](#the-model-catalog) where they live.
+
+## The model catalog
+
+A **model** is a name that agents pass as `model`, with what it means on its platform: a simulator device type and runtime for iOS, an AVD for Android. The models live in one **model catalog**, the `models` table, so a name means the same device on every node.
+
+- At its first start, `seiji serve` fills an empty catalog from `ios.models` and `android.models` in the config. Today's config keeps working.
+- After that the catalog is the source: `seiji cluster models set` and `remove` edit it ([cli.md](cli.md#seiji-cluster-models)). A model added to `ios.models` later does not reach the catalog by itself.
+- A node **offers** the catalog models its host can run: for iOS, the device type and the runtime that `simctl` lists; for Android, the AVD under `android.avdHome` (and `/dev/kvm` on Linux). Only platforms the node has capacity for count. The node checks at start and whenever the catalog changes.
+- `list_device_models` lists the node's offered models. `acquire_device` with a catalog model the host does not run fails with `ios model "x" is not available on this host; available: [...]`; a name outside the catalog fails with `unknown ios model "x"; available: [...]`.
+- The default model of each platform is still the config's `defaultModel`, used when the host offers it.
+
+## Nodes and drain
+
+Each `seiji serve` is a **node**: `cluster.nodeId`, or `local` on a single host. Every lease belongs to the node that runs its device (`leases.node_id`). The node writes its row in the `nodes` table at start and at every heartbeat: its addresses, the platforms with capacity and offered models, host facts, labels, its commit, and the time ([architecture.md](architecture.md#nodes-and-the-heartbeat)). `seiji cluster nodes` lists them.
+
+A node's **state** is `active` or `draining`. `seiji cluster drain <node>` stops new leases on the node: its admission refuses them with `this host (node "<node>") is draining and takes no new leases; try again later`. Its leases run to their end. `seiji cluster undrain <node>` makes it `active` again.
 
 ## Quotas and budget
 
@@ -154,20 +172,22 @@ max(0, min(ended_at or now, to) − max(started_at, from))   seconds
 
 ## Capacity and admission
 
-**Capacity** is the host-wide limit of simultaneous devices for each platform: `capacity.ios` and `capacity.android`. A platform without its config section (`ios` or `android`) has capacity 0.
+**Capacity** is the limit of simultaneous devices for each platform on one node (host): `capacity.ios` and `capacity.android`. A platform without its config section (`ios` or `android`) has capacity 0.
 
 **Admission** is the check that creates a lease. `acquire_device` runs it in this order:
 
-1. Resolve the model: the `model` argument, or the platform's `defaultModel`. Fail with `android is not available on this host` (or `ios ...`) when the platform is not configured, or `unknown ios model "x"; available: [...]` when the model is not in the config.
+1. Resolve the model: the `model` argument, or the platform's `defaultModel`. Fail with `android is not available on this host` (or `ios ...`) when the platform is not configured, `unknown ios model "x"; available: [...]` when the model is not in the [model catalog](#the-model-catalog), or `ios model "x" is not available on this host; available: [...]` when the host does not run it.
 2. Resolve the user's account. Under `os_user` the tenant account must exist (`` macOS account "seiji-alice" is missing; run `sudo seiji tenant provision` ``). A failure here leaves no lease.
-3. Take the **admission lock** and pick the ports: a free TCP port on `127.0.0.1` that no active lease uses as the [driver port](#driver-ports). For Android, also the first even **console port** `p` in `android.consolePortRange` where `p` and `p + 1` are free and unused. The lock makes sure that two calls in one `seiji serve` never pick the same port.
-4. Send one store request. It checks the steps below in order and inserts the lease as `booting` only when all of them pass. The checks and the insert are one transaction, so two calls cannot both take the last slot, even without the lock. A failed check stops the request and inserts nothing.
+3. Take the **admission lock** and pick the ports: a free TCP port on `127.0.0.1` that no active lease of this node uses as the [driver port](#driver-ports). For Android, also the first even **console port** `p` in `android.consolePortRange` where `p` and `p + 1` are free and unused. The lock makes sure that two calls in one `seiji serve` never pick the same port.
+4. Take the new lease's op lock and register its runtime, before any other call can see the lease. A release or the reaper that finds the lease then waits for the boot to finish or fail.
+5. Send one store request. It checks the steps below in order and inserts the lease as `booting` only when all of them pass. The checks and the insert are one transaction, so two calls cannot both take the last slot, even without the lock. A failed check stops the request and inserts nothing, and the runtime is removed again.
    1. The user: fail when the user is gone (`user no longer exists`) or disabled (`user "alice" is disabled`).
    2. Budget: skip when `monthlyUnlimited` is true. Otherwise, fail when the used seconds of the month are at least `monthlyMinutes × 60` (`monthly budget exhausted: 1200.0 of 1200 device-minutes used in 2026-11`).
-   3. Concurrency: fail when the user's active leases (`booting` or `ready`, both platforms) are at least `maxConcurrent` (`you already hold 2 device(s), your limit is 2; release one first`).
-   4. Capacity: fail when the platform's active leases are at least its capacity (`host is full: 12/12 ios devices in use; try again later`).
-   5. Console port: an Android lease without a free console port fails ("no free emulator console port in android.consolePortRange").
-5. Take the lease's op lock before any other call can see the lease, and release the admission lock.
+   3. Concurrency: fail when the user's active leases (`booting` or `ready`, both platforms, every node) are at least `maxConcurrent` (`you already hold 2 device(s), your limit is 2; release one first`).
+   4. Node: fail when this node is draining (`this host (node "mac-a") is draining and takes no new leases; try again later`).
+   5. Capacity: fail when the platform's active leases on this node are at least its capacity (`host is full: 12/12 ios devices in use; try again later`).
+   6. Console port: an Android lease without a free console port fails ("no free emulator console port in android.consolePortRange").
+6. Release the admission lock.
 
 Create and boot run after the admission lock is released, so a slow boot does not block other users' admissions. They run under the lease's op lock, so a release that arrives during the boot waits until the boot stops and then finds the device.
 
@@ -180,7 +200,7 @@ Admission does not reserve budget. A user with one minute left can start a lease
 The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
 
 1. Deletes the builds that are older than `appRetentionHours` (see [Builds and retention](#builds-and-retention)), then the runs that ended more than `evidence.retentionHours` ago (see [Retention](#retention)).
-2. For each active lease, picks the first end reason that applies, in this order, and releases the lease:
+2. For each active lease of this node, picks the first end reason that applies, in this order, and releases the lease:
 
 | Order | End reason | Condition | Applies to |
 |---|---|---|---|

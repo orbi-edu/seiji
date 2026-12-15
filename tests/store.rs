@@ -30,6 +30,7 @@ fn lease(id: &str, user_id: i64, platform: Platform, driver_port: u16, t: i64) -
         last_activity_at: t,
         ended_at: None,
         end_reason: None,
+        node_id: "local".into(),
     }
 }
 
@@ -115,11 +116,11 @@ async fn admission_refusals_say_why() {
     let err = store.admit(&no_port, 2).await.unwrap_err();
     assert_eq!(err.to_string(), "no free emulator console port in android.consolePortRange");
 
-    // Two active leases never share a driver port.
+    // Two active leases of one node never share a driver port.
     let free = store.admit(&lease("l_dup", unlimited, Platform::Ios, 9, t), 10).await;
     assert!(free.is_ok(), "port 9 is free: {free:?}");
     let err = store.admit(&lease("l_dup2", unlimited, Platform::Ios, 9, t), 10).await.unwrap_err();
-    assert!(format!("{err:#}").contains("UNIQUE constraint failed: leases.driver_port"), "{err:#}");
+    assert!(format!("{err:#}").contains("UNIQUE constraint failed: leases.node_id, leases.driver_port"), "{err:#}");
 
     // A refused admission inserts nothing.
     for id in ["l_over", "l_zero", "l_two", "l_off", "l_gone", "l_full", "l_noport", "l_dup2"] {
@@ -202,7 +203,7 @@ async fn databases_from_before_schema_versions_open_and_migrate_once() {
             let legacy = store.user_by_name("legacy").await.unwrap().unwrap();
             assert_eq!((legacy.quota.monthly_minutes, legacy.quota.monthly_unlimited), (1200, false));
             assert_eq!(legacy.quota.max_builds, None);
-            assert_eq!(schema_version(&path), 3);
+            assert_eq!(schema_version(&path), 4);
         }
     }
 
@@ -212,5 +213,45 @@ async fn databases_from_before_schema_versions_open_and_migrate_once() {
     let (a, b) = tokio::join!(Store::open(&path), Store::open(&path));
     a.unwrap();
     b.unwrap();
-    assert_eq!(schema_version(&path), 3);
+    assert_eq!(schema_version(&path), 4);
+}
+
+/// The schema C2 left: version 3, with ports unique across all active leases.
+const V3_INDEXES: &str = "
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+  INSERT INTO meta (key, value) VALUES ('schema_version', 3);
+  CREATE UNIQUE INDEX leases_driver_port ON leases(driver_port) WHERE status != 'ended';
+  CREATE UNIQUE INDEX leases_console_port ON leases(console_port) WHERE status != 'ended';";
+
+#[tokio::test]
+async fn a_database_from_before_nodes_gets_nodes_models_and_lease_homes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seiji.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!("{USERS_LAST}; {LEASES_V0}; {V3_INDEXES}")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO users (name, token_hash, monthly_minutes, max_concurrent, max_lease_minutes, idle_minutes, created_at)
+               VALUES ('legacy', 'h', 1200, 2, 120, 15, 1000000);
+             INSERT INTO leases (id, user_id, platform, model, driver_port, status, started_at, last_activity_at)
+               VALUES ('l_old', 1, 'ios', 'iphone-16', 9000, 'ready', 1000000, 1000000);",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).await.unwrap();
+    assert_eq!(schema_version(&path), 4);
+    // The lease from before nodes belongs to the single host.
+    assert_eq!(store.lease("l_old").await.unwrap().unwrap().node_id, "local");
+    assert!(store.nodes().await.unwrap().is_empty());
+    assert!(store.models().await.unwrap().is_empty());
+
+    // Ports are unique per node: another node may use port 9000, the single host may not.
+    let t = mid_month();
+    let uid = store.user_by_name("legacy").await.unwrap().unwrap().id;
+    store.set_quota("legacy", Quota { monthly_unlimited: true, max_concurrent: 5, ..QUOTA }).await.unwrap();
+    let mut there = lease("l_there", uid, Platform::Ios, 9000, t);
+    there.node_id = "mac-b".into();
+    store.admit(&there, 2).await.unwrap();
+    let err = store.admit(&lease("l_here", uid, Platform::Ios, 9000, t), 2).await.unwrap_err();
+    assert!(format!("{err:#}").contains("UNIQUE"), "two active leases of one node share a port: {err:#}");
 }

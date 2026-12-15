@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, bail};
 use rmcp::schemars;
@@ -38,6 +39,83 @@ pub enum IsolationMode {
     OsUser,
     /// Every command runs as the daemon's own account; separation is enforced only by Seiji.
     Shared,
+}
+
+impl IsolationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsolationMode::OsUser => "os_user",
+            IsolationMode::Shared => "shared",
+        }
+    }
+}
+
+/// What a node does in the cluster.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Runs devices.
+    #[default]
+    Device,
+    /// Holds the store and runs no devices.
+    Control,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Device => "device",
+            Role::Control => "control",
+        }
+    }
+}
+
+/// This node in the cluster. Without a `cluster` section the host is the single node `local`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Cluster {
+    /// The node's id in every table (`nodes.id`, `leases.node_id`). Unique and stable.
+    pub node_id: String,
+    #[serde(default)]
+    pub role: Role,
+    /// `host:port` addresses other nodes reach this node on, in order of preference.
+    #[serde(default)]
+    pub advertise: Vec<String>,
+    /// The node's own base URL, for viewer and forward links; `listen.publicUrl` when unset.
+    pub public_url: Option<String>,
+    /// Free key-value pairs: where the node is, a hardware trait.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default = "default_heartbeat")]
+    pub heartbeat_seconds: u64,
+    /// A node without a heartbeat for this long counts as lost.
+    #[serde(default = "default_worker_lost")]
+    pub worker_lost_seconds: u64,
+}
+
+fn default_heartbeat() -> u64 {
+    5
+}
+fn default_worker_lost() -> u64 {
+    60
+}
+
+/// The node id of a host without a `cluster` section.
+pub const LOCAL_NODE: &str = "local";
+
+static SINGLE_HOST: LazyLock<Cluster> = LazyLock::new(|| Cluster {
+    node_id: LOCAL_NODE.into(),
+    role: Role::Device,
+    advertise: Vec::new(),
+    public_url: None,
+    labels: BTreeMap::new(),
+    heartbeat_seconds: default_heartbeat(),
+    worker_lost_seconds: default_worker_lost(),
+});
+
+/// `host:port` with a host and a port number.
+fn valid_address(addr: &str) -> bool {
+    addr.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,7 +199,7 @@ pub struct Capacity {
     pub android: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IosModel {
     /// e.g. `com.apple.CoreSimulator.SimDeviceType.iPhone-16`
@@ -152,7 +230,7 @@ fn default_ios_boot_timeout() -> u64 {
     180
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AndroidModel {
     pub avd: String,
@@ -433,6 +511,8 @@ pub struct Config {
     /// User names allowed to call admin endpoints. Authority is config-only, never client-supplied.
     #[serde(default)]
     pub admin_users: Vec<String>,
+    /// This node in the cluster; absent on a single host.
+    pub cluster: Option<Cluster>,
 }
 
 fn default_listen() -> Listen {
@@ -557,6 +637,33 @@ impl Config {
         if cfg!(not(target_os = "macos")) && config.isolation.mode == IsolationMode::OsUser {
             bail!("isolation.mode \"os_user\" is not supported on Linux yet; use \"shared\"");
         }
+        if let Some(c) = &config.cluster {
+            let id = &c.node_id;
+            if id.is_empty()
+                || id.len() > 63
+                || id.starts_with('-')
+                || !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            {
+                bail!("cluster.nodeId {id:?} must be 1-63 chars of [a-z0-9-], not starting with -");
+            }
+            if let Some(addr) = c.advertise.iter().find(|a| !valid_address(a)) {
+                bail!("cluster.advertise: {addr:?} is not host:port");
+            }
+            if let Some(url) = &c.public_url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                bail!("cluster.publicUrl must start with https:// or http://");
+            }
+            if c.labels.keys().any(|k| k.is_empty()) {
+                bail!("cluster.labels: a label name must not be empty");
+            }
+            if c.heartbeat_seconds == 0 || c.worker_lost_seconds < c.heartbeat_seconds.saturating_mul(2) {
+                bail!("cluster.heartbeatSeconds must be > 0 and cluster.workerLostSeconds at least twice it");
+            }
+            if c.role == Role::Control && (config.ios.is_some() || config.android.is_some()) {
+                bail!("cluster.role \"control\" runs no devices: remove the ios and android sections");
+            }
+        }
         if config.data_dir.is_relative() {
             config.data_dir = base_dir.join(&config.data_dir);
         }
@@ -576,11 +683,14 @@ impl Config {
         }
     }
 
-    pub fn models(&self, platform: Platform) -> Vec<String> {
-        match platform {
-            Platform::Ios => self.ios.iter().flat_map(|c| c.models.keys().cloned()).collect(),
-            Platform::Android => self.android.iter().flat_map(|c| c.models.keys().cloned()).collect(),
-        }
+    /// This node: the `cluster` section, or the single host `local` with the defaults.
+    pub fn node(&self) -> &Cluster {
+        self.cluster.as_ref().unwrap_or(&SINGLE_HOST)
+    }
+
+    /// The node's own base URL: `cluster.publicUrl`, else `listen.publicUrl`, else empty.
+    pub fn node_public_url(&self) -> &str {
+        self.node().public_url.as_deref().or(self.listen.public_url.as_deref()).unwrap_or_default()
     }
 
     pub fn default_model(&self, platform: Platform) -> Option<&str> {

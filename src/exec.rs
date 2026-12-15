@@ -326,6 +326,19 @@ impl Runner {
         Ok(Output { code: status.code(), stdout, stderr, timed_out, cancelled })
     }
 
+    /// Runs a fixed host probe (`simctl list`, `xcodebuild -version`) as the daemon's own
+    /// account, in either isolation mode. Never for a user's device: those go through `run`.
+    pub async fn run_host(&self, spec: CmdSpec, timeout: Duration) -> Result<Output> {
+        let host = Runner {
+            mode: IsolationMode::Shared,
+            helper: self.helper.clone(),
+            pid_dir: self.pid_dir.clone(),
+            base_path: self.base_path.clone(),
+        };
+        let daemon = Account { name: "daemon".into(), os_user: None, workspace: PathBuf::new() };
+        host.run(&daemon, spec, timeout, &CancellationToken::new()).await
+    }
+
     /// Runs a command whose stdout is written to `dest` (daemon-owned), at most `max_bytes`.
     /// Past the cap the command is killed and the copy is marked truncated.
     pub async fn run_to_file(
