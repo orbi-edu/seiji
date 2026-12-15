@@ -190,6 +190,45 @@ In shared mode the emulators run as `seiji`, which is not in `seiji-tenants`. Us
 
 ## 3. Build and install the binary
 
+Install the binaries of a release, or build them from source. Clone the repository either way: the later steps use files from `deploy/`.
+
+### From a release
+
+Each [release](https://github.com/wiljafor1/seiji/releases) carries these files, each with a `.sha256` file:
+
+| File | What |
+|---|---|
+| `seiji-<tag>-aarch64-apple-darwin.tar.gz` | `seiji` for macOS on Apple silicon. |
+| `seiji-<tag>-x86_64-unknown-linux-gnu.tar.gz`, `seiji-<tag>-aarch64-unknown-linux-gnu.tar.gz` | `seiji` for Linux on x86_64 and arm64. |
+| `seiji-sim-<tag>-aarch64-apple-darwin.tar.gz` | `seiji-sim`, the viewer's screen helper, for macOS on Apple silicon. |
+| `seiji-tern-plugin-<tag>.tar.gz` | The Tern plugin ([tern.md](tern.md#install)). |
+
+A release's tag is `v<version>`, for example `v0.6.0`. Its `seiji --version` prints `seiji 0.6.0 (<commit>)`, with the tag's commit. This guide sets up a Mac, so it takes the `aarch64-apple-darwin` files.
+
+1. Clone the repository at the release's tag, and enter it:
+   ```sh
+   git clone --branch v0.6.0 https://github.com/wiljafor1/seiji.git
+   ```
+   ```sh
+   cd seiji
+   ```
+2. Download `seiji`, `seiji-sim` and their `.sha256` files:
+   ```sh
+   tag=v0.6.0; for name in seiji-$tag-aarch64-apple-darwin seiji-sim-$tag-aarch64-apple-darwin; do for file in $name.tar.gz $name.tar.gz.sha256; do curl -fsSLO https://github.com/wiljafor1/seiji/releases/download/$tag/$file; done; done
+   ```
+3. Check the downloads. Each line must end in `OK`:
+   ```sh
+   shasum -a 256 -c seiji-v0.6.0-aarch64-apple-darwin.tar.gz.sha256 seiji-sim-v0.6.0-aarch64-apple-darwin.tar.gz.sha256
+   ```
+4. Unpack them where a source build puts them:
+   ```sh
+   mkdir -p target/release && tar -xzf seiji-v0.6.0-aarch64-apple-darwin.tar.gz -C target/release && tar -xzf seiji-sim-v0.6.0-aarch64-apple-darwin.tar.gz -C target
+   ```
+
+Then [install them](#install-the-binaries).
+
+### From source
+
 1. Install Rust:
    ```sh
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
@@ -209,16 +248,23 @@ In shared mode the emulators run as `seiji`, which is not in `seiji-tenants`. Us
    ```sh
    swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate
    ```
-5. Install both owned by root and writable only by root:
+
+### Install the binaries
+
+1. Install both owned by root and writable only by root:
    ```sh
    sudo install -o root -g wheel -m 755 target/release/seiji /usr/local/bin/seiji
    ```
    ```sh
    sudo install -o root -g wheel -m 755 target/seiji-sim /usr/local/bin/seiji-sim
    ```
-6. Check that neither the files nor their directory are writable by anyone but root:
+2. Check that neither the files nor their directory are writable by anyone but root:
    ```sh
    ls -ld /usr/local/bin /usr/local/bin/seiji /usr/local/bin/seiji-sim
+   ```
+3. Check the version. It prints `seiji <version> (<commit>)`, the first 10 characters of the commit the binary is built from:
+   ```sh
+   seiji --version
    ```
 
 **Why root-owned:** sudoers lets the daemon account run `/usr/local/bin/seiji exec-as *` and `/usr/local/bin/seiji kill-as *` as root. If `seiji` could write the binary, or the directory that holds it, it could replace the binary and run anything as root. The binary is the only thing the root helpers trust: they never read the config, which the daemon account could change. The rest of the commands below stay in the clone directory, because they use files from `deploy/`.
@@ -487,7 +533,7 @@ Stopping the daemon releases every device. Tell the users first.
    ```sh
    git pull
    ```
-2. Build it, and the screen helper (step 3):
+2. Build it, and the screen helper (step 3). Or check out the new release's tag and download its files instead ([From a release](#from-a-release), steps 2 to 4):
    ```sh
    cargo build --release
    ```
