@@ -31,7 +31,11 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn auth(State(pool): State<Arc<Pool>>, mut req: Request, next: Next) -> Response {
-    let user = match bearer(req.headers()).map(|t| pool.store.user_by_token(t)) {
+    let found = match bearer(req.headers()) {
+        Some(t) => Some(pool.store.user_by_token(t).await),
+        None => None,
+    };
+    let user = match found {
         Some(Ok(Some(user))) if !user.disabled => user,
         Some(Err(e)) => {
             tracing::error!("token lookup: {e:#}");
@@ -55,7 +59,7 @@ async fn upload(State(pool): State<Arc<Pool>>, req: Request) -> Response {
     let Some(filename) = req.headers().get("x-filename").and_then(|v| v.to_str().ok()).map(sanitize_filename) else {
         return bad(StatusCode::BAD_REQUEST, "X-Filename header is required (e.g. MyApp.zip or app-debug.apk)");
     };
-    if let Err(e) = pool.check_build_room(&user) {
+    if let Err(e) = pool.check_build_room(&user).await {
         return bad(StatusCode::TOO_MANY_REQUESTS, format!("{e:#}"));
     }
     match store_upload(&pool, &user, &filename, req.into_body()).await {
@@ -106,7 +110,7 @@ async fn store_upload(pool: &Pool, user: &User, filename: &str, body: Body) -> R
         path: path.to_string_lossy().into_owned(),
         size: size as i64,
     };
-    pool.store.insert_app(&app).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    pool.store.insert_app(&app).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     Ok(app)
 }
 
@@ -116,7 +120,7 @@ async fn delete_app(
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath(app_id): UrlPath<String>,
 ) -> Response {
-    match pool.delete_build(&user, &app_id) {
+    match pool.delete_build(&user, &app_id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => bad(StatusCode::NOT_FOUND, format!("no uploaded app {app_id:?}")),
         Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
@@ -154,7 +158,7 @@ async fn run_file(
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath((run_id, rel)): UrlPath<(String, String)>,
 ) -> Response {
-    match pool.run_file(&user, &run_id, &rel) {
+    match pool.run_file(&user, &run_id, &rel).await {
         Ok((path, _)) => {
             let name = rel.rsplit('/').next().unwrap_or("file");
             let kind = crate::evidence::content_type(&rel);
@@ -171,7 +175,7 @@ async fn evidence_zip(
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath(run_id): UrlPath<String>,
 ) -> Response {
-    let dir = match pool.run_manifest(&user, &run_id) {
+    let dir = match pool.run_manifest(&user, &run_id).await {
         Ok((_, dir)) => dir,
         Err(e) => return bad(StatusCode::NOT_FOUND, format!("{e:#}")),
     };
@@ -192,11 +196,12 @@ async fn run_report(
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath(run_id): UrlPath<String>,
 ) -> Response {
-    let report = (|| {
-        let (manifest, dir) = pool.run_manifest(&user, &run_id)?;
+    let report = async {
+        let (manifest, dir) = pool.run_manifest(&user, &run_id).await?;
         let (_, sha) = crate::evidence::sha256_file(&dir.join(crate::evidence::MANIFEST))?;
         anyhow::Ok(crate::evidence::markdown(&manifest, &pool.run_url(&run_id), &sha))
-    })();
+    }
+    .await;
     match report {
         Ok(md) => (
             [
@@ -268,11 +273,11 @@ async fn admin_users(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller)
     if !pool.config.admin_users.contains(&caller.name) {
         return bad(StatusCode::FORBIDDEN, "admin access required");
     }
-    let users = match pool.store.users() {
+    let users = match pool.store.users().await {
         Ok(u) => u,
         Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
-    let active = match pool.store.active_leases() {
+    let active = match pool.store.active_leases().await {
         Ok(a) => a,
         Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
@@ -280,7 +285,7 @@ async fn admin_users(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller)
     let (from, to) = month_window(t);
     let mut entries = Vec::with_capacity(users.len());
     for u in &users {
-        let used_secs = match pool.store.used_seconds(u.id, from, to, t) {
+        let used_secs = match pool.store.used_seconds(u.id, from, to, t).await {
             Ok(s) => s,
             Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
         };
@@ -354,11 +359,11 @@ async fn admin_set_limits(
     };
     let t = now();
     let (from, to) = month_window(t);
-    let used_secs = match pool.store.used_seconds(user.id, from, to, t) {
+    let used_secs = match pool.store.used_seconds(user.id, from, to, t).await {
         Ok(s) => s,
         Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
-    let active_devices = match pool.store.active_leases() {
+    let active_devices = match pool.store.active_leases().await {
         Ok(a) => a.iter().filter(|l| l.user_id == user.id).count(),
         Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     };
@@ -394,7 +399,7 @@ async fn viewer_link(
     body: axum::body::Bytes,
 ) -> Response {
     match viewer_control(&body, true) {
-        Ok(control) => viewer_response(pool.create_viewer(&user, Some(&lease_id), control)),
+        Ok(control) => viewer_response(pool.create_viewer(&user, Some(&lease_id), control).await),
         Err(e) => bad(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -404,7 +409,7 @@ async fn admin_leases(State(pool): State<Arc<Pool>>, Extension(AuthedUser(caller
     if !pool.config.admin_users.contains(&caller.name) {
         return bad(StatusCode::FORBIDDEN, "admin access required");
     }
-    match pool.admin_leases() {
+    match pool.admin_leases().await {
         Ok(leases) => Json(serde_json::json!({ "leases": leases })).into_response(),
         Err(e) => bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     }
@@ -422,7 +427,7 @@ async fn admin_viewer_link(
         return bad(StatusCode::FORBIDDEN, "admin access required");
     }
     match viewer_control(&body, false) {
-        Ok(control) => viewer_response(pool.create_admin_viewer(&caller, &lease_id, control)),
+        Ok(control) => viewer_response(pool.create_admin_viewer(&caller, &lease_id, control).await),
         Err(e) => bad(StatusCode::BAD_REQUEST, e),
     }
 }

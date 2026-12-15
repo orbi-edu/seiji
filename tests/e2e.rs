@@ -25,7 +25,7 @@ async fn rejects_missing_and_wrong_tokens() {
 #[tokio::test]
 async fn full_session_acquire_upload_install_flow_release() {
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
+    let token = add_user(&env, "alice", QUOTA).await;
     let c = client(&env, &token).await;
 
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
@@ -85,9 +85,9 @@ async fn full_session_acquire_upload_install_flow_release() {
 #[tokio::test]
 async fn enforces_concurrency_capacity_and_ownership() {
     let env = setup(2).await;
-    let alice = client(&env, &add_user(&env, "alice", QUOTA)).await;
-    let bob = client(&env, &add_user(&env, "bob", QUOTA)).await;
-    let carol = client(&env, &add_user(&env, "carol", QUOTA)).await;
+    let alice = client(&env, &add_user(&env, "alice", QUOTA).await).await;
+    let bob = client(&env, &add_user(&env, "bob", QUOTA).await).await;
+    let carol = client(&env, &add_user(&env, "carol", QUOTA).await).await;
 
     let a = ok_json(&call(&alice, "acquire_device", json!({"platform": "ios"})).await);
     let second = call(&alice, "acquire_device", json!({"platform": "ios"})).await;
@@ -108,15 +108,15 @@ async fn enforces_concurrency_capacity_and_ownership() {
     assert!(env.fake.destroyed.lock().unwrap().is_empty());
 
     // Fourth seat does not exist.
-    let err = env.pool.store.add_user("dave", None, QUOTA, env.pool.config.seats).unwrap_err();
+    let err = env.pool.store.add_user("dave", None, QUOTA, env.pool.config.seats).await.unwrap_err();
     assert!(err.to_string().contains("all 3 seats are taken"));
 }
 
 #[tokio::test]
 async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let token = add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let c = client(&env, &token).await;
 
     // 50 of 60 minutes already used this month.
@@ -135,8 +135,8 @@ async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
         ended_at: None,
         end_reason: None,
     };
-    env.pool.store.insert_lease(&past).unwrap();
-    env.pool.store.end_lease("l_past", "released", t - 5, true).unwrap();
+    env.pool.store.insert_lease(&past).await.unwrap();
+    env.pool.store.end_lease("l_past", "released", t - 5, true).await.unwrap();
 
     let status = ok_json(&call(&c, "budget_status", json!({})).await);
     assert_eq!(status["used_minutes"], 50.0);
@@ -151,7 +151,7 @@ async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
         conn.execute("UPDATE leases SET started_at = ?1 WHERE id = ?2", rusqlite::params![t - 11 * 60, id]).unwrap();
     }
     env.pool.reap().await.unwrap();
-    let ended = env.pool.store.lease(id).unwrap().unwrap();
+    let ended = env.pool.store.lease(id).await.unwrap().unwrap();
     assert_eq!(ended.end_reason.as_deref(), Some("budget_exhausted"));
     assert_eq!(env.fake.destroyed.lock().unwrap().as_slice(), [id.to_string()]);
 
@@ -162,8 +162,8 @@ async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
 #[tokio::test]
 async fn idle_leases_are_released_and_failed_boots_are_free() {
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let token = add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let c = client(&env, &token).await;
 
     env.fake.fail_boot.store(true, Ordering::SeqCst);
@@ -185,18 +185,18 @@ async fn idle_leases_are_released_and_failed_boots_are_free() {
         .unwrap();
     }
     env.pool.reap().await.unwrap();
-    assert_eq!(env.pool.store.lease(id).unwrap().unwrap().end_reason.as_deref(), Some("idle"));
+    assert_eq!(env.pool.store.lease(id).await.unwrap().unwrap().end_reason.as_deref(), Some("idle"));
 
     // Only the 15 minutes of the real lease are billed; the failed boot costs nothing.
     let (from, to) = seiji::store::month_window(t);
-    let used = env.pool.store.used_seconds(user.id, from, to, now()).unwrap();
+    let used = env.pool.store.used_seconds(user.id, from, to, now()).await.unwrap();
     assert!((15 * 60..15 * 60 + 5).contains(&used), "{used}");
 }
 
 #[tokio::test]
 async fn expired_builds_are_deleted() {
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
+    let token = add_user(&env, "alice", QUOTA).await;
     let c = client(&env, &token).await;
     let up: Value = reqwest::Client::new()
         .post(format!("{}/v1/apps", env.url))
@@ -210,7 +210,7 @@ async fn expired_builds_are_deleted() {
         .await
         .unwrap();
     let app_id = up["app_id"].as_str().unwrap();
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let dir = env.pool.apps_dir(user.id, app_id);
     assert!(dir.exists());
     {
@@ -228,8 +228,8 @@ async fn expired_builds_are_deleted() {
 #[tokio::test]
 async fn uploads_respect_size_and_count_limits() {
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let token = add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let upload = |body: &'static str| {
         reqwest::Client::new()
             .post(format!("{}/v1/apps", env.url))
@@ -252,9 +252,9 @@ async fn uploads_respect_size_and_count_limits() {
 #[tokio::test]
 async fn deleting_a_build_frees_its_place() {
     let env = setup(2).await;
-    let alice = add_user(&env, "alice", QUOTA);
-    let bob = add_user(&env, "bob", QUOTA);
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    let alice = add_user(&env, "alice", QUOTA).await;
+    let bob = add_user(&env, "bob", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let http = reqwest::Client::new();
     let upload = |body: &'static str| {
         http.post(format!("{}/v1/apps", env.url)).bearer_auth(&alice).header("X-Filename", "app.apk").body(body).send()
@@ -275,7 +275,7 @@ async fn deleting_a_build_frees_its_place() {
 
     assert_eq!(delete(&alice, app_id).await.unwrap().status(), 204);
     assert!(!dir.exists());
-    assert!(env.pool.store.app(app_id, user.id).unwrap().is_none());
+    assert!(env.pool.store.app(app_id, user.id).await.unwrap().is_none());
     assert_eq!(upload("three").await.unwrap().status(), 200);
 
     let again = delete(&alice, app_id).await.unwrap();
@@ -287,8 +287,8 @@ async fn deleting_a_build_frees_its_place() {
 #[tokio::test]
 async fn a_user_build_limit_overrides_the_default() {
     let env = setup_with(2, json!({ "maxBuildsPerUser": 10 })).await;
-    let service = add_user(&env, "alice", seiji::config::Quota { max_builds: Some(3), ..QUOTA });
-    let person = add_user(&env, "bob", QUOTA);
+    let service = add_user(&env, "alice", seiji::config::Quota { max_builds: Some(3), ..QUOTA }).await;
+    let person = add_user(&env, "bob", QUOTA).await;
     let http = reqwest::Client::new();
     let upload = |token: &str| {
         http.post(format!("{}/v1/apps", env.url))
@@ -323,8 +323,8 @@ async fn a_user_build_limit_overrides_the_default() {
     assert_eq!(me(&person).await["quota"]["maxBuilds"], 10);
 
     // A new limit applies to the next upload, without a restart.
-    let quota = env.pool.store.user_by_name("alice").unwrap().unwrap().quota;
-    env.pool.store.set_quota("alice", seiji::config::Quota { max_builds: Some(5), ..quota }).unwrap();
+    let quota = env.pool.store.user_by_name("alice").await.unwrap().unwrap().quota;
+    env.pool.store.set_quota("alice", seiji::config::Quota { max_builds: Some(5), ..quota }).await.unwrap();
     assert_eq!(upload(&service).await.unwrap().status(), 200);
     assert_eq!(upload(&service).await.unwrap().status(), 200);
     assert_eq!(upload(&service).await.unwrap().json::<Value>().await.unwrap()["error"], full(5, 5));
@@ -339,13 +339,13 @@ async fn a_user_build_limit_overrides_the_default() {
 #[tokio::test]
 async fn reaper_ends_leases_of_disabled_users_and_overlong_leases() {
     let env = setup(2).await;
-    let alice = client(&env, &add_user(&env, "alice", QUOTA)).await;
-    let bob = client(&env, &add_user(&env, "bob", QUOTA)).await;
+    let alice = client(&env, &add_user(&env, "alice", QUOTA).await).await;
+    let bob = client(&env, &add_user(&env, "bob", QUOTA).await).await;
     let a = ok_json(&call(&alice, "acquire_device", json!({"platform": "ios"})).await);
     let b = ok_json(&call(&bob, "acquire_device", json!({"platform": "ios"})).await);
     let (a, b) = (a["lease_id"].as_str().unwrap(), b["lease_id"].as_str().unwrap());
 
-    env.pool.store.set_disabled("alice", true).unwrap();
+    env.pool.store.set_disabled("alice", true).await.unwrap();
     {
         // Bob's lease is 31 minutes old (limit 30) but was used a minute ago.
         let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
@@ -357,8 +357,8 @@ async fn reaper_ends_leases_of_disabled_users_and_overlong_leases() {
         .unwrap();
     }
     env.pool.reap().await.unwrap();
-    assert_eq!(env.pool.store.lease(a).unwrap().unwrap().end_reason.as_deref(), Some("user_disabled"));
-    assert_eq!(env.pool.store.lease(b).unwrap().unwrap().end_reason.as_deref(), Some("max_lease_duration"));
+    assert_eq!(env.pool.store.lease(a).await.unwrap().unwrap().end_reason.as_deref(), Some("user_disabled"));
+    assert_eq!(env.pool.store.lease(b).await.unwrap().unwrap().end_reason.as_deref(), Some("max_lease_duration"));
 
     let again = call(&bob, "release_device", json!({"lease_id": b})).await;
     assert!(is_err(&again) && text(&again).contains("no active lease"), "{}", text(&again));
@@ -367,15 +367,15 @@ async fn reaper_ends_leases_of_disabled_users_and_overlong_leases() {
 #[tokio::test]
 async fn releasing_during_boot_is_billed_and_destroys_the_device() {
     let env = setup(2).await;
-    add_user(&env, "alice", QUOTA);
-    let user = env.pool.store.user_by_name("alice").unwrap().unwrap();
+    add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     env.fake.hang_boot.store(true, Ordering::SeqCst);
 
     let pool = env.pool.clone();
     let booting_user = user.clone();
     let acquire = tokio::spawn(async move { pool.acquire(&booting_user, Platform::Ios, None).await });
     let id = loop {
-        if let Some(l) = env.pool.store.active_leases().unwrap().into_iter().next()
+        if let Some(l) = env.pool.store.active_leases().await.unwrap().into_iter().next()
             && l.device_id.is_some()
         {
             break l.id;
@@ -386,7 +386,7 @@ async fn releasing_during_boot_is_billed_and_destroys_the_device() {
     let err = acquire.await.unwrap().unwrap_err();
     assert!(format!("{err:#}").contains("released while the device booted"), "{err:#}");
 
-    let lease = env.pool.store.lease(&id).unwrap().unwrap();
+    let lease = env.pool.store.lease(&id).await.unwrap().unwrap();
     assert_eq!(lease.end_reason.as_deref(), Some("released"));
     assert_eq!(env.fake.destroyed.lock().unwrap().as_slice(), std::slice::from_ref(&id));
     let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
@@ -399,7 +399,7 @@ async fn sse_streams_headers_and_keepalive_before_tool_completes() {
     use std::time::Duration;
 
     let env = setup(2).await;
-    let token = add_user(&env, "alice", QUOTA);
+    let token = add_user(&env, "alice", QUOTA).await;
     env.fake.hang_boot.store(true, Ordering::SeqCst);
 
     let http = reqwest::Client::new();
@@ -457,6 +457,7 @@ async fn sse_streams_headers_and_keepalive_before_tool_completes() {
         .pool
         .store
         .active_leases()
+        .await
         .unwrap()
         .into_iter()
         .find(|l| l.device_id.is_some())
@@ -486,9 +487,11 @@ async fn sse_streams_headers_and_keepalive_before_tool_completes() {
     assert!(content.contains("released while the device booted"), "unexpected: {content}");
 
     // The specific lease was destroyed and ended with the right reason.
-    let destroyed = env.fake.destroyed.lock().unwrap();
-    assert!(destroyed.contains(&lease_id), "lease {lease_id} not in destroyed: {destroyed:?}");
-    let ended = env.pool.store.lease(&lease_id).unwrap().unwrap();
+    {
+        let destroyed = env.fake.destroyed.lock().unwrap();
+        assert!(destroyed.contains(&lease_id), "lease {lease_id} not in destroyed: {destroyed:?}");
+    }
+    let ended = env.pool.store.lease(&lease_id).await.unwrap().unwrap();
     assert_eq!(ended.end_reason.as_deref(), Some("released"));
 }
 

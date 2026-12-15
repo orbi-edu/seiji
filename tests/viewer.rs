@@ -22,7 +22,7 @@ fn http() -> reqwest::Client {
 
 /// Acquires an iOS device for `user`; returns its token and lease id.
 async fn device(env: &Env, user: &str) -> (String, String) {
-    let token = add_user(env, user, QUOTA);
+    let token = add_user(env, user, QUOTA).await;
     let c = client(env, &token).await;
     let lease = ok_json(&call(&c, "acquire_device", json!({"platform": "ios"})).await);
     (token, lease["lease_id"].as_str().unwrap().to_string())
@@ -237,7 +237,7 @@ async fn a_link_opens_one_session_for_its_owner_only() {
 #[tokio::test]
 async fn an_admin_lists_every_device_and_watches_any_of_them() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
-    let alice = add_user(&env, "alice", QUOTA);
+    let alice = add_user(&env, "alice", QUOTA).await;
     let (bob, lease) = device(&env, "bob").await;
 
     let leases = |token: String| {
@@ -260,16 +260,16 @@ async fn an_admin_lists_every_device_and_watches_any_of_them() {
     assert_eq!(admin_link(&env, &alice, &lease, Some(json!({"role": "x"}))).await.status(), 400);
 
     // A disabled owner's lease, or one still booting, gets no admin link.
-    env.pool.store.set_disabled("bob", true).unwrap();
+    env.pool.store.set_disabled("bob", true).await.unwrap();
     assert_eq!(admin_link(&env, &alice, &lease, None).await.status(), 404);
-    env.pool.store.set_disabled("bob", false).unwrap();
-    add_user(&env, "carol", QUOTA);
-    let carol = env.pool.store.user_by_name("carol").unwrap().unwrap();
+    env.pool.store.set_disabled("bob", false).await.unwrap();
+    add_user(&env, "carol", QUOTA).await;
+    let carol = env.pool.store.user_by_name("carol").await.unwrap().unwrap();
     env.fake.hang_boot.store(true, Ordering::SeqCst);
     let pool = env.pool.clone();
     let acquire = tokio::spawn(async move { pool.acquire(&carol, seiji::config::Platform::Ios, None).await });
     env.fake.boot_entered.notified().await;
-    let booting = env.pool.store.active_leases().unwrap().into_iter().find(|l| l.id != lease).unwrap().id;
+    let booting = env.pool.store.active_leases().await.unwrap().into_iter().find(|l| l.id != lease).unwrap().id;
     let resp = admin_link(&env, &alice, &booting, None).await;
     assert_eq!(resp.status(), 404);
     let refused: Value = resp.json().await.unwrap();
@@ -303,7 +303,7 @@ async fn an_admin_lists_every_device_and_watches_any_of_them() {
 
     // Disabling the admin ends the admin's sessions; the owner's own session keeps working.
     let own = open(&env, &bob, &lease, false).await;
-    env.pool.store.set_disabled("alice", true).unwrap();
+    env.pool.store.set_disabled("alice", true).await.unwrap();
     assert_eq!(watcher.get("info").await.status(), 401);
     assert_eq!(closed(&mut driving).await, 4401, "the admin's socket ends within the recheck");
     assert_eq!(own.get("info").await.status(), 200);
@@ -590,13 +590,13 @@ async fn a_short_look_keeps_the_lease_from_idling_out() {
     drop(ws);
     // The touch happens on the stream's own task.
     within("the touch", async {
-        while env.pool.store.lease(&lease).unwrap().unwrap().last_activity_at <= idle_since {
+        while env.pool.store.lease(&lease).await.unwrap().unwrap().last_activity_at <= idle_since {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
     env.pool.reap().await.unwrap();
-    let now_lease = env.pool.store.lease(&lease).unwrap().unwrap();
+    let now_lease = env.pool.store.lease(&lease).await.unwrap().unwrap();
     assert_eq!(now_lease.end_reason, None, "the look counts as use");
     assert!(now_lease.last_activity_at > idle_since);
 }
@@ -804,7 +804,7 @@ async fn far_point_wait(env: &Env, ws: &mut Socket, y: f64) -> u128 {
 #[tokio::test]
 async fn pacing_sends_a_late_point_at_once_and_holds_none_past_the_cap() {
     let env = setup_with(2, json!({ "adminUsers": ["root"] })).await;
-    let root = add_user(&env, "root", QUOTA);
+    let root = add_user(&env, "root", QUOTA).await;
     let (token, lease) = device(&env, "alice").await;
     let mut ws = open(&env, &token, &lease, true).await.ws().await;
     format(&mut ws).await;
@@ -991,7 +991,7 @@ async fn presets_and_stats_describe_the_shared_stream() {
 async fn an_admin_changes_the_frame_rate_of_every_stream_while_seiji_runs() {
     let env = setup_with(2, json!({"adminUsers": ["alice"], "viewer": {"fps": 30}})).await;
     let (alice, lease) = device(&env, "alice").await;
-    let bob = add_user(&env, "bob", QUOTA);
+    let bob = add_user(&env, "bob", QUOTA).await;
     let view = open(&env, &alice, &lease, true).await;
     let mut ws = view.ws().await;
     frame(&mut ws).await;
@@ -1265,7 +1265,7 @@ async fn an_admin_turns_webrtc_on_and_off_while_seiji_runs() {
     let port = free_udp_port();
     let webrtc = json!({"enabled": false, "bind": "127.0.0.1", "ports": [port, port]});
     let env = setup_with(2, json!({ "adminUsers": ["root"], "viewer": {"webrtc": webrtc} })).await;
-    let root = add_user(&env, "root", QUOTA);
+    let root = add_user(&env, "root", QUOTA).await;
     let (token, lease) = device(&env, "alice").await;
     let view = open(&env, &token, &lease, true).await;
     let webrtc_on = || async { view.get("info").await.json::<Value>().await.unwrap()["webrtc"].clone() };
@@ -1289,7 +1289,7 @@ async fn an_admin_turns_webrtc_on_and_off_while_seiji_runs() {
 #[tokio::test]
 async fn webrtc_without_addresses_cannot_be_turned_on() {
     let env = setup_with(2, json!({ "adminUsers": ["root"] })).await;
-    let root = add_user(&env, "root", QUOTA);
+    let root = add_user(&env, "root", QUOTA).await;
     let r = set_viewer(&env, &root, json!({"webrtc": true})).await;
     assert_eq!(r.status(), 400);
     let body: Value = r.json().await.unwrap();
@@ -1322,7 +1322,7 @@ async fn trace_lines(env: &Env, token: &str) -> (u16, Vec<Value>) {
 async fn an_admin_traces_each_input_and_frame_without_coordinates_or_text() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
     let (alice, lease) = device(&env, "alice").await;
-    let bob = add_user(&env, "bob", QUOTA);
+    let bob = add_user(&env, "bob", QUOTA).await;
     assert_eq!(trace_lines(&env, &alice).await.0, 404, "no trace before the first one");
     assert_eq!(set_viewer(&env, &bob, json!({"trace": true})).await.status(), 403);
     let on: Value = set_viewer(&env, &alice, json!({"trace": true})).await.json().await.unwrap();
@@ -1382,7 +1382,7 @@ async fn the_diagnosis_opens_its_probe_on_the_device_and_an_admin_reads_the_repo
     let listen = json!({"host": "0.0.0.0", "port": 4780});
     let env = setup_with(2, json!({ "adminUsers": ["alice"], "listen": listen })).await;
     let (alice, lease) = device(&env, "alice").await;
-    let bob = add_user(&env, "bob", QUOTA);
+    let bob = add_user(&env, "bob", QUOTA).await;
 
     // The device reaches the probe page on loopback, where Seiji serves it without a session.
     let mut ws = open(&env, &alice, &lease, true).await.ws().await;
@@ -1484,7 +1484,7 @@ async fn the_trace_carries_the_helpers_debug_lines_while_it_is_on() {
 async fn an_admin_records_a_session_with_its_video_spans_and_touch_positions() {
     let env = setup_with(2, json!({ "adminUsers": ["alice"] })).await;
     let (alice, lease) = device(&env, "alice").await;
-    let bob = add_user(&env, "bob", QUOTA);
+    let bob = add_user(&env, "bob", QUOTA).await;
     assert_eq!(set_viewer(&env, &bob, json!({"record": true})).await.status(), 403);
     let on: Value = set_viewer(&env, &alice, json!({"record": true})).await.json().await.unwrap();
     assert_eq!(on["settings"]["record"], true, "{on}");
