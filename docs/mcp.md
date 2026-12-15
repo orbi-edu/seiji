@@ -133,8 +133,8 @@ Every tool that needs a lease shares these errors. `release_device` can return t
 | `lease is being released` | A release of the lease is in progress |
 | `lease <lease id> was released` | The lease ended while the call waited for the device |
 | `lease <lease id> was released during the operation (<end reason>)` | The lease ended while the call ran. Recorded runs return a `cancelled` run instead |
-| `user "<user>" has no macOS account` | `os_user` isolation, and the user row has no tenant account |
-| ``macOS account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation, and the tenant account does not exist on the host |
+| `user "<user>" has no tenant account` | `os_user` isolation, and the user row has no tenant account |
+| ``tenant account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation, and the tenant account does not exist on the host |
 
 ### iOS-only tools
 
@@ -290,7 +290,7 @@ Boots a fresh iOS simulator or Android emulator for you. The call returns when t
 | `no free emulator console port in android.consolePortRange` | No even port of `android.consolePortRange` is free together with the port above it |
 | `device failed to start (not billed): <cause>` | The create or the boot failed. Seiji deletes the device and ends the lease as `boot_failed`, which is not billed |
 | `the lease was released while the device booted` | A `release_device` call, or the reaper, ended the lease during the boot. Seiji deletes the device. The lease keeps the end reason of the release and is billed |
-| `user "<user>" has no macOS account`, ``macOS account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation without a tenant account. Seiji checks the account before it creates the lease, so no lease is left |
+| `user "<user>" has no tenant account`, ``tenant account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation without a tenant account. Seiji checks the account before it creates the lease, so no lease is left |
 
 Examples of `<cause>` after `device failed to start (not billed): `: `simctl create exited 1: …`, `simctl bootstatus timed out: …` (after `ios.bootTimeoutSeconds`), `emulator did not finish booting in 240s` (`android.bootTimeoutSeconds`), `emulator exited during boot: <end of the emulator log>`.
 

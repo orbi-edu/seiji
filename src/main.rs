@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
 use seiji::cluster::{self, ACTIVE, CatalogModel, DRAINING, ModelSpec};
-use seiji::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota};
+use seiji::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota, StoreKind};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{self, Pool, account_for, free_console_port};
@@ -53,14 +53,7 @@ enum Cmd {
         #[arg(long)]
         month: Option<String>,
     },
-    /// The cluster: nodes, drain, the model catalog, the store.
-    Cluster {
-        #[command(flatten)]
-        config: ConfigArg,
-        #[command(subcommand)]
-        cmd: ClusterCmd,
-    },
-    /// macOS tenant accounts (os_user isolation). Run with sudo.
+    /// Tenant accounts (os_user isolation). Run with sudo.
     Tenant {
         #[command(subcommand)]
         cmd: TenantCmd,
@@ -72,6 +65,13 @@ enum Cmd {
         user: String,
         #[arg(long, value_parser = ["ios", "android"], default_value = "ios")]
         platform: String,
+    },
+    /// The cluster: its replicated store.
+    Cluster {
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(subcommand)]
+        cmd: ClusterCmd,
     },
     /// Client: sign in to a Seiji server (the token is read from stdin and kept in the keychain).
     Login {
@@ -240,7 +240,7 @@ enum UserCmd {
 
 #[derive(Subcommand)]
 enum TenantCmd {
-    /// Create the hidden macOS account `<prefix><name>` in the seiji-tenants group.
+    /// Create the tenant account `<prefix><name>` (hidden on macOS) in the seiji-tenants group.
     Provision {
         #[command(flatten)]
         config: ConfigArg,
@@ -250,9 +250,14 @@ enum TenantCmd {
 
 #[derive(Subcommand)]
 enum ClusterCmd {
+    /// Load a single host's SQLite database into the empty rqlite that `store` names.
+    Import {
+        /// The SQLite file, `<dataDir>/seiji.db` of the host.
+        db: PathBuf,
+    },
     /// The nodes: role, state, devices in use, commit, heartbeat age, models.
     Nodes,
-    /// The store's schema version, the nodes and the model catalog.
+    /// The store, its schema version, the nodes and the model catalog.
     Status,
     /// Stop new leases on a node; its leases run to their end.
     Drain { node: String },
@@ -315,7 +320,13 @@ fn main() -> Result<()> {
             valid_name(&name)?;
             let config = Config::load(&config.config)?;
             let account = tenant::provision(&os_user_for(&config, &name))?;
-            println!("macOS account {} ready (uid {}, home {})", account.name, account.uid, account.home.display());
+            println!(
+                "{} account {} ready (uid {}, home {})",
+                tenant::OS_NAME,
+                account.name,
+                account.uid,
+                account.home.display()
+            );
             println!("next: seiji user add {name}");
             Ok(())
         }
@@ -351,7 +362,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     match cmd {
         UserCmd::Add { name, quota } => {
             valid_name(&name)?;
@@ -418,14 +429,24 @@ async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
                     std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
                 }
             }
-            println!("removed {name} (its macOS account, if any, is left in place)");
+            println!("removed {name} (its tenant account, if any, is left in place)");
         }
     }
     Ok(())
 }
 
+async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
+    if config.store.kind != StoreKind::Rqlite {
+        bail!("store.kind is \"sqlite\"; set store.kind \"rqlite\" and store.url to import into rqlite");
+    }
+    let store = seiji::store::import_sqlite(db, &config.store).await?;
+    let url = config.store.url.as_deref().unwrap_or_default();
+    println!("imported {} into rqlite at {url}: {} users", db.display(), store.users().await?.len());
+    Ok(())
+}
+
 async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     let t = now();
     let (from, to) = match month {
         Some(m) => parse_month(m)?,
@@ -471,6 +492,7 @@ async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
 
 async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
     match cmd {
+        ClusterCmd::Import { db } => cluster_import(config, &db).await,
         ClusterCmd::Nodes => cluster_nodes(config).await,
         ClusterCmd::Status => cluster_status(config).await,
         ClusterCmd::Drain { node } => cluster_set_state(config, &node, DRAINING).await,
@@ -480,7 +502,7 @@ async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
 }
 
 async fn cluster_nodes(config: &Config) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     let nodes = store.nodes().await?;
     let active = store.active_leases().await?;
     println!(
@@ -516,9 +538,24 @@ async fn cluster_nodes(config: &Config) -> Result<()> {
 }
 
 async fn cluster_status(config: &Config) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
-    // The store line is where a replicated store reports its leader and voters.
-    println!("store           sqlite {}", config.db_path().display());
+    let store = Store::open(config).await?;
+    match config.store.kind {
+        StoreKind::Sqlite => println!("store           sqlite {}", config.db_path().display()),
+        StoreKind::Rqlite => println!("store           rqlite {}", config.store.url.as_deref().unwrap_or_default()),
+    }
+    if let Some(raft) = store.raft_nodes().await? {
+        let list = |voter: bool| {
+            let names: Vec<String> = raft
+                .iter()
+                .filter(|n| n.voter == voter)
+                .map(|n| format!("{} {}{}", n.id, n.addr, if n.reachable { "" } else { " (unreachable)" }))
+                .collect();
+            if names.is_empty() { "-".to_string() } else { names.join(", ") }
+        };
+        println!("raft leader     {}", raft.iter().find(|n| n.leader).map_or("none", |n| n.id.as_str()));
+        println!("raft voters     {}", list(true));
+        println!("raft replicas   {}", list(false));
+    }
     println!("schema version  {}", store.schema_version().await?);
     let nodes = store.nodes().await?;
     let lost_after = config.node().worker_lost_seconds;
@@ -537,7 +574,7 @@ async fn cluster_status(config: &Config) -> Result<()> {
 }
 
 async fn cluster_set_state(config: &Config, node: &str, state: &str) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     if !store.set_node_state(node, state).await? {
         bail!("no node {node:?}; see `seiji cluster nodes`");
     }
@@ -550,7 +587,7 @@ async fn cluster_set_state(config: &Config, node: &str, state: &str) -> Result<(
 }
 
 async fn cluster_models(config: &Config, cmd: Option<ModelsCmd>) -> Result<()> {
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(config).await?;
     match cmd {
         None => {
             println!("{:<20} {:<8} spec", "name", "platform");
@@ -573,7 +610,7 @@ async fn cluster_models(config: &Config, cmd: Option<ModelsCmd>) -> Result<()> {
                 (Platform::Ios, ..) => bail!("an iOS model takes --device-type and --runtime"),
                 (Platform::Android, ..) => bail!("an Android model takes --avd"),
             };
-            store.set_model(&CatalogModel { name: name.clone(), spec }).await?;
+            store.set_models(&[CatalogModel { name: name.clone(), spec }]).await?;
             println!("model {name} set; each node offers it from its next heartbeat if its host runs it");
         }
         Some(ModelsCmd::Remove { name }) => {
@@ -593,7 +630,7 @@ fn init_tracing() {
 
 async fn build_pool(config: Config) -> Result<Arc<Pool>> {
     let config = Arc::new(config);
-    let store = Arc::new(Store::open(&config.db_path()).await?);
+    let store = Arc::new(Store::open(&config).await?);
     let runner = Arc::new(Runner::new(&config)?);
     let devices: Arc<dyn Devices> = Arc::new(HostDevices::new(config.clone(), runner.clone()));
     Ok(Arc::new(Pool::new(config, store, runner, devices)))
@@ -654,7 +691,7 @@ fn share_prefs_table() {
 async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
     init_tracing();
     let config = Arc::new(config);
-    let store = Store::open(&config.db_path()).await?;
+    let store = Store::open(&config).await?;
     let user = store.user_by_name(name).await?.with_context(|| format!("no user {name:?}"))?;
     let runner = Arc::new(Runner::new(&config)?);
     let devices = HostDevices::new(config.clone(), runner.clone());
@@ -702,7 +739,7 @@ async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
     }
 
     step("catalog models this host runs");
-    store.seed_models(&cluster::config_catalog(&config)).await?;
+    cluster::fill_catalog(&config, &store).await?;
     let catalog: Vec<_> =
         store.models().await?.into_iter().filter(|m| config.capacity(m.spec.platform()) > 0).collect();
     let runnable = devices.runnable_models(&catalog).await;

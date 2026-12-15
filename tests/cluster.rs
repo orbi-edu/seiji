@@ -86,6 +86,78 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
     assert!(status.contains("schema version  4"), "{status}");
     assert!(status.contains("nodes           2: 2 active, 0 draining"), "{status}");
     assert!(status.contains("models          1: 1 ios, 0 android"), "{status}");
+    match &nodes.db {
+        TestDb::Sqlite(_) => {
+            assert!(status.contains("store           sqlite ") && !status.contains("raft"), "{status}")
+        }
+        TestDb::Rqlite(_) => {
+            assert!(status.contains("store           rqlite http://"), "{status}");
+            assert!(status.contains("raft leader     n1\n"), "{status}");
+            assert!(status.contains("raft voters     n1 127.0.0.1:"), "{status}");
+            assert!(status.contains("raft replicas   -\n"), "{status}");
+        }
+    }
+}
+
+/// A config with `ios.models` from `models` and, when `cluster` is set, a `cluster` section.
+fn catalog_config(dir: &std::path::Path, models: Value, cluster: bool) -> Config {
+    let mut config = json!({
+        "seats": 1,
+        "capacity": { "ios": 1, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "ios": { "models": models, "defaultModel": "iphone-16" }
+    });
+    if cluster {
+        config["cluster"] = json!({ "nodeId": "mac-a" });
+    }
+    Config::parse(&config.to_string(), dir).unwrap()
+}
+
+async fn catalog(store: &Store) -> Vec<(String, String)> {
+    store.models().await.unwrap().into_iter().map(|m| (m.name, m.spec.describe())).collect()
+}
+
+#[tokio::test]
+async fn a_single_hosts_config_models_win_at_every_start_and_a_clusters_only_fill_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::from_env(dir.path().join("seiji.db")).await;
+    let store = db.open().await;
+    let first = json!({ "iphone-16": { "deviceType": "iPhone-16", "runtime": "iOS-18" } });
+    let edited = json!({
+        "iphone-16": { "deviceType": "iPhone-16", "runtime": "iOS-19" },
+        "iphone-17": { "deviceType": "iPhone-17", "runtime": "iOS-19" }
+    });
+
+    // A single host: each start writes the config's models; a model only the catalog has stays.
+    seiji::cluster::fill_catalog(&catalog_config(dir.path(), first.clone(), false), &store).await.unwrap();
+    assert_eq!(catalog(&store).await, [("iphone-16".to_string(), "iPhone-16 iOS-18".to_string())]);
+    let ipad = seiji::cluster::CatalogModel {
+        name: "ipad".into(),
+        spec: seiji::cluster::ModelSpec::Ios(seiji::config::IosModel {
+            device_type: "iPad".into(),
+            runtime: "iOS-18".into(),
+        }),
+    };
+    store.set_models(&[ipad]).await.unwrap();
+    seiji::cluster::fill_catalog(&catalog_config(dir.path(), edited.clone(), false), &store).await.unwrap();
+    let after_edit = [
+        ("ipad".to_string(), "iPad iOS-18".to_string()),
+        ("iphone-16".to_string(), "iPhone-16 iOS-19".to_string()),
+        ("iphone-17".to_string(), "iPhone-17 iOS-19".to_string()),
+    ];
+    assert_eq!(catalog(&store).await, after_edit);
+
+    // A cluster node: the config does not touch a catalog that has models.
+    seiji::cluster::fill_catalog(&catalog_config(dir.path(), first.clone(), true), &store).await.unwrap();
+    assert_eq!(catalog(&store).await, after_edit);
+
+    // A cluster node on an empty catalog fills it.
+    let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::from_env(dir.path().join("seiji.db")).await;
+    let store = db.open().await;
+    seiji::cluster::fill_catalog(&catalog_config(dir.path(), edited, true), &store).await.unwrap();
+    assert_eq!(catalog(&store).await, after_edit[1..]);
 }
 
 #[tokio::test]

@@ -37,9 +37,9 @@ document in the same commit.
 | Path | Contents |
 |---|---|
 | `build.rs` | Records the git commit the binary is built from (`SEIJI_COMMIT`, `seiji --version`). |
-| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `cluster`, `tenant`, `doctor`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
+| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`), the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
 | `src/config.rs` | `seiji.json`: types, defaults, validation. |
-| `src/store.rs` | SQLite: users, leases (the usage ledger), builds, runs, nodes and the model catalog. Month windows and token hashing. |
+| `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes and the model catalog, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
@@ -51,7 +51,7 @@ document in the same commit.
 | `src/simprefs.rs` | The preferences table that every iOS simulator on the host shares: `seiji serve` creates it with mode `0666`, `seiji doctor` checks it. macOS only. |
 | `src/maestro.rs` | Maestro CLI calls with a driver port for each lease. |
 | `src/exec.rs` | `Runner`: runs a command as a user's account, captures output or streams it to a file, kills or interrupts process groups. |
-| `src/tenant.rs` | Root helpers and tenant account provisioning. Security-critical. On Linux they refuse to run for now. |
+| `src/tenant.rs` | Root helpers and tenant account provisioning, for macOS and Linux. Security-critical. |
 | `src/mcp.rs` | The MCP tools. |
 | `src/http.rs` | axum router: `/mcp`, `/v1/apps`, `/v1/runs/…`, `/v1/me`, `/v1/admin/…`, `/v1/leases/{lease_id}/viewer`, `/v1/leases/{lease_id}/screenshot.jpg`, `/v1/leases/{lease_id}/forward` (WebSocket), `/healthz`, bearer auth. Merges the viewer routes. |
 | `src/viewer.rs` | The viewer: viewer links, tickets and viewer sessions (in memory), the `/view/…` routes and cookie checks, the page's WebSocket, one shared `seiji-sim` helper per lease with per-viewer flow control, input under the op lock. Security-critical. |
@@ -60,16 +60,17 @@ document in the same commit.
 | `src/forward.rs` | `seiji forward`: the tunnel protocol (hello, OPEN, DATA and CLOSE frames), tunnel admission and the server loop on a loopback port, and the client end that dials one local port. |
 | `src/client.rs` | The client commands on a developer's Mac: `login` (token into the keychain), `logout`, `token print`, `update` (brings the CLI and the Tern plugin to the server's commit), and `forward` (picks the lease, runs the tunnel, points the app at it). |
 | `tern-plugin/` | The Tern plugin: `plugin.toml`, `host.luau`, `window.luau`, `styles.css`, `lib/*.luau`. |
-| `tests/common/mod.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one database (`start_nodes`). |
+| `tests/common/mod.rs`, `tests/common/db.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`. |
 | `tests/e2e.rs`, `tests/runs.rs` | End-to-end tests: leases and billing; recorded runs and evidence. |
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
-| `tests/store.rs` | The store's single-request writes against `Store` directly: admission races and refusals, `end_lease`, `remove_user`, migrations. |
+| `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`. |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, with several nodes in one process. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
-| `deploy/` | Example config, sudoers rule, launchd plist. |
+| `deploy/` | Example config, sudoers rule, launchd plist, systemd unit. |
+| `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). |
 | `Dockerfile`, `.dockerignore` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)). |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, and the image on GHCR). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, and the image on GHCR). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands
@@ -80,6 +81,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs` (needs `rqlited` on `PATH`) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |
@@ -87,8 +89,7 @@ document in the same commit.
 
 The tests need no simulator, no Xcode and no network; they replace `seiji-sim` with a fake. Seiji
 builds on macOS and Linux. On Linux it serves Android only: the simulators' preferences table is
-left out, the root helpers refuse to run and `isolation.mode: "os_user"` fails validation, until
-the Linux root helpers land (step L2 of [docs/design/cluster-plan.md](docs/design/cluster-plan.md)).
+left out. The Linux CI job also runs the root helpers as root (`scripts/ci-linux-root.sh`).
 
 ## 4. Rules that you must obey
 
@@ -107,7 +108,8 @@ These rules protect the host. A change that breaks one of them is a security bug
   `seiji tenant provision` run as root.
 - The root helpers never read `seiji.json` or any other file that the daemon account can write.
   Everything that decides who a tenant is, is fixed in `src/tenant.rs`: the group
-  `TENANT_GROUP` (`seiji-tenants`), uid 501 or higher, and not a member of `admin` (gid 80).
+  `TENANT_GROUP` (`seiji-tenants`), uid 501 or higher (1000 on Linux), and not a member of an
+  admin group (`admin`, gid 80, on macOS; `sudo`, `wheel`, `adm` and the root group on Linux).
 - Every root helper calls `validate_tenant` before it acts. Do not add a root path that skips it.
 - `exec-drop` drops privileges with `initgroups`, `setgid`, `setuid`, in that order, and then
   checks that `setuid(0)` fails. It writes the pidfile only after the drop. Keep this order.

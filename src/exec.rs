@@ -1,7 +1,7 @@
 //! Running host commands for a tenant.
 //!
 //! In `os_user` isolation every command goes through `sudo -n <helper> exec-as <account> -- ...`,
-//! which runs it as the tenant's macOS account inside that account's launchd domain (so
+//! which runs it as the tenant's OS account; on macOS inside that account's launchd domain (so
 //! CoreSimulator uses the tenant's own device set). In `shared` isolation commands run directly
 //! as the daemon's account. Either way each command leads its own process group so it can be
 //! killed as a whole on timeout, cancellation or lease release.
@@ -28,7 +28,7 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 pub struct Account {
     /// Seiji user name.
     pub name: String,
-    /// macOS account (`os_user` isolation) or `None` (shared).
+    /// The tenant account (`os_user` isolation) or `None` (shared).
     pub os_user: Option<String>,
     /// Root of the tenant's files: `~<os_user>/seiji` or `<dataDir>/tenants/<name>`.
     pub workspace: PathBuf,
@@ -235,7 +235,7 @@ impl Runner {
                 cmd.arg("--").arg(&spec.program).args(&spec.args);
                 cmd
             }
-            (IsolationMode::OsUser, None) => bail!("user {:?} has no macOS account (os_user isolation)", account.name),
+            (IsolationMode::OsUser, None) => bail!("user {:?} has no tenant account (os_user isolation)", account.name),
             (IsolationMode::Shared, _) => {
                 let mut cmd = Command::new(&spec.program);
                 cmd.args(&spec.args);

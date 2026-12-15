@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod db;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +29,8 @@ use seiji::devices::{
 use seiji::exec::{Account, Runner};
 use seiji::pool::Pool;
 use seiji::store::Store;
+
+pub use db::TestDb;
 
 /// A valid 1x1 PNG, so image previews work in tests.
 pub const PNG: &[u8] = &[
@@ -364,6 +368,8 @@ pub struct Env {
     pub pool: Arc<Pool>,
     pub fake: Arc<FakeDevices>,
     pub url: String,
+    /// The store behind `pool`, for statements the tests run behind its back.
+    pub db: TestDb,
     shutdown: CancellationToken,
 }
 
@@ -388,7 +394,7 @@ pub async fn setup(ios_capacity: i64) -> Env {
 
 /// The test config: shared isolation, the stub `maestro`, one iOS model. `extra` overrides
 /// top-level config keys.
-fn test_config(dir: &Path, ios_capacity: i64, extra: &Value) -> Value {
+fn test_config(dir: &Path, ios_capacity: i64, extra: &Value, db: &TestDb) -> Value {
     let stub = dir.join("maestro");
     std::fs::write(&stub, MAESTRO_STUB).unwrap();
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -410,6 +416,9 @@ fn test_config(dir: &Path, ios_capacity: i64, extra: &Value) -> Value {
     for (k, v) in extra.as_object().unwrap() {
         config[k] = v.clone();
     }
+    if let Some(store) = db.store_config() {
+        config["store"] = store;
+    }
     config
 }
 
@@ -424,7 +433,7 @@ pub struct Node {
 /// server. It stops with `shutdown`.
 async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
     let config = Arc::new(Config::parse(&config.to_string(), base).unwrap());
-    let store = Arc::new(Store::open(&config.db_path()).await.unwrap());
+    let store = Arc::new(Store::open(&config).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
     let fake = Arc::new(fake);
     let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));
@@ -442,18 +451,22 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
 /// `extra` overrides top-level config keys.
 pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     let dir = tempfile::tempdir().unwrap();
-    let config = test_config(dir.path(), ios_capacity, &extra);
+    let db = TestDb::from_env(dir.path().join("data").join("seiji.db")).await;
+    let config = test_config(dir.path(), ios_capacity, &extra, &db);
     let shutdown = CancellationToken::new();
     let Node { pool, fake, url } = start_node(&config, dir.path(), FakeDevices::default(), &shutdown).await;
-    Env { _dir: dir, pool, fake, url, shutdown }
+    Env { _dir: dir, pool, fake, url, db, shutdown }
 }
 
-/// Several nodes in one process on one database: they share the `dataDir`, so `seiji.db`.
+/// Several nodes in one process on one store: they share the `dataDir`, so `seiji.db`, or the
+/// rqlite that `SEIJI_TEST_STORE=rqlite` starts.
 pub struct Nodes {
     _dir: tempfile::TempDir,
     pub nodes: Vec<Node>,
     /// The first node's config file, for the CLI.
     pub config_path: PathBuf,
+    /// The store every node uses.
+    pub db: TestDb,
     shutdown: CancellationToken,
 }
 
@@ -482,15 +495,16 @@ impl Nodes {
 /// 2 iOS slots, `extra` over its top-level keys, e.g. `cluster`) and its own fake host.
 pub async fn start_nodes(nodes: Vec<(Value, FakeDevices)>) -> Nodes {
     let dir = tempfile::tempdir().unwrap();
+    let db = TestDb::from_env(dir.path().join("data").join("seiji.db")).await;
     let shutdown = CancellationToken::new();
     let mut started = Vec::new();
     for (i, (extra, fake)) in nodes.into_iter().enumerate() {
-        let config = test_config(dir.path(), 2, &extra);
+        let config = test_config(dir.path(), 2, &extra, &db);
         std::fs::write(dir.path().join(format!("node-{i}.json")), config.to_string()).unwrap();
         started.push(start_node(&config, dir.path(), fake, &shutdown).await);
     }
     let config_path = dir.path().join("node-0.json");
-    Nodes { _dir: dir, nodes: started, config_path, shutdown }
+    Nodes { _dir: dir, nodes: started, config_path, db, shutdown }
 }
 
 pub async fn add_user(env: &Env, name: &str, quota: Quota) -> String {

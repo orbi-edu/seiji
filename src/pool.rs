@@ -159,9 +159,10 @@ pub fn free_console_port(config: &Config, used: &HashSet<u16>) -> Result<u16> {
 pub fn account_for(config: &Config, user: &User) -> Result<Account> {
     match config.isolation.mode {
         IsolationMode::OsUser => {
-            let os_user = user.os_user.clone().with_context(|| format!("user {:?} has no macOS account", user.name))?;
+            let os_user =
+                user.os_user.clone().with_context(|| format!("user {:?} has no tenant account", user.name))?;
             let account = crate::tenant::lookup(&os_user)?
-                .with_context(|| format!("macOS account {os_user:?} is missing; run `sudo seiji tenant provision`"))?;
+                .with_context(|| format!("tenant account {os_user:?} is missing; run `sudo seiji tenant provision`"))?;
             Ok(Account { name: user.name.clone(), os_user: Some(os_user), workspace: account.home.join("seiji") })
         }
         IsolationMode::Shared => Ok(Account {

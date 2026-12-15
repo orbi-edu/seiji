@@ -249,12 +249,7 @@ async fn unlimited_budget_admits_and_meters_usage() {
     assert_eq!(lease["status"], "ready");
 
     let t = now();
-    let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-    conn.execute(
-        "UPDATE leases SET started_at = ?1 WHERE id = ?2",
-        rusqlite::params![t - 120, lease["lease_id"].as_str().unwrap()],
-    )
-    .unwrap();
+    env.db.exec("UPDATE leases SET started_at = ?1 WHERE id = ?2", json!([t - 120, lease["lease_id"]])).await;
     let user = env.pool.store.user_by_token(&token).await.unwrap().unwrap();
     assert_eq!(env.pool.store.used_seconds(user.id, t - 120, t, t).await.unwrap(), 120);
 
@@ -336,10 +331,7 @@ async fn reaper_skips_budget_for_unlimited_but_enforces_lease_duration() {
 
     // Push started_at 31 minutes ago: exceeds max_lease_minutes (30).
     let t = now();
-    {
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        conn.execute("UPDATE leases SET started_at = ?1 WHERE id = ?2", rusqlite::params![t - 31 * 60, id]).unwrap();
-    }
+    env.db.exec("UPDATE leases SET started_at = ?1 WHERE id = ?2", json!([t - 31 * 60, id])).await;
 
     // Reaper should NOT release for budget (unlimited) but SHOULD release for max_lease_duration.
     env.pool.reap().await.unwrap();
@@ -366,11 +358,7 @@ async fn reaper_releases_idle_unlimited_leases() {
 
     // Push last_activity_at 6 minutes ago: exceeds idle_minutes (5).
     let t = now();
-    {
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        conn.execute("UPDATE leases SET last_activity_at = ?1 WHERE id = ?2", rusqlite::params![t - 6 * 60, id])
-            .unwrap();
-    }
+    env.db.exec("UPDATE leases SET last_activity_at = ?1 WHERE id = ?2", json!([t - 6 * 60, id])).await;
 
     env.pool.reap().await.unwrap();
     let ended = env.pool.store.lease(id).await.unwrap().unwrap();
@@ -388,7 +376,8 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
     std::fs::write(&stub, "#!/bin/sh\ntrue\n").unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let config_json = serde_json::json!({
+    let db = TestDb::from_env(dir.path().join("data").join("seiji.db")).await;
+    let mut config_json = serde_json::json!({
         "dataDir": dir.path().join("data"),
         "seats": 3,
         "costPerDeviceHourUsd": 1.5,
@@ -402,6 +391,9 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
         },
         "maestro": { "bin": stub }
     });
+    if let Some(store) = db.store_config() {
+        config_json["store"] = store;
+    }
     let config_path = dir.path().join("seiji.json");
     std::fs::write(&config_path, config_json.to_string()).unwrap();
 
@@ -415,7 +407,7 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
 
     // Set alice to unlimited + concurrency 3 + 7 builds via the store (simulating admin PUT).
     {
-        let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).await.unwrap();
+        let store = db.open().await;
         let alice = store.user_by_name("alice").await.unwrap().unwrap();
         assert_eq!(alice.quota.max_builds, None, "a new user follows maxBuildsPerUser");
         store.set_admin_limits(alice.id, 9600, true, 3, Some(7)).await.unwrap();
@@ -431,7 +423,7 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
     assert!(String::from_utf8_lossy(&set.stdout).contains("updated alice"));
 
     // Verify the database: budget, unlimited, concurrency, builds preserved; time limits updated.
-    let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).await.unwrap();
+    let store = db.open().await;
     let alice = store.user_by_name("alice").await.unwrap().unwrap();
     assert_eq!(alice.quota.monthly_minutes, 9600, "monthly_minutes not preserved");
     assert!(alice.quota.monthly_unlimited, "monthly_unlimited not preserved");
@@ -463,21 +455,20 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
 
 #[tokio::test]
 async fn migration_preserves_tokens_history_and_survives_reopen() {
-    use seiji::store::{Store, hash_token};
+    use seiji::store::hash_token;
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("data").join("seiji.db");
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = TestDb::from_env(db_path).await;
 
     let real_token = "sj_test-migration-token-that-is-long-enough-xxx";
     let token_hash = hash_token(real_token);
 
     // Create a database with the OLD schema (no monthly_unlimited or max_builds column),
     // a real token hash, a lease (usage history) and a run.
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS users (
+    db.exec_batch(
+        "CREATE TABLE IF NOT EXISTS users (
                id INTEGER PRIMARY KEY,
                name TEXT NOT NULL UNIQUE,
                token_hash TEXT NOT NULL UNIQUE,
@@ -528,25 +519,24 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
                summary TEXT
              );
              CREATE INDEX IF NOT EXISTS runs_user ON runs(user_id, started_at);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO users (name, token_hash, os_user, monthly_minutes, max_concurrent, max_lease_minutes, idle_minutes, created_at)
-             VALUES ('legacy', ?1, NULL, 1200, 2, 120, 15, 1000000)",
-            rusqlite::params![token_hash],
-        )
-        .unwrap();
-        // A billed, ended lease (usage history).
-        conn.execute(
-            "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, status, started_at, last_activity_at, ended_at, end_reason, billable)
-             VALUES ('l_oldlease0001', 1, 'ios', 'iphone-16', 'UDID-OLD', 9000, 'ended', 1000000, 1001800, 1001800, 'released', 1)",
-            [],
-        )
-        .unwrap();
-    }
+    )
+    .await;
+    db.exec(
+        "INSERT INTO users (name, token_hash, os_user, monthly_minutes, max_concurrent, max_lease_minutes, idle_minutes, created_at)
+         VALUES ('legacy', ?1, NULL, 1200, 2, 120, 15, 1000000)",
+        json!([token_hash]),
+    )
+    .await;
+    // A billed, ended lease (usage history).
+    db.exec(
+        "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, status, started_at, last_activity_at, ended_at, end_reason, billable)
+         VALUES ('l_oldlease0001', 1, 'ios', 'iphone-16', 'UDID-OLD', 9000, 'ended', 1000000, 1001800, 1001800, 'released', 1)",
+        json!([]),
+    )
+    .await;
 
     // Open with Store, which runs the migration.
-    let store = Store::open(&db_path).await.unwrap();
+    let store = db.open().await;
 
     // Token authentication survives: lookup by the real token finds the user.
     let authed = store.user_by_token(real_token).await.unwrap();
@@ -571,7 +561,7 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
 
     // Close and reopen: the column and updated unlimited state persist.
     drop(store);
-    let store2 = Store::open(&db_path).await.unwrap();
+    let store2 = db.open().await;
     let reopened = store2.user_by_name("legacy").await.unwrap().unwrap();
     assert!(reopened.quota.monthly_unlimited, "unlimited must persist across reopen");
     assert_eq!(reopened.quota.monthly_minutes, 9600);
@@ -633,7 +623,7 @@ fn config_refuses_a_zero_build_limit() {
 }
 
 #[test]
-fn config_refuses_os_user_isolation_outside_macos() {
+fn config_accepts_os_user_isolation_on_every_platform() {
     let config = json!({
         "seats": 1,
         "capacity": { "ios": 0, "android": 0 },
@@ -641,11 +631,6 @@ fn config_refuses_os_user_isolation_outside_macos() {
         "isolation": { "mode": "os_user" },
     })
     .to_string();
-    let parsed = seiji::config::Config::parse(&config, &std::env::temp_dir());
-    if cfg!(target_os = "macos") {
-        assert_eq!(parsed.unwrap().isolation.mode, seiji::config::IsolationMode::OsUser);
-    } else {
-        let err = parsed.unwrap_err();
-        assert_eq!(format!("{err:#}"), "isolation.mode \"os_user\" is not supported on Linux yet; use \"shared\"");
-    }
+    let parsed = seiji::config::Config::parse(&config, &std::env::temp_dir()).unwrap();
+    assert_eq!(parsed.isolation.mode, seiji::config::IsolationMode::OsUser);
 }

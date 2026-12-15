@@ -8,6 +8,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 - [Validation](#validation)
 - [`listen`](#listen)
 - [`dataDir`](#datadir)
+- [`store`](#store)
 - [`seats`](#seats)
 - [`costPerDeviceHourUsd`](#costperdevicehourusd)
 - [`capacity`](#capacity)
@@ -73,8 +74,13 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | No name in `cluster.labels` is empty | `cluster.labels: a label name must not be empty` |
 | `cluster.heartbeatSeconds` is above 0 and `cluster.workerLostSeconds` is at least twice it | `cluster.heartbeatSeconds must be > 0 and cluster.workerLostSeconds at least twice it` |
 | A node with `cluster.role` `"control"` has no `ios` and no `android` section | `cluster.role "control" runs no devices: remove the ios and android sections` |
+| `store` with `kind` `"sqlite"` (the default) has no `url`, `caFile`, `certFile` or `keyFile` | `store.url, caFile, certFile and keyFile are only for store.kind "rqlite"` |
+| `store` with `kind` `"rqlite"` has a `url` | `store.url is required when store.kind is "rqlite"` |
+| `store.url` starts with `https://` or `http://` | `store.url must start with https:// or http://` |
+| `store.caFile`, `certFile` and `keyFile` come with an `https://` `store.url` | `store.caFile, certFile and keyFile need an https:// store.url` |
+| `store.certFile` and `store.keyFile` are set together or not at all | `store.certFile and store.keyFile must be set together` |
 
-Then a relative `dataDir` becomes absolute (see [`dataDir`](#datadir)).
+Then a relative `dataDir`, `store.caFile`, `store.certFile` or `store.keyFile` becomes absolute (see [`dataDir`](#datadir)).
 
 Seiji does **not** check these at load time:
 
@@ -102,6 +108,32 @@ A request to `/mcp` with another `Host` gets `403` and the body `Forbidden: Host
 | `dataDir` | path | `"./data"` | Directory for the database, the builds, the run evidence and the runtime files. See [The data directory](#the-data-directory). |
 
 A relative `dataDir` is resolved against the directory of the config file, not the working directory. With `-c /usr/local/etc/seiji/seiji.json` the default becomes `/usr/local/etc/seiji/./data`. On a host, set an absolute path such as `/usr/local/var/seiji`.
+
+## `store`
+
+Where the state lives (users, leases, builds and runs). The whole section is optional: without it, Seiji keeps the SQLite file `<dataDir>/seiji.db`, as before.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `store.kind` | `"sqlite"` or `"rqlite"` | `"sqlite"` | `sqlite`: the file `<dataDir>/seiji.db`. `rqlite`: an [rqlite](https://rqlite.io) cluster, the replicated store of a cluster ([cluster.md](design/cluster.md)). |
+| `store.url` | string | unset | Only for `rqlite`, and then required: the HTTP API of an `rqlited`, usually the one on the same host, for example `"https://127.0.0.1:4001"`. It must start with `https://` or `http://`. A trailing `/` is ignored. |
+| `store.caFile` | path | unset | Only for `rqlite` over `https://`: a PEM file with the CA certificates that signed rqlite's server certificate. Then Seiji trusts only these, not the system's roots. Without it, the system's roots check the server. |
+| `store.certFile` | path | unset | Only for `rqlite` over `https://`, with `keyFile`: this host's client certificate (PEM), for an `rqlited` that asks for one (`-http-verify-client`). |
+| `store.keyFile` | path | unset | The private key of `certFile` (PEM). |
+
+A relative path is resolved against the directory of the config file, like `dataDir`.
+
+`rqlited` must run with `-fk`, so that foreign keys hold as they do in the SQLite file; otherwise `Store::open` fails with `rqlite at <url> runs without foreign keys; start rqlited with -fk`. To move a host that already has a `seiji.db`, run [`seiji cluster import`](cli.md#seiji-cluster-import) once, before the first start on rqlite. How Seiji reads, writes and retries on rqlite is in [architecture.md](architecture.md#store-backends).
+
+```json
+"store": {
+  "kind": "rqlite",
+  "url": "https://127.0.0.1:4001",
+  "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+  "certFile": "/usr/local/etc/seiji/cluster/node.pem",
+  "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
+}
+```
 
 ## `seats`
 
@@ -163,15 +195,15 @@ How Seiji runs host commands (`simctl`, `emulator`, `adb`, `maestro`) for a user
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `isolation.mode` | `"os_user"` or `"shared"` | required | `os_user`: each user has a tenant account, and every command runs as that account through `sudo -n <helper> exec-as`. `shared`: every command runs as the daemon account; only Seiji separates users. On Linux only `shared` works for now; `os_user` fails validation with `isolation.mode "os_user" is not supported on Linux yet; use "shared"`. |
-| `isolation.userPrefix` | string | `"seiji-"` | Tenant account name = prefix + user name (`seiji-alice`). Used by `seiji tenant provision` and `seiji user add`. The full name may use only `[A-Za-z0-9_-]`. |
+| `isolation.mode` | `"os_user"` or `"shared"` | required | `os_user`: each user has a tenant account, and every command runs as that account through `sudo -n <helper> exec-as`. `shared`: every command runs as the daemon account; only Seiji separates users. Both work on macOS and Linux. |
+| `isolation.userPrefix` | string | `"seiji-"` | Tenant account name = prefix + user name (`seiji-alice`). Used by `seiji tenant provision` and `seiji user add`. The full name may use only `[A-Za-z0-9_-]` and may not start with `-`. |
 | `isolation.helper` | path | `"/usr/local/bin/seiji"` | Absolute path of the `seiji` binary that the daemon runs with `sudo -n` for `exec-as` and `kill-as`. It must match the path in `/etc/sudoers.d/seiji` ([`deploy/sudoers.seiji`](../deploy/sudoers.seiji)). |
 
-`userPrefix` and `helper` matter only with `os_user`. The tenant group is always `seiji-tenants`; it is fixed in the code and not configurable, because the root helpers must not trust a file the daemon could change.
+`userPrefix` and `helper` matter only with `os_user`. The tenant group is always `seiji-tenants`; it is fixed in the code and not configurable, because the root helpers must not trust a file the daemon could change. A tenant account needs uid 501 or more on macOS and 1000 or more on Linux, and must not be an admin ([security.md](security.md#root-helper-invariants)).
 
-> **Not tested:** running `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`, has not been tested on a real host. Run `seiji doctor <user>` before you give out tokens. If it fails at `create` or `boot`, set `isolation.mode` to `"shared"`. [security.md](security.md) explains what you give up.
+> **Not tested:** running `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`, has not been tested on a real host, nor an Android emulator as a tenant account on a real Linux host. Run `seiji doctor <user>` before you give out tokens. If it fails at `create` or `boot`, set `isolation.mode` to `"shared"`. [security.md](security.md) explains what you give up.
 
-Changing the mode does not change existing users. A user added under `shared` has no tenant account and fails under `os_user` with `user "<name>" has no macOS account`. Remove and add such users again after you switch.
+Changing the mode does not change existing users. A user added under `shared` has no tenant account and fails under `os_user` with `user "<name>" has no tenant account`. Remove and add such users again after you switch.
 
 ## `ios`
 
@@ -179,7 +211,7 @@ Optional. Without it, iOS is not offered: `acquire_device` with `platform: "ios"
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `ios.models` | object | required | Map of model name → model. The names are what agents pass as `model` and see in `list_device_models`. They fill the [model catalog](concepts.md#the-model-catalog) when it is empty, at the first start; after that, `seiji cluster models` edits the catalog ([cli.md](cli.md#seiji-cluster)) and this map is not read again by `seiji serve`. |
+| `ios.models` | object | required | Map of model name → model. The names are what agents pass as `model` and see in `list_device_models`. They go into the [model catalog](concepts.md#the-model-catalog). Without a `cluster` section, `seiji serve` writes them at every start, and they replace the catalog's models of the same names; a model only the catalog has stays. With a `cluster` section they only fill an empty catalog, and after that `seiji cluster models` edits it ([cli.md](cli.md#seiji-cluster-models)). |
 | `ios.models.<name>.deviceType` | string | required | Simulator device type identifier, for example `com.apple.CoreSimulator.SimDeviceType.iPhone-16`. List them with `xcrun simctl list devicetypes`. |
 | `ios.models.<name>.runtime` | string | required | Simulator runtime identifier, for example `com.apple.CoreSimulator.SimRuntime.iOS-18-5`. List them with `xcrun simctl list runtimes`. |
 | `ios.defaultModel` | string | required | Model used when `acquire_device` has no `model`. Must be a key of `ios.models`. The host must also offer it (it is in the catalog and the host runs it); otherwise `list_device_models` shows no default and `acquire_device` without `model` fails with `ios model "<name>" is not available on this host; available: [...]`. |
@@ -198,7 +230,7 @@ Optional. Without it, Android is not offered.
 |---|---|---|---|
 | `android.sdkRoot` | path | required | Android SDK root. Seiji runs `<sdkRoot>/emulator/emulator` and `<sdkRoot>/platform-tools/adb`. |
 | `android.avdHome` | path | required | Directory of the AVDs, passed as `ANDROID_AVD_HOME`. Emulators run with `-read-only`, so Seiji never writes it. Under `os_user` it must be readable by the `seiji-tenants` group. |
-| `android.models` | object | required | Map of model name → model. Fills an empty model catalog, as `ios.models` does. |
+| `android.models` | object | required | Map of model name → model. Goes into the model catalog as `ios.models` does. |
 | `android.models.<name>.avd` | string | required | AVD name in `avdHome`, for example `pixel_8_api_35`. |
 | `android.defaultModel` | string | required | Model used when `acquire_device` has no `model`. Must be a key of `android.models`, and offered by the host, as `ios.defaultModel`. |
 | `android.consolePortRange` | `[first, last]` | `[5600, 5640]` | Even console ports Seiji may give to emulators. The first port must be even, the last larger, and both within 5554–5682. |
@@ -503,7 +535,7 @@ Seiji controls the environment of every command it runs for a user:
 
 | Mode | Environment |
 |---|---|
-| `os_user` | `exec-drop` clears the environment. The command gets `HOME` (the tenant account's home), `USER` and `LOGNAME` (the account), `SHELL=/bin/zsh`, `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and the variables below. It starts in its lease dir or the account's home. |
+| `os_user` | `exec-drop` clears the environment. The command gets `HOME` (the tenant account's home), `USER` and `LOGNAME` (the account), `SHELL=/bin/zsh` (`/bin/sh` on Linux), `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`, and the variables below. It starts in its lease dir or the account's home. |
 | `shared` | The daemon's own environment, with `PATH` set to the same fixed value, plus the variables below. |
 
 | Command | Extra variables |
@@ -520,7 +552,7 @@ Seiji controls the environment of every command it runs for a user:
 | Path | Mode | Contents |
 |---|---|---|
 | `dataDir` itself | `0711`, set at each start of `serve` and `doctor` | Tenant accounts can pass through it to reach `run/pids`, but cannot list it. Its parent directories must also let them pass. |
-| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode. Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog) and `meta` (the schema version). |
+| `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode, with `store.kind` `"sqlite"` (the default). Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog) and `meta` (the schema version). With `"rqlite"` the same tables live in rqlite, and Seiji does not create this file. |
 | `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. |
 | `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. |
 | `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
@@ -552,7 +584,7 @@ Under `os_user` the workspace is `~<tenant account>/seiji` (for example `/Users/
 
 `seiji user remove` deletes `apps/<user id>/` and `runs/<user id>/` with the user's rows.
 
-Seiji creates the database tables when it opens the store, then applies the schema migrations the database lacks, each once (`meta.schema_version`). To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
+Seiji creates the database tables when they are missing and applies the schema migrations the database lacks when it opens the store ([architecture.md](architecture.md#meta)). To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
 
 ```sh
 sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seiji/backup.db"

@@ -52,8 +52,8 @@
 |---|---|---|---|
 | Design | done | #44 | [cluster.md](cluster.md) |
 | C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
-| C2 | done | | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
-| C3 | not started | | |
+| C2 | done | #49 | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
+| C3 | done | #52 | `store` section (`kind`, `url`, TLS files); `Store::open(&Config)`; reads `level=weak`; writes retried only when provably not run; tests pick the backend with `SEIJI_TEST_STORE`; see [C3 notes](#c3-rqlite-backend) |
 | C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
 | C5 | not started | | |
 | C6 | not started | | |
@@ -63,8 +63,8 @@
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
 | C11 | not started | | |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
-| L2 | not started | | |
-| K1 | done | | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
+| L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
+| K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
@@ -229,9 +229,9 @@ Behaviour does not change.
 
 - **Build:**
   - `src/store.rs`: an rqlite backend over HTTP (`reqwest`, already a dependency):
-    `/db/execute?transaction` for writes, `/db/query?level=strong` for reads that decide and
-    `level=weak` for lists; JSON values mapped to `Value`; per-statement errors mapped like
-    SQLite's; optional mutual TLS.
+    `/db/execute?transaction` for writes, `/db/query?level=weak` for reads (decisions happen
+    inside writes, never on a read); JSON values mapped to `Value`; per-statement errors mapped
+    like SQLite's; optional mutual TLS.
   - Config: a `store` section (`kind: "sqlite" | "rqlite"`, URL, TLS files), default SQLite at
     today's path; [configuration.md](../configuration.md).
   - `seiji cluster import <seiji.db>`: loads a SQLite file into an empty rqlite (`/db/load`).
@@ -239,6 +239,48 @@ Behaviour does not change.
   otherwise); a three-node `rqlited` on one machine keeps serving after one voter is killed. CI
   installs a pinned `rqlited` and runs both.
 - **Done:** both CI runs pass.
+- **Notes:**
+  - Backends: `enum Backend { Sqlite, Rqlite }` in `store.rs` behind the unchanged `query` and
+    `execute`; every `Store` method runs on both. `Store::open(&Config)` picks one;
+    `Store::open_sqlite(&Path)` and `Store::open_rqlite(&config::Store)` open one directly (tests,
+    the C4 harness). `config.store` is top-level (`config::Store`, `StoreKind`), not inside
+    `cluster`.
+  - Reads are `level=weak` (the leader answers after checking it leads). A store method that must
+    see the latest state puts its condition into a write (assertion, `WHERE`, `RETURNING`).
+  - Retry rule (`Retry` in `store.rs`, 5 s, backoff to 500 ms): a read after any connection error
+    or `503`; a write only after a connect error or `503 leader not found` (rqlite answers that
+    before Raft sees the request). A write that may have run is an error to the caller. During a
+    leader change a follower may still forward to the dead leader, so a few writes fail before a
+    new leader is known (the three-node test retries at test level).
+  - Without `?transaction`, rqlite runs the statements after a failed one: send one statement per
+    request without a transaction (as `execute_one` does).
+  - Values go out with `serde::Serialize` for `Stmt` (`[sql, params…]`) and `Value` (BLOB as a
+    byte array) and come back with `blob_array`. JSON has one number type: a number is an INTEGER
+    unless the column's declared type has REAL affinity or it has a fraction. rqlite leaves
+    `rows_affected` out of a `RETURNING` result; the store counts the returned rows instead.
+    `last_insert_id` is 0 there.
+  - Verified on rqlite 10.10: `CREATE TEMP TABLE` / named `CHECK` / `DROP TABLE` in one
+    transactional request (the error text is the same as SQLite's, and the temp table rolls back),
+    `RETURNING`, `ALTER TABLE`, partial unique indexes and `pragma_table_info` (the `meta`
+    bootstrap). `rqlited` must run with `-fk`; `Store::open` refuses one without foreign keys.
+  - `seiji cluster import`: `VACUUM INTO` a temp copy (consistent, WAL included), refuses a file
+    without `users` and a non-empty rqlite (any row in `sqlite_master`), `/db/load`, then the
+    migrations. `Cmd::Cluster { config, cmd: ClusterCmd }` and `cluster_cmd` in `src/main.rs` take
+    the other `cluster` subcommands.
+  - Tests: `tests/common/db.rs` has `TestDb` (the SQLite file or a fresh `rqlited`), `Rqlited`
+    (free ports, temp dir, `-fk`, killed on drop; `start(id, join)` joins by Raft address;
+    `start_with(…, Some(Tls))` for HTTPS with client certificates) and `rqlite_available()`.
+    `setup` honours `SEIJI_TEST_STORE=rqlite` (one `rqlited` per test; it fails without
+    `rqlited`); `env.db.exec`/`exec_batch`/`query_i64` replace direct `rusqlite` writes in tests.
+    `tests/store.rs` runs its tests as `<name>::sqlite` and `<name>::rqlite` (`on_both_backends!`).
+  - CI: the Linux job installs `rqlited` 10.10.2 (the Dockerfile's amd64 checksum; bump both
+    together) before `cargo test`, then runs `SEIJI_TEST_STORE=rqlite cargo test --test store
+    --test e2e --test admin --test runs`. The macOS job skips the rqlite tests.
+  - **C4:** a new table or migration needs nothing per backend; run the rqlite pass after
+    adding it. `unixepoch()` in a write is pinned by rqlite to the sending node's clock.
+  - **C5/C6:** the `rqlited` that `cluster init` and `node join` install needs `-fk`, and on a
+    device host `-http-verify-client` with the node's certificate as `store.certFile`: tenant
+    processes reach loopback ([security.md](../security.md#filesystem-layout-and-permissions)).
 
 ### C4. Nodes, heartbeat and the model catalog
 
@@ -261,7 +303,7 @@ Behaviour does not change.
     `control` node must have no `ios`/`android` section (validation), so its capacity is 0.
   - Store: `heartbeat(&Beat)` upserts and keeps `state`; `nodes()` returns `NodeRow` with
     `heartbeat_age = unixepoch() - heartbeat_at`; `set_node_state`, `schema_version`, `models`,
-    `seed_models` (assertion `models_empty`, then the inserts), `set_model` (upsert),
+    `seed_models` (assertion `models_empty`, then the inserts), `set_models` (upsert, one request),
     `remove_model`, `active_leases_on(node)`; `fail_running_runs(at, node)` fails only runs of the
     node's leases. `Lease` has `node_id`. `admit` asserts `node_active` (no row passes, so a store
     without heartbeats still admits) before `capacity_left`, which counts `(platform, node_id)`.
@@ -270,6 +312,10 @@ Behaviour does not change.
     account in either isolation mode). A probe failure offers no model of that platform and logs
     a warning; `seiji doctor` prints the probe (`catalog models this host runs`). Not verified on a
     real host yet: run `seiji doctor` on the Mac, under `os_user`, before the release.
+  - The catalog from the config (`cluster::fill_catalog`, also in `seiji doctor`): without a
+    `cluster` section the config's models are upserted at every start (config wins for the names
+    it lists, other catalog models stay), so a single host keeps today's "edit `ios.models` and
+    restart"; with a `cluster` section they only seed an empty catalog.
   - The node offers catalog ∩ host for platforms with capacity; `Pool` caches it and re-probes
     only when the catalog changes (each heartbeat reads the catalog). A catalog model the host
     lacks: `<platform> model "<m>" is not available on this host; available: [...]`.
@@ -287,10 +333,10 @@ Behaviour does not change.
     recovery and `release_all`. Nothing sets `lost` yet, and a heartbeat does not change `state`:
     C9 decides what a returning `lost` node does. `cluster status` counts nodes with a heartbeat
     within the local `workerLostSeconds`.
-  - **C3:** `seiji cluster status` prints `store  sqlite <path>` first; the rqlite leader and voters
-    go on that line. The CLI functions open the store with `Store::open(&config.db_path())`;
-    switch them to C3's `Store::open(config)`. The heartbeat uses `unixepoch()` in an upsert and
-    `nodes()` reads `unixepoch()`; `seed_models` uses an assertion.
+  - Store backends (C3): every C4 statement runs on both; the cluster tests and the multi-node
+    harness use `TestDb` (`SEIJI_TEST_STORE=rqlite` runs them on one `rqlited`, shared by all
+    nodes). `seiji cluster status` adds `raft leader`, `raft voters` and `raft replicas` from
+    rqlite's `/nodes?nonvoters&ver=2` (`Store::raft_nodes`); C6's `doctor --cluster` can reuse it.
   - Acquire/release race (found in review of C2): `acquire` now registers the runtime and holds the
     op lock before `admit`, and removes it (and ends a committed lease as unbilled `boot_failed`)
     when `admit` fails. `tests/e2e.rs` `a_release_during_admission_never_orphans_a_device` fails
@@ -417,6 +463,31 @@ Behaviour does not change.
 - **Tests:** the helper argument and validation tests on Linux; a root test in CI on the Linux
   runner (it has passwordless sudo) that provisions a tenant and runs a command as it.
 - **Done:** both CI jobs pass; `seiji doctor` for a tenant on a real Linux host at I1.
+- **Notes:**
+  - `src/tenant.rs` has no `mod unsupported` any more. The rules are one pure function,
+    `check_tenant(name, uid, groups, tenant_gid, admin_gids)`, shared by both systems;
+    `validate_tenant`, `exec_drop`, `drop_to`, `kill_as` are shared too. Only `exec_as` (Linux: it
+    calls `exec_drop`), `admin_gids`, `provision` and a few constants (`MIN_TENANT_UID`,
+    `TENANT_PATH`, `TENANT_SHELL`, `OS_NAME`) differ by `cfg(target_os = "macos")`.
+  - Linux admin groups: gid 0 plus `sudo`, `wheel`, `adm` where they exist (looked up by name).
+  - Linux `provision`: `groupadd --system seiji-tenants`; `useradd --create-home --home-dir
+    /home/<account> --gid seiji-tenants`; then `usermod --lock --shell /usr/sbin/nologin --gid
+    seiji-tenants [--append --groups kvm]`; home mode `0700`. The primary group is
+    `seiji-tenants` so the nftables metadata rule in install.md can match tenant sockets with
+    `meta skgid`. Account names may not start with `-` (both systems).
+  - Same paths on Linux as on macOS (`/usr/local/bin/seiji`, `/usr/local/etc/seiji/seiji.json`,
+    `/usr/local/var/seiji`), so the rule in `deploy/sudoers.seiji` is unchanged. The daemon account is a
+    system account with home `/var/lib/seiji`. Logs go to the journal.
+  - `deploy/seiji.service`: `KillMode=mixed` (only the daemon gets `SIGTERM`, like launchd),
+    `TimeoutStopSec=120`, `ProtectSystem=full` with `ReadWritePaths=/usr/local/var/seiji`,
+    `PrivateTmp=yes`, `ProtectControlGroups=yes`. No `NoNewPrivileges=` and no option that may
+    imply it (sudo is setuid), no `ProtectHome=` (tenant homes in `/home`). C6 can install it
+    as is.
+  - `scripts/ci-linux-root.sh <binary>` (root) is the root test; the CI step builds the debug
+    binary first. It changes the machine: run it only on a runner or in a container.
+  - The strings that still said "macOS account" on Linux (`user … has no macOS account` in
+    `src/exec.rs` and `src/pool.rs`, `macOS account … is missing` in `src/pool.rs`, and the
+    `user remove` output) now say "tenant account"; C4 changed them with their docs.
 
 ## Control node
 

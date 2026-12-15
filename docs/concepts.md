@@ -35,7 +35,7 @@ A **user** is a Seiji account: a row in the `users` table with a name, a token a
 
 ## Tenant accounts
 
-With `isolation.mode: "os_user"`, each user has a **tenant account**: a macOS account named `<isolation.userPrefix><user>` (default `seiji-alice` for the user `alice`). `sudo seiji tenant provision <user>` creates it with `dscl`: hidden, not an admin, authentication disabled (`AuthenticationAuthority ;DisabledUser;`), the shell `/usr/bin/false`, primary group 20, a uid one above the highest existing uid (at least 600), and a private home (`chmod 700`). It then adds the account to the fixed group `seiji-tenants`. Nobody can log in as a tenant account. It only owns the user's simulators, emulators, Maestro processes and files.
+With `isolation.mode: "os_user"`, each user has a **tenant account**: an OS account named `<isolation.userPrefix><user>` (default `seiji-alice` for the user `alice`). On macOS, `sudo seiji tenant provision <user>` creates it with `dscl`: hidden, not an admin, authentication disabled (`AuthenticationAuthority ;DisabledUser;`), the shell `/usr/bin/false`, primary group 20, a uid one above the highest existing uid (at least 600), and a private home (`chmod 700`). It then adds the account to the fixed group `seiji-tenants`. On Linux it uses `useradd` and `usermod`: primary group `seiji-tenants`, password locked, the shell `/usr/sbin/nologin`, the group `kvm` when it exists, and a private home under `/home` ([cli.md](cli.md#seiji-tenant-provision)). Nobody can log in as a tenant account. It only owns the user's simulators, emulators, Maestro processes and files.
 
 `seiji tenant provision` run again for an existing tenant account repairs it. It refuses an existing account that is not a tenant account ("already exists and is not a Seiji tenant account; refusing to change it").
 
@@ -111,8 +111,8 @@ A **device** is an iOS simulator or an Android emulator. Seiji creates a fresh d
 
 A **model** is a name that agents pass as `model`, with what it means on its platform: a simulator device type and runtime for iOS, an AVD for Android. The models live in one **model catalog**, the `models` table, so a name means the same device on every node.
 
-- At its first start, `seiji serve` fills an empty catalog from `ios.models` and `android.models` in the config. Today's config keeps working.
-- After that the catalog is the source: `seiji cluster models set` and `remove` edit it ([cli.md](cli.md#seiji-cluster-models)). A model added to `ios.models` later does not reach the catalog by itself.
+- On a single host (no `cluster` section) the config stays the source of its models, as before: at every start `seiji serve` writes `ios.models` and `android.models` into the catalog, and a model the config lists replaces the catalog's model of that name. A model that only the catalog has (added with `seiji cluster models set`) stays.
+- With a `cluster` section the config only fills an empty catalog, at the first start. After that the catalog is the source: `seiji cluster models set` and `remove` edit it ([cli.md](cli.md#seiji-cluster-models)), and a model added to `ios.models` later does not reach the catalog by itself.
 - A node **offers** the catalog models its host can run: for iOS, the device type and the runtime that `simctl` lists; for Android, the AVD under `android.avdHome` (and `/dev/kvm` on Linux). Only platforms the node has capacity for count. The node checks at start and whenever the catalog changes.
 - `list_device_models` lists the node's offered models. `acquire_device` with a catalog model the host does not run fails with `ios model "x" is not available on this host; available: [...]`; a name outside the catalog fails with `unknown ios model "x"; available: [...]`.
 - The default model of each platform is still the config's `defaultModel`, used when the host offers it.
@@ -177,7 +177,7 @@ max(0, min(ended_at or now, to) − max(started_at, from))   seconds
 **Admission** is the check that creates a lease. `acquire_device` runs it in this order:
 
 1. Resolve the model: the `model` argument, or the platform's `defaultModel`. Fail with `android is not available on this host` (or `ios ...`) when the platform is not configured, `unknown ios model "x"; available: [...]` when the model is not in the [model catalog](#the-model-catalog), or `ios model "x" is not available on this host; available: [...]` when the host does not run it.
-2. Resolve the user's account. Under `os_user` the tenant account must exist (`` macOS account "seiji-alice" is missing; run `sudo seiji tenant provision` ``). A failure here leaves no lease.
+2. Resolve the user's account. Under `os_user` the tenant account must exist (`` tenant account "seiji-alice" is missing; run `sudo seiji tenant provision` ``). A failure here leaves no lease.
 3. Take the **admission lock** and pick the ports: a free TCP port on `127.0.0.1` that no active lease of this node uses as the [driver port](#driver-ports). For Android, also the first even **console port** `p` in `android.consolePortRange` where `p` and `p + 1` are free and unused. The lock makes sure that two calls in one `seiji serve` never pick the same port.
 4. Take the new lease's op lock and register its runtime, before any other call can see the lease. A release or the reaper that finds the lease then waits for the boot to finish or fail.
 5. Send one store request. It checks the steps below in order and inserts the lease as `booting` only when all of them pass. The checks and the insert are one transaction, so two calls cannot both take the last slot, even without the lock. A failed check stops the request and inserts nothing, and the runtime is removed again.
@@ -411,7 +411,7 @@ Runs do not change billing. A run happens inside a lease, and the lease is what 
 
 In both modes each lease gets a fresh device, and the token decides which leases and builds a request can use.
 
-A user keeps the tenant account name that `seiji user add` stored. A user added under `shared` has none. After a switch to `os_user`, such a user fails with `user "alice" has no macOS account`: provision the tenant account, then remove the user and add it again. Under `shared` the stored name is not used.
+A user keeps the tenant account name that `seiji user add` stored. A user added under `shared` has none. After a switch to `os_user`, such a user fails with `user "alice" has no tenant account`: provision the tenant account, then remove the user and add it again. Under `shared` the stored name is not used.
 
 > **Warning:** The `os_user` path has not been tested on a real host. It runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. Run `seiji doctor <user>` on the host before you give out tokens. If it fails at `create` or `boot`, set `isolation.mode` to `"shared"`. See [troubleshooting.md](troubleshooting.md).
 

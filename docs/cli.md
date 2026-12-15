@@ -1,6 +1,6 @@
 # `seiji` (command line)
 
-`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
+`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
 
 ## Contents
 
@@ -12,6 +12,7 @@
 - [`seiji cluster`](#seiji-cluster)
 - [`seiji tenant provision`](#seiji-tenant-provision)
 - [`seiji doctor`](#seiji-doctor)
+- [`seiji cluster import`](#seiji-cluster-import)
 - [`seiji login`](#seiji-login)
 - [`seiji logout`](#seiji-logout)
 - [`seiji token print`](#seiji-token-print)
@@ -32,9 +33,10 @@
 | Command | Run it as | Why |
 |---|---|---|
 | `seiji serve` | daemon account `seiji` (launchd `UserName`) | It owns the data directory and is the only account sudoers lets run the root helpers. |
-| `seiji user …`, `seiji usage`, `seiji cluster …` | daemon account: `sudo -u seiji seiji …` | They open `seiji.db` for writing (WAL mode, table creation), with umask `077`. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
+| `seiji user …`, `seiji usage`, the other `seiji cluster …` commands | daemon account: `sudo -u seiji seiji …` | They open the store for writing: `seiji.db` (WAL mode, table creation) with umask `077`, or rqlite with the daemon's TLS files. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
+| `seiji cluster import` | daemon account: `sudo -u seiji seiji cluster import …` | It reads the host's `seiji.db` and talks to rqlite with the daemon's TLS files. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
-| `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates macOS accounts and groups. On Linux it refuses with `os_user isolation is not supported on Linux yet`. |
+| `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
 | `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
@@ -52,7 +54,7 @@ Runs the MCP server. In order, it:
 1. Loads the config and opens `<dataDir>/seiji.db`.
 2. Sets `<dataDir>` and `<dataDir>/run` to mode `0711` and `<dataDir>/run/pids` to mode `1733`.
 3. Recovers this node: closes every run of this node's leases still recorded as `running` with the status `error`, the verdict `server restarted during the run` and a manifest that lists the files written before the restart, whose bytes count against the user's evidence quota. Then it ends every lease of this node still recorded as active with the end reason `server_restart`, billed up to its last recorded activity (not the downtime), and deletes its device: `simctl shutdown` and `simctl delete` for a simulator, `adb -s emulator-<port> emu kill` for an emulator, run as the lease's account. Then it deletes every simulator named `seiji-*` in each user's device set (one pass for all users in shared mode), which covers a crash between `simctl create` and the database write. See [troubleshooting.md](troubleshooting.md#leftover-devices-after-a-crash).
-4. Joins the cluster as its node (`cluster.nodeId`, or `local` without a `cluster` section): fills an empty model catalog from `ios.models` and `android.models`, asks the host which catalog models it runs (`xcrun simctl list -j devicetypes` and `runtimes`, run as the daemon account; for Android the AVD under `android.avdHome`, and `/dev/kvm` on Linux), reads the host facts (`sw_vers` or `/etc/os-release`, `xcodebuild -version`, `axe --version`), and writes the node's first heartbeat. Then it writes the heartbeat every `cluster.heartbeatSeconds` (5 s by default) and reads the catalog again each time. See [architecture.md](architecture.md#nodes-and-the-heartbeat).
+4. Joins the cluster as its node (`cluster.nodeId`, or `local` without a `cluster` section): puts the config's `ios.models` and `android.models` into the model catalog (on a single host at every start; in a cluster only into an empty catalog, see [concepts.md](concepts.md#the-model-catalog)), asks the host which catalog models it runs (`xcrun simctl list -j devicetypes` and `runtimes`, run as the daemon account; for Android the AVD under `android.avdHome`, and `/dev/kvm` on Linux), reads the host facts (`sw_vers` or `/etc/os-release`, `xcodebuild -version`, `axe --version`), and writes the node's first heartbeat. Then it writes the heartbeat every `cluster.heartbeatSeconds` (5 s by default) and reads the catalog again each time. See [architecture.md](architecture.md#nodes-and-the-heartbeat).
 5. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago.
 6. Binds `listen.host:listen.port` and logs `seiji listening on http://<host>:<port>/mcp`.
 
@@ -117,7 +119,7 @@ Output of the other commands:
 | `disable` | `disabled <name>; held devices are released within 15s` |
 | `enable` | `enabled <name>` |
 | `rotate-token` | `new token for <name> (shown once): sj_...` |
-| `remove` | `removed <name> (its macOS account, if any, is left in place)` |
+| `remove` | `removed <name> (its tenant account, if any, is left in place)` |
 
 ## `seiji usage`
 
@@ -139,7 +141,7 @@ total                3264.0                          40.80
 
 ## `seiji cluster`
 
-The nodes and the model catalog, read from and written to the local store (`<dataDir>/seiji.db`). On a single host the only node is `local`.
+The nodes and the model catalog, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import).
 
 ### `seiji cluster nodes`
 
@@ -161,12 +163,22 @@ linux-a          device   draining        -     0/4 5d7c89d0f1a2        3s ago  
 seiji cluster status [-c PATH]
 ```
 
-The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, and the catalog by platform.
+The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, and the catalog by platform. With `store.kind` `"rqlite"` it also asks rqlite (`/nodes`) for the Raft leader, the voters and the non-voting replicas, each with its Raft address; a node that the asked `rqlited` cannot reach is marked `(unreachable)`.
 
 ```text
 store           sqlite /usr/local/var/seiji/seiji.db
 schema version  4
 nodes           2: 1 active, 1 draining; 2 with a heartbeat in the last 60s
+models          3: 2 ios, 1 android
+```
+
+```text
+store           rqlite https://127.0.0.1:4001
+raft leader     control-1
+raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
+raft replicas   -
+schema version  4
+nodes           3: 3 active, 0 draining; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
 ```
 
@@ -188,7 +200,7 @@ seiji cluster models set [-c PATH] <name> --platform android --avd <avd>
 seiji cluster models remove [-c PATH] <name>
 ```
 
-Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): name, platform, and the device type and runtime or the AVD. `set` adds a model or replaces the one of that name; an iOS model takes `--device-type` and `--runtime` (identifiers or names as `xcrun simctl list` prints them), an Android model takes `--avd`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `remove` deletes a model; leases of that model run to their end. Each node reads the catalog at its next heartbeat and offers the models its host runs.
+Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): name, platform, and the device type and runtime or the AVD. `set` adds a model or replaces the one of that name; an iOS model takes `--device-type` and `--runtime` (identifiers or names as `xcrun simctl list` prints them), an Android model takes `--avd`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `remove` deletes a model; leases of that model run to their end. Each node reads the catalog at its next heartbeat and offers the models its host runs. On a single host (no `cluster` section) the config's `ios.models` and `android.models` win at the next start of `seiji serve`: a model they list is written back as the config says, so edit the config for those, and use `set` and `remove` for the others.
 
 ## `seiji tenant provision`
 
@@ -196,19 +208,29 @@ Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): 
 sudo seiji tenant provision [-c PATH] <name>
 ```
 
-Only for `os_user` isolation. Creates or repairs the tenant account `<isolation.userPrefix><name>`:
+Only for `os_user` isolation. Creates or repairs the tenant account `<isolation.userPrefix><name>`. The account name may use only `[A-Za-z0-9_-]` and may not start with `-`. On macOS:
 
 1. Creates the group `seiji-tenants` if it does not exist (`dseditgroup`).
 2. Creates the account with `dscl` if it does not exist: uid one above the highest existing uid (at least 600), primary group 20 (`staff`), home `/Users/<account>` and shell `/usr/bin/false`. Then adds it to `seiji-tenants`.
 3. Disables authentication (`AuthenticationAuthority ;DisabledUser;`), hides it from the login window (`IsHidden 1`), creates its home and sets the home to mode `700`.
 4. Checks the result with the same rules as the root helpers: the account exists, has uid 501 or more, is in `seiji-tenants` and is not in `admin`.
 
-Running it again on a tenant account is safe; it repairs the disabled authentication authority, the hidden flag, the home and its mode. It refuses an existing account that is not already a tenant account (not in `seiji-tenants`, an admin, or a uid below 501): `"<account>" already exists and is not a Seiji tenant account; refusing to change it`. Without root it fails with `must run as root (through sudo)`.
+On Linux:
+
+1. Creates the group `seiji-tenants` if it does not exist (`groupadd --system`).
+2. Creates the account with `useradd` if it does not exist: uid from `useradd` (1000 or more on common distributions), primary group `seiji-tenants`, home `/home/<account>`.
+3. Locks the password, sets the shell to `/usr/sbin/nologin` and the primary group to `seiji-tenants`, and adds the account to `kvm` when the group exists (`usermod`).
+4. Checks the result with the same rules as the root helpers: the account exists, has uid 1000 or more, is in `seiji-tenants` and is not in `sudo`, `wheel`, `adm` or the root group.
+5. Sets the home to mode `700`. It creates a missing home, and refuses a home that is a symlink, not a directory, or owned by another account.
+
+Running it again on a tenant account is safe; it repairs the disabled authentication (macOS) or locked password and shell (Linux), the hidden flag (macOS), the home and its mode. It refuses an existing account that is not already a tenant account (not in `seiji-tenants`, an admin, or a uid below the minimum): `"<account>" already exists and is not a Seiji tenant account; refusing to change it`. Without root it fails with `must run as root (through sudo)`.
 
 ```text
 macOS account seiji-alice ready (uid 601, home /Users/seiji-alice)
 next: seiji user add alice
 ```
+
+On Linux the first line starts with `Linux account`.
 
 ## `seiji doctor`
 
@@ -225,7 +247,7 @@ Exercises the real host path for one user, as the daemon would, without a lease 
 | `axe --version` | `--platform ios` | `axe.bin --version` as the user's account (30 s limit). |
 | `seiji-sim --version` | `--platform ios` | `viewer.simBin --version` as the user's account (30 s limit). |
 | `simulator preferences table` | `--platform ios` | Creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666` if it does not exist, as `seiji serve` does at startup, and prints its state. Under `os_user` it fails unless the mode is `666`, because the simulators of every tenant account must write it; in shared mode it fails when the daemon account cannot write it. Without it, simulators keep no preference cache, and keys take seconds ([troubleshooting.md](troubleshooting.md#keys-are-seconds-late)). |
-| `catalog models this host runs` | always | Fills an empty model catalog from the config, then lists each catalog model of a configured platform with `runs` or `missing on this host`, from the same probe `seiji serve` uses (`xcrun simctl list -j devicetypes` and `runtimes` as the daemon account; the AVD under `android.avdHome`). |
+| `catalog models this host runs` | always | Puts the config's models into the model catalog as `seiji serve` does, then lists each catalog model of a configured platform with `runs` or `missing on this host`, from the same probe `seiji serve` uses (`xcrun simctl list -j devicetypes` and `runtimes` as the daemon account; the AVD under `android.avdHome`). |
 | `create <platform> <model>` | always | Creates a device of the platform's `defaultModel`, with its spec from the catalog: simulator `seiji-doctor-<8 hex>`, or an emulator on the first free even port of `android.consolePortRange` that no active lease of this node holds. |
 | `boot` | always | Waits for boot with the configured boot timeout. |
 | `screenshot` | always | Captures a screenshot and converts it to JPEG. |
@@ -266,6 +288,25 @@ OK: seiji-alice can boot, capture and delete ios devices
 The values above show the shape of the output; yours differ. Any failed step exits 1 with the error. Under `os_user` this is the check for the untested paths: simctl for an account that never logged in to the GUI, through `launchctl asuser`, and AXe and `recordVideo` run as a tenant account through `exec-as`. If `create` or `boot` fails, use `isolation.mode: "shared"` ([configuration.md](configuration.md#isolation)). If an AXe step or the capture fails, see [troubleshooting.md](troubleshooting.md#axe-does-not-start).
 
 Doctor does not go through admission: its device is not counted against `capacity` or any budget. Run it when the host is quiet. In shared mode it runs in your SSH session, not under launchd, so a passing doctor does not prove the daemon's context.
+
+## `seiji cluster import`
+
+```sh
+seiji cluster import [-c PATH] <seiji.db>
+```
+
+Moves a single host to rqlite. It loads the SQLite file `<seiji.db>` (the host's `<dataDir>/seiji.db`) into the rqlite that the config's [`store`](configuration.md#store) section names, then applies the migrations the file lacks, as `Store::open` does. The config must have `store.kind` `"rqlite"`; otherwise it fails with `store.kind is "sqlite"; set store.kind "rqlite" and store.url to import into rqlite`.
+
+1. It refuses a file without a `users` table: `<path> is not a Seiji database: it has no users table`.
+2. It copies the file with SQLite's `VACUUM INTO`, so the copy is consistent and holds what the WAL still holds. Stop `seiji serve` first anyway: writes after the copy stay in the file only.
+3. It refuses an rqlite that holds any table or index: `rqlite at <url> is not empty: it holds <n> tables and indexes; import only into an empty rqlite`. So a second import changes nothing. It also refuses an `rqlited` without `-fk`.
+4. It sends the copy to rqlite's `/db/load`, which replaces rqlite's empty database on every node.
+
+```text
+imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users
+```
+
+Builds and run evidence stay in `<dataDir>`; the import moves only the database. Then set the same `store` section in the config of `seiji serve` and start it.
 
 ## `seiji login`
 
@@ -419,11 +460,11 @@ Caused by:
 
 ## Root helpers (internal)
 
-`seiji exec-as`, `seiji exec-drop` and `seiji kill-as` are hidden from `--help`. They are internal: only the daemon calls them, and only through sudo. Do not call them by hand or from scripts. They never read the config, because the daemon account can change files it owns. Each one starts by checking that it runs as root (`must run as root (through sudo)`) and that the target is a tenant account: it exists, has uid 501 or more, is in `seiji-tenants` and is not in `admin`.
+`seiji exec-as`, `seiji exec-drop` and `seiji kill-as` are hidden from `--help`. They are internal: only the daemon calls them, and only through sudo. Do not call them by hand or from scripts. They never read the config, because the daemon account can change files it owns. Each one starts by checking that it runs as root (`must run as root (through sudo)`) and that the target is a tenant account: it exists, has uid 501 or more (1000 on Linux), is in `seiji-tenants` and is not an admin (`admin` on macOS; `sudo`, `wheel`, `adm` or the root group on Linux).
 
 | Helper | How the daemon reaches it | What it does |
 |---|---|---|
-| `seiji exec-as <account> [--pidfile P] [--cwd D] [--env K=V]... -- <command>...` | `sudo -n /usr/local/bin/seiji exec-as …`, allowed by `/etc/sudoers.d/seiji` | Re-runs itself as `exec-drop` through `launchctl asuser <uid>`, so the command joins the tenant account's launchd domain, where its CoreSimulator service lives. |
+| `seiji exec-as <account> [--pidfile P] [--cwd D] [--env K=V]... -- <command>...` | `sudo -n /usr/local/bin/seiji exec-as …`, allowed by `/etc/sudoers.d/seiji` | On macOS, re-runs itself as `exec-drop` through `launchctl asuser <uid>`, so the command joins the tenant account's launchd domain, where its CoreSimulator service lives. On Linux, there is no such domain: it does what `exec-drop` does, in the same process. |
 | `seiji exec-drop` (same arguments) | Only from `exec-as`, already root; not in sudoers | Starts a new session, drops to the tenant account and checks that it cannot regain root. Then, as the tenant, it changes to `--cwd` (default: the account's home), writes the process-group id to `--pidfile` (mode `0644`), sets umask `077`, and runs the command with a cleared environment. |
 | `seiji kill-as <account> <pgid> <signal>` | `sudo -n /usr/local/bin/seiji kill-as …`, allowed by sudoers | Drops to the tenant account and signals the process group, so the kernel lets it reach only that account's processes. Refuses a pgid of 1 or less. A group that is already gone is not an error. |
 

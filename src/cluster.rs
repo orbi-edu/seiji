@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{AndroidModel, Config, IosModel, Platform, Role};
 use crate::pool::Pool;
-use crate::store::now;
+use crate::store::{Store, now};
 
 /// A node's state in `nodes.state`.
 pub const ACTIVE: &str = "active";
@@ -235,13 +235,28 @@ impl Pool {
     }
 }
 
-/// Fills an empty catalog from the config, finds the catalog models this host runs, writes the
-/// node's first heartbeat, then beats every `cluster.heartbeatSeconds` until `shutdown`. Each
-/// beat reads the catalog again, so a catalog change reaches the node within one beat.
-pub async fn start(pool: &Arc<Pool>, shutdown: CancellationToken) -> Result<()> {
-    if pool.store.seed_models(&config_catalog(&pool.config)).await? {
-        tracing::info!("model catalog filled from ios.models and android.models");
+/// Puts the config's `ios.models` and `android.models` into the catalog. On a single host (no
+/// `cluster` section) the config stays the source: its models are written at every start, and
+/// replace the catalog's models of the same names; other catalog models stay. In a cluster the
+/// config only fills an empty catalog, and `seiji cluster models` edits it after that.
+pub async fn fill_catalog(config: &Config, store: &Store) -> Result<()> {
+    let models = config_catalog(config);
+    if config.cluster.is_none() {
+        store.set_models(&models).await
+    } else {
+        if store.seed_models(&models).await? {
+            tracing::info!("model catalog filled from ios.models and android.models");
+        }
+        Ok(())
     }
+}
+
+/// Fills the catalog from the config ([`fill_catalog`]), finds the catalog models this host runs,
+/// writes the node's first heartbeat, then beats every `cluster.heartbeatSeconds` until
+/// `shutdown`. Each beat reads the catalog again, so a catalog change reaches the node within one
+/// beat.
+pub async fn start(pool: &Arc<Pool>, shutdown: CancellationToken) -> Result<()> {
+    fill_catalog(&pool.config, &pool.store).await?;
     pool.refresh_catalog().await.context("reading the model catalog")?;
     let host = pool.devices.host_facts().await;
     let started_at = now();

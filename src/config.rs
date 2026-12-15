@@ -34,7 +34,7 @@ impl Platform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IsolationMode {
-    /// Every tenant is a dedicated macOS account; commands run as that account through
+    /// Every tenant is a dedicated OS account; commands run as that account through
     /// `sudo seiji exec-as`, so simulators, files and processes are separated by the OS.
     OsUser,
     /// Every command runs as the daemon's own account; separation is enforced only by Seiji.
@@ -122,7 +122,7 @@ fn valid_address(addr: &str) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Isolation {
     pub mode: IsolationMode,
-    /// macOS account name = prefix + Seiji user name.
+    /// OS account name = prefix + Seiji user name.
     #[serde(default = "default_user_prefix")]
     pub user_prefix: String,
     /// Absolute path of the seiji binary that sudoers allows (`exec-as`, `kill-as`).
@@ -469,6 +469,51 @@ impl Default for Forward {
     }
 }
 
+/// Where the state lives: the SQLite file `<dataDir>/seiji.db`, or an rqlite cluster.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Store {
+    pub kind: StoreKind,
+    /// rqlite's HTTP API, usually the `rqlited` on this host: `https://127.0.0.1:4001`.
+    pub url: Option<String>,
+    /// The CA that signed rqlite's server certificate; then only that CA is trusted.
+    pub ca_file: Option<PathBuf>,
+    /// This node's client certificate for rqlite's mutual TLS, with `key_file`.
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKind {
+    #[default]
+    Sqlite,
+    Rqlite,
+}
+
+impl Store {
+    /// Why this section is wrong; `None` when it is fine.
+    fn problem(&self) -> Option<&'static str> {
+        let tls = self.ca_file.is_some() || self.cert_file.is_some() || self.key_file.is_some();
+        let url = self.url.as_deref();
+        if self.kind == StoreKind::Sqlite {
+            return (url.is_some() || tls)
+                .then_some("store.url, caFile, certFile and keyFile are only for store.kind \"rqlite\"");
+        }
+        let Some(url) = url else { return Some("store.url is required when store.kind is \"rqlite\"") };
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Some("store.url must start with https:// or http://");
+        }
+        if tls && !url.starts_with("https://") {
+            return Some("store.caFile, certFile and keyFile need an https:// store.url");
+        }
+        if self.cert_file.is_some() != self.key_file.is_some() {
+            return Some("store.certFile and store.keyFile must be set together");
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -476,6 +521,8 @@ pub struct Config {
     pub listen: Listen,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    #[serde(default)]
+    pub store: Store,
     /// Maximum number of Seiji users (seats).
     pub seats: i64,
     /// Price of one device-hour, used to estimate spend.
@@ -634,8 +681,8 @@ impl Config {
                 bail!("adminUsers: {name:?} is not a valid user name (1-32 chars of [a-z0-9-])");
             }
         }
-        if cfg!(not(target_os = "macos")) && config.isolation.mode == IsolationMode::OsUser {
-            bail!("isolation.mode \"os_user\" is not supported on Linux yet; use \"shared\"");
+        if let Some(problem) = config.store.problem() {
+            bail!("{problem}");
         }
         if let Some(c) = &config.cluster {
             let id = &c.node_id;
@@ -666,6 +713,11 @@ impl Config {
         }
         if config.data_dir.is_relative() {
             config.data_dir = base_dir.join(&config.data_dir);
+        }
+        for file in [&mut config.store.ca_file, &mut config.store.cert_file, &mut config.store.key_file] {
+            if let Some(f) = file.as_mut().filter(|f| f.is_relative()) {
+                *f = base_dir.join(&*f);
+            }
         }
         Ok(config)
     }

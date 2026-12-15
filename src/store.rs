@@ -1,14 +1,16 @@
-//! Persistence: users, leases (the usage ledger), uploaded apps, runs, nodes and the model catalog.
+//! Persistence: users, leases (the usage ledger), uploaded apps, runs, nodes and the model catalog,
+//! in a SQLite file or in rqlite. Both backends run the same statements.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
 use crate::cluster::{Beat, CatalogModel, ModelSpec, NodeRow};
-use crate::config::{Platform, Quota};
+use crate::config::{self, Config, Platform, Quota, StoreKind};
 
 pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock before 1970").as_secs() as i64
@@ -55,7 +57,7 @@ pub fn new_token() -> String {
 pub struct User {
     pub id: i64,
     pub name: String,
-    /// macOS account the user's devices run under (`os_user` isolation only).
+    /// The tenant account the user's devices run under (`os_user` isolation only).
     pub os_user: Option<String>,
     pub quota: Quota,
     pub disabled: bool,
@@ -120,7 +122,7 @@ pub struct UsageRow {
 }
 
 pub struct Store {
-    db: Sqlite,
+    db: Backend,
 }
 
 // ---- request API ----
@@ -137,6 +139,19 @@ impl Stmt {
     }
 }
 
+/// rqlite's form of a statement: `[sql, param, …]`.
+impl serde::Serialize for Stmt {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(1 + self.params.len()))?;
+        seq.serialize_element(&self.sql)?;
+        for p in &self.params {
+            seq.serialize_element(p)?;
+        }
+        seq.end()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Value {
     Null,
@@ -144,6 +159,19 @@ pub(crate) enum Value {
     Real(f64),
     Text(String),
     Blob(Vec<u8>),
+}
+
+impl serde::Serialize for Value {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Value::Null => s.serialize_none(),
+            Value::Integer(v) => s.serialize_i64(*v),
+            Value::Real(v) => s.serialize_f64(*v),
+            Value::Text(v) => s.serialize_str(v),
+            // A JSON array of byte values, which rqlite binds as a BLOB.
+            Value::Blob(v) => s.serialize_bytes(v),
+        }
+    }
 }
 
 impl From<i64> for Value {
@@ -237,6 +265,11 @@ impl std::error::Error for CheckFailed {}
 /// The name of the assertion that refused `err`'s request, if an assertion did.
 fn failed_check(err: &anyhow::Error) -> Option<&str> {
     err.downcast_ref::<CheckFailed>().map(|c| c.0.as_str())
+}
+
+/// The constraint in the error text of a failed named `CHECK`; both backends report it so.
+fn check_name(msg: &str) -> Option<&str> {
+    msg.strip_prefix("CHECK constraint failed: ")
 }
 
 /// Statements that abort their request with the constraint `name` unless `cond` is true. `cond`
@@ -335,14 +368,332 @@ impl Sqlite {
         .await
         .map_err(|e| {
             let check = match e.downcast_ref::<rusqlite::Error>() {
-                Some(rusqlite::Error::SqliteFailure(_, Some(msg))) => {
-                    msg.strip_prefix("CHECK constraint failed: ").map(str::to_owned)
-                }
+                Some(rusqlite::Error::SqliteFailure(_, Some(msg))) => check_name(msg).map(str::to_owned),
                 _ => None,
             };
             check.map_or(e, |name| anyhow!(CheckFailed(name)))
         })
     }
+}
+
+/// The rqlite backend: the HTTP API of one `rqlited`, which hands every request to the Raft
+/// leader.
+///
+/// Reads use `level=weak`: the leader answers from its own copy once it has checked that it
+/// still leads, so a read can miss a write only while the leadership moves. That is enough:
+/// Seiji decides inside writes (named assertions in the write's transaction), never on a read.
+struct Rqlite {
+    http: reqwest::Client,
+    /// The base URL, without a trailing `/`.
+    url: String,
+}
+
+/// Which failed requests [`Rqlite::post`] sends again, for up to [`RQLITE_RETRY_FOR`].
+#[derive(Clone, Copy, PartialEq)]
+enum Retry {
+    /// Reads: after any connection error and any `503` (no leader yet, node not ready).
+    Read,
+    /// Writes: only when rqlite provably did not run the request, so that no write applies
+    /// twice. That is when the connection was never made, or when the node answered `503`
+    /// `leader not found`, which it does before it hands the request to Raft.
+    Write,
+}
+
+/// Long enough for a Raft election.
+const RQLITE_RETRY_FOR: Duration = Duration::from_secs(5);
+
+#[derive(serde::Deserialize)]
+struct RqliteAnswer {
+    #[serde(default)]
+    results: Vec<RqliteResult>,
+    error: Option<String>,
+}
+
+/// One statement's result, in rqlite's default (non-associative) form.
+#[derive(serde::Deserialize)]
+struct RqliteResult {
+    /// Present when the statement yields rows: a query, or a write with `RETURNING`.
+    columns: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    types: Vec<String>,
+    #[serde(default)]
+    values: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    rows_affected: u64,
+    #[serde(default)]
+    last_insert_id: i64,
+    error: Option<String>,
+}
+
+impl RqliteResult {
+    /// The statement's error as the SQLite backend reports it: a failed named `CHECK` becomes a
+    /// [`CheckFailed`], any other error keeps SQLite's text.
+    fn check(&mut self) -> Result<()> {
+        match self.error.take() {
+            None => Ok(()),
+            Some(msg) => Err(match check_name(&msg) {
+                Some(name) => anyhow!(CheckFailed(name.to_owned())),
+                None => anyhow!(msg),
+            }),
+        }
+    }
+
+    fn rows(self) -> Result<Rows> {
+        let real: Vec<bool> = self.types.iter().map(|t| real_affinity(t)).collect();
+        let rows = self
+            .values
+            .into_iter()
+            .map(|row| row.into_iter().enumerate().map(|(i, v)| from_json(v, real.get(i) == Some(&true))).collect())
+            .collect::<Result<_>>()?;
+        Ok(Rows { rows })
+    }
+}
+
+/// Whether SQLite gives a column of declared type `decl` REAL affinity. Such a column holds a
+/// whole number as a REAL, which JSON writes like an INTEGER.
+fn real_affinity(decl: &str) -> bool {
+    let decl = decl.to_ascii_uppercase();
+    let has = |s: &str| decl.contains(s);
+    !["INT", "CHAR", "CLOB", "TEXT", "BLOB"].into_iter().any(has) && ["REAL", "FLOA", "DOUB"].into_iter().any(has)
+}
+
+/// One value of an rqlite answer (asked with `blob_array`, so a BLOB is an array of bytes).
+fn from_json(v: serde_json::Value, real: bool) -> Result<Value> {
+    use serde_json::Value as Json;
+    Ok(match v {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Integer(b.into()),
+        Json::Number(n) => match n.as_i64() {
+            Some(i) if !real => Value::Integer(i),
+            _ => Value::Real(n.as_f64().context("rqlite returned a number out of range")?),
+        },
+        Json::String(s) => Value::Text(s),
+        Json::Array(bytes) => Value::Blob(
+            bytes
+                .iter()
+                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                .collect::<Option<_>>()
+                .context("rqlite returned a blob that is not bytes")?,
+        ),
+        Json::Object(_) => bail!("rqlite returned an object as a value"),
+    })
+}
+
+impl Rqlite {
+    fn connect(cfg: &config::Store) -> Result<Self> {
+        let url = cfg.url.as_deref().context("store.url is required when store.kind is \"rqlite\"")?;
+        let read = |p: &Path| std::fs::read(p).with_context(|| format!("reading {}", p.display()));
+        let mut http =
+            reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).timeout(Duration::from_secs(30));
+        if let Some(ca) = &cfg.ca_file {
+            let certs = reqwest::Certificate::from_pem_bundle(&read(ca)?)
+                .with_context(|| format!("loading the CA certificates in {}", ca.display()))?;
+            http = http.tls_certs_only(certs);
+        }
+        if let (Some(cert), Some(key)) = (&cfg.cert_file, &cfg.key_file) {
+            let mut pem = read(cert)?;
+            pem.push(b'\n');
+            pem.extend(read(key)?);
+            let identity = reqwest::Identity::from_pem(&pem).context("loading store.certFile and store.keyFile")?;
+            http = http.identity(identity);
+        }
+        Ok(Self {
+            http: http.build().context("building the rqlite client")?,
+            url: url.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    async fn query(&self, stmt: Stmt) -> Result<Rows> {
+        let body = serde_json::to_vec(&[&stmt])?;
+        let mut results = self.post("/db/query?level=weak&blob_array", "application/json", body, Retry::Read).await?;
+        let mut result = results.pop().filter(|_| results.is_empty()).context("rqlite returned no single result")?;
+        result.check()?;
+        result.rows()
+    }
+
+    /// Runs `stmts` in order and returns the first statement error. With `transaction` they are
+    /// one Raft entry: all apply or none. Without it, rqlite still runs the statements after a
+    /// failed one, so the store sends one statement per request without a transaction.
+    async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
+        let path = if transaction { "/db/execute?transaction&blob_array" } else { "/db/execute?blob_array" };
+        let results = self.post(path, "application/json", serde_json::to_vec(&stmts)?, Retry::Write).await?;
+        let mut out = Vec::with_capacity(stmts.len());
+        for mut result in results {
+            result.check()?;
+            let (returns, rows_affected, last_insert_id) =
+                (result.columns.is_some(), result.rows_affected, result.last_insert_id);
+            let returning = result.rows()?;
+            // rqlite leaves `rows_affected` out of a `RETURNING` result; there is one row per
+            // changed row.
+            let rows_affected = if returns { returning.rows.len() as u64 } else { rows_affected };
+            out.push(Exec { rows_affected, last_insert_id, returning });
+        }
+        if out.len() != stmts.len() {
+            bail!("rqlite returned {} results for {} statements", out.len(), stmts.len());
+        }
+        Ok(out)
+    }
+
+    /// Replaces rqlite's whole database with the SQLite database file `image` (`/db/load`).
+    async fn load(&self, image: Vec<u8>) -> Result<()> {
+        for mut result in self.post("/db/load", "application/octet-stream", image, Retry::Write).await? {
+            result.check()?;
+        }
+        Ok(())
+    }
+
+    /// Sends `body` to `path`, again after a failure that `retry` allows, and returns the
+    /// statements' results.
+    async fn post(
+        &self,
+        path: &str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        retry: Retry,
+    ) -> Result<Vec<RqliteResult>> {
+        let body = bytes::Bytes::from(body);
+        let url = format!("{}{path}", self.url);
+        let deadline = Instant::now() + RQLITE_RETRY_FOR;
+        let mut pause = Duration::from_millis(50);
+        loop {
+            let sent =
+                self.http.post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
+            let err = match sent.await {
+                Ok(res) if res.status().is_success() => {
+                    let answer: RqliteAnswer = serde_json::from_slice(&res.bytes().await?)
+                        .with_context(|| format!("reading rqlite's answer from {url}"))?;
+                    if let Some(e) = answer.error {
+                        bail!("rqlite: {e}");
+                    }
+                    return Ok(answer.results);
+                }
+                Ok(res) => {
+                    let status = res.status();
+                    let text = res.text().await.unwrap_or_default();
+                    let unavailable = status == reqwest::StatusCode::SERVICE_UNAVAILABLE;
+                    let again = unavailable && (retry == Retry::Read || text.contains("leader not found"));
+                    let err = anyhow!("rqlite at {} answered {status}: {}", self.url, text.trim());
+                    if !again {
+                        return Err(err);
+                    }
+                    err
+                }
+                Err(e) => {
+                    let again = retry == Retry::Read || e.is_connect();
+                    let err = anyhow!(e).context(format!("reaching rqlite at {}", self.url));
+                    if !again {
+                        return Err(err);
+                    }
+                    err
+                }
+            };
+            if Instant::now() + pause > deadline {
+                return Err(err);
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(500));
+        }
+    }
+
+    /// The rqlite cluster's nodes as rqlite's `/nodes` reports them, non-voters included.
+    async fn nodes(&self) -> Result<Vec<RaftNode>> {
+        #[derive(serde::Deserialize)]
+        struct Nodes {
+            nodes: Vec<RaftNode>,
+        }
+        let url = format!("{}/nodes?nonvoters&ver=2", self.url);
+        let answer = self.http.get(&url).send().await.and_then(|r| r.error_for_status());
+        let answer = answer.with_context(|| format!("asking rqlite at {} for its nodes", self.url))?;
+        Ok(answer.json::<Nodes>().await.context("reading rqlite's nodes")?.nodes)
+    }
+}
+
+/// One node of the rqlite cluster: its Raft id and address, and what the asked node knows of it.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RaftNode {
+    pub id: String,
+    /// The Raft address.
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub voter: bool,
+    #[serde(default)]
+    pub reachable: bool,
+    #[serde(default)]
+    pub leader: bool,
+}
+
+/// Where the statements run.
+enum Backend {
+    Sqlite(Sqlite),
+    Rqlite(Rqlite),
+}
+
+impl Backend {
+    async fn query(&self, stmt: Stmt) -> Result<Rows> {
+        match self {
+            Backend::Sqlite(db) => db.query(stmt).await,
+            Backend::Rqlite(db) => db.query(stmt).await,
+        }
+    }
+
+    async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
+        match self {
+            Backend::Sqlite(db) => db.execute(stmts, transaction).await,
+            Backend::Rqlite(db) => db.execute(stmts, transaction).await,
+        }
+    }
+}
+
+/// Refuses an rqlite that runs without foreign keys, which the SQLite backend always enforces.
+async fn require_foreign_keys(db: &Rqlite) -> Result<()> {
+    let rows = db.query(Stmt::new("PRAGMA foreign_keys", vec![])).await;
+    let on = first(rows.with_context(|| format!("opening rqlite at {}", db.url))?, |r| i64_at(r, 0))?;
+    if on != Some(1) {
+        bail!("rqlite at {} runs without foreign keys; start rqlited with -fk", db.url);
+    }
+    Ok(())
+}
+
+/// A consistent copy of the SQLite database `file`, with what its WAL holds, as one file.
+fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
+    let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", file.display()))?;
+    let seiji: bool = conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')", [], |r| {
+            r.get(0)
+        })
+        .with_context(|| format!("reading {}", file.display()))?;
+    if !seiji {
+        bail!("{} is not a Seiji database: it has no users table", file.display());
+    }
+    let copy = std::env::temp_dir().join(format!("seiji-import-{}.db", uuid::Uuid::new_v4().simple()));
+    let image = conn
+        .execute("VACUUM INTO ?1", [copy.to_str().context("the temporary directory is not UTF-8")?])
+        .with_context(|| format!("copying {}", file.display()))
+        .and_then(|_| std::fs::read(&copy).with_context(|| format!("reading {}", copy.display())));
+    let _ = std::fs::remove_file(&copy);
+    image
+}
+
+/// `seiji cluster import`: loads the SQLite database `file` into the empty rqlite that `cfg`
+/// names, then brings its schema up to date. Refuses when rqlite holds any table or index.
+pub async fn import_sqlite(file: &Path, cfg: &config::Store) -> Result<Store> {
+    let image = sqlite_image(file)?;
+    let db = Rqlite::connect(cfg)?;
+    require_foreign_keys(&db).await?;
+    let rows = db.query(Stmt::new("SELECT COUNT(*) FROM sqlite_master", vec![])).await?;
+    let objects = first(rows, |r| i64_at(r, 0))?.unwrap_or(0);
+    if objects > 0 {
+        bail!(
+            "rqlite at {} is not empty: it holds {objects} tables and indexes; import only into an empty rqlite",
+            db.url
+        );
+    }
+    db.load(image).await.with_context(|| format!("loading {} into rqlite at {}", file.display(), db.url))?;
+    let store = Store { db: Backend::Rqlite(db) };
+    store.migrate().await?;
+    Ok(store)
 }
 
 /// The tables of the first release. Later changes are [`MIGRATIONS`].
@@ -552,15 +903,32 @@ const USAGE_SQL: &str = "SELECT COALESCE(SUM(MAX(0, MIN(COALESCE(ended_at, ?3), 
      FROM leases WHERE user_id = ?4 AND billable = 1 AND started_at < ?2 AND COALESCE(ended_at, ?3) > ?1";
 
 impl Store {
-    pub async fn open(path: &Path) -> Result<Self> {
+    /// Opens the store that `config.store` names: the SQLite file in `dataDir`, or rqlite.
+    pub async fn open(config: &Config) -> Result<Self> {
+        match config.store.kind {
+            StoreKind::Sqlite => Self::open_sqlite(&config.db_path()).await,
+            StoreKind::Rqlite => Self::open_rqlite(&config.store).await,
+        }
+    }
+
+    pub async fn open_sqlite(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let store = Self { db: Sqlite { conn: Arc::new(Mutex::new(conn)) } };
+        let store = Self { db: Backend::Sqlite(Sqlite { conn: Arc::new(Mutex::new(conn)) }) };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Opens rqlite at `cfg.url`. Its `rqlited` must run with `-fk`.
+    pub async fn open_rqlite(cfg: &config::Store) -> Result<Self> {
+        let db = Rqlite::connect(cfg)?;
+        require_foreign_keys(&db).await?;
+        let store = Self { db: Backend::Rqlite(db) };
         store.migrate().await?;
         Ok(store)
     }
@@ -970,6 +1338,14 @@ impl Store {
         first(rows, |r| i64_at(r, 0))?.context("schema_version missing")
     }
 
+    /// The rqlite cluster's nodes, leader and voters; `None` on the SQLite file.
+    pub async fn raft_nodes(&self) -> Result<Option<Vec<RaftNode>>> {
+        match &self.db {
+            Backend::Sqlite(_) => Ok(None),
+            Backend::Rqlite(db) => db.nodes().await.map(Some),
+        }
+    }
+
     // ---- model catalog ----
 
     pub async fn models(&self) -> Result<Vec<CatalogModel>> {
@@ -990,11 +1366,18 @@ impl Store {
         }
     }
 
-    /// Adds `model` to the catalog or replaces the model of that name.
-    pub async fn set_model(&self, model: &CatalogModel) -> Result<()> {
-        let mut stmt = insert_model(model);
-        stmt.sql.push_str(" ON CONFLICT (name) DO UPDATE SET platform = excluded.platform, spec = excluded.spec");
-        self.db.execute(vec![stmt], false).await?;
+    /// Adds `models` to the catalog, replacing the models of those names, in one request. The
+    /// catalog's other models stay.
+    pub async fn set_models(&self, models: &[CatalogModel]) -> Result<()> {
+        if models.is_empty() {
+            return Ok(());
+        }
+        let upsert = |m: &CatalogModel| {
+            let mut stmt = insert_model(m);
+            stmt.sql.push_str(" ON CONFLICT (name) DO UPDATE SET platform = excluded.platform, spec = excluded.spec");
+            stmt
+        };
+        self.db.execute(models.iter().map(upsert).collect(), true).await.context("writing the model catalog")?;
         Ok(())
     }
 

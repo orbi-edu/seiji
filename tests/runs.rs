@@ -206,10 +206,7 @@ async fn evidence_quota_refuses_new_runs_and_retention_frees_it() {
     let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let dir = seiji::evidence::run_dir(&env.pool.config, user.id, first["run_id"].as_str().unwrap());
     assert!(dir.exists());
-    {
-        let conn = rusqlite::Connection::open(env.pool.config.db_path()).unwrap();
-        conn.execute("UPDATE runs SET ended_at = ?1", [seiji::store::now() - 3601]).unwrap();
-    }
+    env.db.exec("UPDATE runs SET ended_at = ?1", json!([seiji::store::now() - 3601])).await;
     env.pool.reap().await.unwrap();
     assert!(!dir.exists());
     assert!(is_err(&call(&c, "get_run", json!({"run_id": first["run_id"]})).await));
