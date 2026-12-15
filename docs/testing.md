@@ -53,10 +53,10 @@ You need Rust 1.89 or later on macOS or Linux. On Linux Seiji builds the Android
    cargo fmt --check
    ```
 
-7. Run the rqlite pass: the store, end-to-end, admin, runs, cluster and node API tests with the store on rqlite. Each test starts its own `rqlited` (with `-fk`, on free ports, in a temp dir) and stops it at the end. It fails, instead of skipping, when `rqlited` is not on `PATH`:
+7. Run the rqlite pass: the store, end-to-end, admin, admin API, runs, cluster and node API tests with the store on rqlite. Each test starts its own `rqlited` (with `-fk`, on free ports, in a temp dir) and stops it at the end. It fails, instead of skipping, when `rqlited` is not on `PATH`:
 
    ```sh
-   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test runs --test cluster --test node_api
+   SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api
    ```
 
 CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` and on `ubuntu-latest`. Both run `cargo fmt --check`, `cargo clippy --all-targets --locked` and `cargo test --locked`. The Linux job installs `rqlited` 10.10.2 first (pinned, with its SHA-256 checked), so its `cargo test` runs the rqlite tests of `tests/store.rs` too, and then it runs the rqlite pass. Then it runs `sudo scripts/ci-linux-root.sh target/debug/seiji`, the root test of the Linux root helpers: it installs the binary and the sudoers rule, creates the daemon account and a tenant with `seiji tenant provision`, runs `/usr/bin/id`, `env` and `pwd` through `sudo -u seiji sudo -n seiji exec-as`, and checks the uid, the groups, the pidfile, the environment and the working directory. It checks that `kill-as` stops the tenant's process and cannot reach another tenant's, and that unknown, outside, system and admin accounts (`sudo`, `adm`, `wheel`, root group) are refused. It changes the machine, so run it only on a throwaway one, such as a container.
@@ -69,6 +69,7 @@ CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` 
 | `tests/common/db.rs` | The store a test runs on (`TestDb`: the SQLite file or a throwaway `rqlited`), `SEIJI_TEST_STORE`, and `Rqlited`, which starts one node, a joining node, a node with mutual TLS or one without foreign keys. `Rqlited::front` puts a fake follower in front of a node: it passes requests on, and answers the ones a `Fault` names with rqlite's forwarding error (`200` with a top-level `error`), after or instead of passing them on |
 | `tests/e2e.rs` | Leases, budgets, uploads, the reaper and `run_flow`. Real HTTP server, real MCP client, real store (SQLite, or rqlite in the rqlite pass) and real `Pool` |
 | `tests/admin.rs` | Admin authorization (401/403), admin listing, admin PUT limits, `/v1/me` `is_admin`, unlimited budget admission and metering, zero-vs-unlimited, concurrency/capacity/time enforcement with unlimited budgets, CLI partial update preservation, and the schema migration |
+| `tests/admin_api.rs` | The admin API of the CLI (users, usage, nodes, models): each route for an admin, `403` for a non-admin, the token shown once, and the real `seiji … --remote` against the in-process server |
 | `tests/runs.rs` | Recorded runs (`run_actions`, `run_xctest`), evidence files and hashes, the HTTP downloads, the evidence quota and retention, and the native device tools |
 | `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock, on SQLite and on rqlite: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations. The `store` config section. On rqlite only: a three-node cluster that loses voters, mutual TLS, and `seiji cluster import` |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, placement (labels, free slots, the next node), routing of lease tools, viewer links, screenshots and the forward redirect to the home node, the owner check across nodes, a release during a remote boot: several nodes in one process on one store, the `seiji cluster` CLI, and the `cluster` config checks |
@@ -76,6 +77,7 @@ CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` 
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
 | `tests/release.rs` | `seiji release verify` and `seiji::release::verify` against a manifest signed with the `minisign` CLI, and `seiji release schema` |
+| `tests/updater.rs` | The root updater, `seiji::updater::run`, against a release server in the test: manifests and tarballs signed with keys the test makes, a daemon's question socket, a fake service manager; the config checks and the CLI's root check |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
 | `src/actions.rs` | Unit tests of selectors, `render_tree` and action validation |
 | `src/ios.rs` | Unit tests of the AXe command builders, the AXe error parser and the log predicate |
@@ -126,6 +128,19 @@ Each test starts its own server on `127.0.0.1` and a free port. Tests that need 
 | `large_finite_budget_admits_without_overflow` | A user with `monthly_minutes: i64::MAX` acquires a device without i64 overflow in the budget comparison |
 | `config_refuses_a_zero_build_limit` | `Config::parse` accepts `defaultQuota.maxBuilds: 3` and refuses `0` with `defaultQuota: monthlyMinutes must be >= 0 and the other limits >= 1` |
 | `config_accepts_os_user_isolation_on_every_platform` | `Config::parse` accepts `isolation.mode: "os_user"` on macOS and Linux |
+
+### `tests/admin_api.rs`
+
+Each test starts its own server with `adminUsers: ["alice"]` and the users `alice` and `bob`.
+
+| Test | What it checks |
+|---|---|
+| `a_non_admin_gets_403_from_every_admin_route_and_changes_nothing` | Bob gets `403` `admin access required` from every new admin route, and a wrong token `401`. No user is added, no quota or model changes, and Bob's token still works |
+| `an_admin_adds_a_user_whose_token_is_shown_once` | `POST /v1/admin/users` answers the new token, which then works on `/v1/me`. The list carries the quota given and the defaults, `seats`, and never the token. A full house gets `409`; a bad name, a bad quota and an unknown field `400` |
+| `an_admin_removes_a_user_that_holds_no_device` | `DELETE` refuses with `409` while the user holds a lease, removes the user after the release (the token then gets `401`), and answers `404` for a removed user |
+| `an_admin_disables_enables_rotates_and_sets_a_quota` | Disable makes the token `401`, enable undoes it. A rotated token works and the old one does not. `PUT …/quota` changes only the fields given, `max_builds: null` follows the default, an invalid quota and an unknown field get `400`, and an unknown user `404` on every user route |
+| `an_admin_reads_usage_and_manages_nodes_and_models` | Usage for the current month and `?month=2026-01`, `400` for a bad month. The node `local` with its capacity and models; drain and undrain with the CLI's messages, `404` for an unknown node. The catalog list, set (an Android model), `400` for a wrong spec, remove, and `404` for a removed model |
+| `the_remote_cli_manages_users_nodes_and_models` | The real `seiji … --remote` with `SEIJI_URL` and `SEIJI_TOKEN`: `user add` prints the token once and it works; `user list` shows the user and not its token; `user set`, `usage --month`, `user remove`; `cluster drain`, `nodes`, `undrain`; `cluster models set`, list and `remove`. `cluster status --remote` is refused, a non-admin gets `admin access required` and a wrong token `the server refused the token` |
 
 ### `tests/store.rs`
 
@@ -256,6 +271,25 @@ Each test acquires an iOS device for a new user. A local echo server on `127.0.0
 | `the_cli_refuses_a_changed_manifest_and_an_older_release` | The real CLI exits non-zero with the reason for a changed manifest and for `--current 1.0.0` |
 | `the_cli_prints_the_schema_range` | `seiji release schema` prints the build's `expands_to` (`store::SCHEMA_VERSION`) and `requires_at_least` |
 
+### `tests/updater.rs`
+
+A release server (axum, in the test) serves `release-manifest.json`, its `.minisig` and the tarballs of release `1.1.0` (or another version) for the build's target. The test signs them with an ed25519 key made from a fixed seed, in minisign's prehashed format (BLAKE2b-512, `aws-lc-rs` and `blake2` as dev-dependencies). The host runs `1.0.0`: `seiji` and `seiji-sim` are shell scripts in a temporary `bin/` that print their version, and the daemon is `setup`'s, listening on its question socket. `FakeHost` counts restarts and answers the tool versions of the host requirements. The config value is built with `serde_json::from_value`, since `UpdaterConfig::parse` refuses the test server's plain HTTP.
+
+| Test | What it checks |
+|---|---|
+| `an_approved_newer_release_installs_atomically_and_runs` | `installed 1.1.0`: the new `seiji --version` prints the manifest's commit, `seiji-sim` is the new one, a file handle opened before still reads the old binary (a rename, no write), no `seiji.new` is left, `1.0.0` and `1.1.0` are kept, one restart; the next run is `up to date` |
+| `keeps_the_newest_versions` | With `keepVersions` 2, after two updates only `1.1.0` and `1.2.0` stay |
+| `refuses_an_unsigned_release`, `refuses_a_release_signed_with_another_key`, `refuses_a_changed_manifest` | No `.minisig`, a signature by another key, a manifest changed after signing: an error, and the binaries, the install directory and the restart count stay as they were |
+| `refuses_an_older_release_unless_downgrades_are_allowed` | `0.9.0` on `1.0.0` is refused; with `allowDowngrade` it installs |
+| `refuses_a_download_with_the_wrong_checksum`, `refuses_a_download_of_the_wrong_size` | A tarball with one changed byte, or one byte more: an error and nothing installed; after the checksum error only the lock file is left in the install directory |
+| `a_release_that_fails_its_health_check_is_rolled_back` | `healthUrl` answers 404: the old binaries are back, `1.1.0` is gone, two restarts; the next run skips the release (`failed on this host before`) |
+| `a_daemon_with_an_active_lease_defers_the_update` | The question socket answers `{"active_leases":1,"draining":false,"may_restart":false}`, the run is deferred and changes nothing; after the release it installs |
+| `no_answer_from_the_daemon_defers_the_update`, `outside_the_window_defers_the_update` | A missing socket, and an hour outside `windowHours`, defer |
+| `a_release_for_another_channel_or_host_is_skipped` | A canary release on a stable host, and `xcode >=27.2` on Xcode 26.0, are skipped; a requirement the host does not check (`rqlite`) does not stop the update |
+| `the_config_must_be_owned_by_root_and_writable_only_by_it` | `check_trusted` refuses modes `664`, `646`, `775` and an owner other than root; `load` refuses a file the test's account owns |
+| `the_config_is_validated` | The defaults; `http://` `manifestUrl`, a non-loopback `healthUrl`, `keepVersions` 1, hour 24, a relative `restartCommand` or `bin`, and an unknown key are refused |
+| `the_cli_runs_only_as_root` | `seiji updater` without root exits 1 with `seiji updater runs as root` |
+
 ### `tests/tern.rs`
 
 The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. The plugin runs the real `seiji` CLI (`SEIJI_BIN`), with `SEIJI_URL` and `SEIJI_TOKEN` in place of the keychain, against a Seiji server with `FakeDevices`. The test drives Tern through its control socket (`tern ctl`). It skips when `tern` is not on `PATH`.
@@ -299,6 +333,7 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/ca.rs` | `node_certificates_name_the_node_and_its_hosts` | A node certificate's chain is the node's certificate then the enrollment CA's. `peer_identity` reads the node id and the serial `sign_node` returned. The names are the node id, an IPv4 address, a DNS name and `::1` (from `[::1]`); not a CA; server and client authentication; 30 days; a 16-byte serial that differs at the next signing. A bad node id is refused |
 | `src/node_api.rs` | `a_peer_in_the_same_site_is_dialed_on_the_lan_first_and_one_elsewhere_last` | `dial_order` keeps a node's order without `site` labels; for a node of the same site it puts private IPs, `.lan` names and `fd7a::` first, for one of another site last, each group in the node's order |
 | `src/forward.rs` | `a_redirect_keeps_the_tunnel_on_tls` | A redirect to `https` becomes `wss`, to `http` becomes `ws` from a `ws` tunnel; from `wss` to `http`, or to a relative path, is refused |
+| `src/updater.rs` | `reads_tool_versions`, `compares_host_requirements` | The version in `sw_vers`, `xcodebuild -version` and `axe --version` output; `>=X.Y` requirements compare numerically (`2.0.10` meets `>=2.0.4`), and another form is an error |
 
 The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with `env.db.exec`, a direct `UPDATE` on the store's database (the SQLite file or rqlite), then call `Pool::reap()` once. The exceptions are the drain test of `tests/cluster.rs`, which waits 2.2 s for two heartbeats of 1 s, and the revocation in `tests/node_api.rs`, which waits for the next deny list read (200 ms).
 
@@ -403,6 +438,7 @@ The tests must be fast and deterministic, and they must run on any Mac. A real d
 | `XCTEST_SCRIPT`: `xcodebuild test-without-building`, `xcresulttool`, and the exact JSON shape of `xcresulttool get test-results tests` (the parser is tolerant, and the unit test uses a hand-written shape) | The smoke test |
 | `CRASHES_SCRIPT` and real `.ips` files | The smoke test, with an app that crashes |
 | The root helpers (`exec-as`, `exec-drop`, `kill-as`), `tenant provision`, `os_user` isolation, `copy_out` across accounts | On Linux, `scripts/ci-linux-root.sh` in CI (helpers and provisioning, not `copy_out`). On macOS and for device work, `seiji doctor` with a tenant account |
+| `seiji updater` as root: root-owned files, `/usr/bin/tar` as root, `launchctl kickstart` and `systemctl restart`, the host probes as `nobody`, a real release from GitHub | Not verified yet. `tests/updater.rs` runs the same code as the test's account |
 | The real Maestro CLI, its driver ports and `maestro_steps` on real `commands-*.json` files | The smoke test |
 | `release_all` (`server_shutdown`) and the lease part of `Pool::recover` (`server_restart`). The run part is tested | The smoke test (restart step) |
 | A release or the reaper during a run (`cancelled`), `evidence.maxRunSeconds`, `evidence.maxRunBytes` and `dropped`, the `app.log` cut, a failure while recording the evidence (`run <run id> failed while recording its evidence: …`), a tenant file that would replace one already in the evidence, `xctest.enabled: false` | Not tested yet |

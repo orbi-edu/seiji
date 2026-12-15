@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod admin;
 pub mod ca;
 pub mod client;
 pub mod cluster;
@@ -21,6 +22,7 @@ pub mod runs;
 pub mod simprefs;
 pub mod store;
 pub mod tenant;
+pub mod updater;
 pub mod viewer;
 
 pub(crate) const USER_AGENT: &str = concat!("seiji/", env!("CARGO_PKG_VERSION"));

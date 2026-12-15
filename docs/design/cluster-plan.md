@@ -62,7 +62,7 @@
 | C8 | not started | | |
 | C9 | not started | | |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
-| C11 | not started | | |
+| C11 | done | #58 | `/v1/admin/…` for users (add, remove, quota, disable/enable, token), usage, nodes (list, drain, undrain), models; `--remote` on `seiji user`, `usage`, `cluster nodes\|drain\|undrain\|models`. Join-token endpoints come with C6, rollouts with the updater steps. See [C11 notes](#c11-admin-api-and-a-remote-cli) |
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
 | K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
@@ -70,7 +70,7 @@
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
-| R3 | not started | | |
+| R3 | done | #57 | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
 | R4 | not started | | |
 | I1–I5 | not started | | each needs approval before it runs |
 
@@ -570,6 +570,25 @@ Behaviour does not change.
   `seiji cluster …` and `seiji user …` with `--url` and an admin token from the keychain.
 - **Tests:** each command works against an in-process control node; a non-admin token gets `403`.
 - **Done:** the suite passes, plus the new tests; [cli.md](../cli.md).
+- **Notes:**
+  - One implementation: `src/admin.rs` holds each operation (checks, store calls, messages) and
+    the listings (`Users`, `Usage`, `Nodes`, `Models`, serde both ways). `src/http.rs` serves them
+    through `admin_op` (the `adminUsers` check first, then `AdminError` → `400`/`404`/`409`/`500`);
+    `src/main.rs` prints from the same types whether it read the store (`Target::Local`) or the
+    API (`Target::Remote`). A new admin command adds a function to `admin.rs`, a route, and both
+    arms in `main.rs`.
+  - The UX is `--remote` (global flag), not `--url`: the server and token are those of
+    `seiji login`, through `client::AdminApi` (the same credential as `seiji token print`, so
+    `SEIJI_URL` with `SEIJI_TOKEN` works in tests and CI). `--remote` reads no config.
+    `seiji cluster status`, `import` and `ca init` refuse it; a new local-only `cluster` subcommand
+    is refused the same way by the wildcard arm of `cluster_cmd`.
+  - User routes take the user's name (`/v1/admin/users/{name}/…`); the older
+    `PUT /v1/admin/users/{id}/limits` (Tern's admin panel) keeps the id. `GET /v1/admin/users`
+    gained `os_user` per user and `seats`.
+  - A refused store write is classified by reading the store again (no user → `404`; seats full,
+    name taken, devices held → `409`); the store methods are unchanged. Token answers carry
+    `Cache-Control: no-store`.
+  - Not in this step: join tokens and enrollment (C6), rollouts (the updater steps).
 
 ## Linux
 
@@ -758,12 +777,55 @@ Behaviour does not change.
 
 ### R3. Root updater
 
-- **Build:** `seiji updater` as root (launchd, systemd): its root-owned config, the loopback
-  question to the daemon, download, verify, atomic install, version check, rollback, the window.
-  The [security.md](../security.md) review.
+- **Build:** `seiji updater` as root (launchd, systemd): its root-owned config, the question to
+  the daemon on a unix socket, download, verify, atomic install, version check, rollback, the
+  window. The [security.md](../security.md) review.
 - **Tests:** against a local release server in a test: an approved release installs; an unsigned,
   older or wrong-checksum one is refused; a daemon that fails its health check is rolled back.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - `src/updater.rs`. Root side: `UpdaterConfig` (`updater.json`, `deny_unknown_fields`;
+    `parse` validates, `load(path)` also refuses a file or directory that root does not own or
+    that its group or others may write, via `check_trusted(path, uid, mode, owner)`),
+    `run(&config, &current, &reqwest::Client, &dyn Host) -> Result<Outcome>` with
+    `Outcome::{Current, Deferred, Skipped, Installed}`, the `Host` trait (`restart`,
+    `tool_version`) and `System`, its real side (`restartCommand`; `sw_vers`, `xcodebuild`, `axe`
+    run as `nobody`). `release_client()` is HTTPS only. `main` is the CLI: root check, `load`,
+    `run`, one log line per decision on stderr, exit 1 on an error. `current` is the running
+    binary's `CARGO_PKG_VERSION`; `TARGET` comes from `build.rs` (`SEIJI_TARGET`).
+  - Order of a run: manifest and `.minisig` (`<manifestUrl>.minisig`), `release::verify` with
+    `Some(current)` unless `allowDowngrade`, channel (`stable` takes stable; `canary` takes both),
+    same version, `updates_from`, the lock (`<installDir>/.lock`, `flock`), a failed marker
+    (`<installDir>/failed/<version>`, mode 600: only root reads it), host requirements (an
+    unknown key is not checked), `windowHours`, the daemon's answer, the downloads into
+    `<installDir>/.staging-<version>`, the daemon's answer again, the running version kept in
+    `<installDir>/<current>/`, the install (`<bin>.new`, rename), restart, health
+    (`seiji --version` of `bin` equals `seiji <version> (<commit 10>)`, and `healthUrl` answers
+    2xx, polled every second), rollback or prune.
+  - Daemon side: `updater::listen(pool, shutdown)`, called in `serve` after `cluster::start`,
+    binds the socket (mode 600) and writes one JSON line per connection, `Answer { active_leases,
+    draining, may_restart }`, from `updater::answer(&pool)`; the updater sends nothing.
+    `may_restart` is `active_leases == 0` on this node. The test harness (`start_node`) does not
+    start it; tests call `updater::listen`.
+  - **R4:** put the turn logic into `updater::answer` (`may_restart` only when the node holds the
+    turn and has drained); `draining` already reads `nodes.state`. The updater ignores unknown
+    answer fields, so a `version` field can be added; if the turn is for one version, make the
+    updater defer unless it equals the verified manifest's version (timing only, never what).
+    Today a lease admitted between the second answer and the restart ends with `server_shutdown`;
+    draining before answering yes closes that gap. The updater cannot see whether the restarted
+    daemon runs the new commit (`/healthz` says only `ok`): an answer field with the daemon's
+    commit would let it check. A rollback exits 1 and leaves the daemon on the old version with
+    nothing that tells the cluster: R4 pauses the row when the node is back on the old commit
+    after its turn (or the updater writes the marker readable). The services run every 15
+    minutes (`StartInterval` 900, `seiji-updater.timer`); the design's 30 s question needs a
+    shorter interval or a loop that asks the socket before fetching the manifest.
+  - `tests/updater.rs`: `World` (`setup` with the socket, a release server of `Files`, a `Key`
+    that signs in minisign's prehashed format with `aws-lc-rs` and `blake2`, dev-dependencies
+    only), `FakeHost`. R4's fake updaters can reuse `Key` and `publish`.
+  - Not verified on a real host: root-owned files, `/usr/bin/tar` and `chown` as root,
+    `launchctl kickstart -k`, `systemctl restart`, the probes as `nobody` (`xcodebuild -version`
+    with an empty environment), a real GitHub release with redirects. Run `sudo seiji updater`
+    on the Mac and the Linux host before turning the services on.
 
 ### R4. Cluster rollout
 

@@ -1,6 +1,6 @@
 # `seiji` (command line)
 
-`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, verifies a release manifest, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
+`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, verifies a release manifest, installs signed releases as root (`seiji updater`), and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
 
 ## Contents
 
@@ -10,6 +10,7 @@
 - [`seiji user`](#seiji-user)
 - [`seiji usage`](#seiji-usage)
 - [`seiji cluster`](#seiji-cluster)
+- [Remote mode](#remote-mode)
 - [`seiji tenant provision`](#seiji-tenant-provision)
 - [`seiji doctor`](#seiji-doctor)
 - [`seiji cluster import`](#seiji-cluster-import)
@@ -19,13 +20,15 @@
 - [`seiji update`](#seiji-update)
 - [`seiji forward`](#seiji-forward)
 - [`seiji release`](#seiji-release)
+- [`seiji updater`](#seiji-updater)
 - [Exit codes and errors](#exit-codes-and-errors)
 - [Root helpers (internal)](#root-helpers-internal)
 
 ## Conventions
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
-- The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either.
+- The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either. `seiji updater` reads only its own [`updater.json`](configuration.md#the-updater-config); its `--config` names that file and has no `-c` and no `SEIJI_CONFIG`.
+- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -38,8 +41,9 @@
 | `seiji cluster import` | daemon account: `sudo -u seiji seiji cluster import …` | It reads the host's `seiji.db` and talks to rqlite with the daemon's TLS files. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
 | `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
+| `seiji updater` | root, started by launchd (`dev.seiji.updater`) or systemd (`seiji-updater.timer`); not in sudoers | It replaces `/usr/local/bin/seiji`, which only root may write. See [`seiji updater`](#seiji-updater). |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
-| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
+| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain` and `models` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
 | `seiji release …` | any account | It reads only the files you name. |
 
@@ -60,14 +64,14 @@ Runs the MCP server. In order, it:
 5. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago.
 6. Binds `listen.host:listen.port` and logs `seiji listening on http://<host>:<port>/mcp`.
 
-Routes: `/mcp` (Streamable HTTP MCP, bearer token), `POST /v1/apps` (build upload, bearer token), `DELETE /v1/apps/{app_id}` (deletes one of the token's own builds, bearer token), `GET /v1/runs/{run_id}/files/{*path}`, `GET /v1/runs/{run_id}/evidence.zip` and `GET /v1/runs/{run_id}/report.md` (run evidence, bearer token, only the token's own runs), `GET /v1/me`, `GET /v1/admin/users` and `PUT /v1/admin/users/{id}/limits` (admin endpoints, bearer token, admin users only), `POST /v1/leases/{lease_id}/viewer`, `GET /v1/leases/{lease_id}/screenshot.jpg` and the `seiji forward` WebSocket `GET /v1/leases/{lease_id}/forward` (bearer token, only the token's own leases), the viewer routes under `/view/` (viewer session cookie), and `GET /healthz` (no token, answers `ok`). [mcp.md](mcp.md) documents them.
+Routes: `/mcp` (Streamable HTTP MCP, bearer token), `POST /v1/apps` (build upload, bearer token), `DELETE /v1/apps/{app_id}` (deletes one of the token's own builds, bearer token), `GET /v1/runs/{run_id}/files/{*path}`, `GET /v1/runs/{run_id}/evidence.zip` and `GET /v1/runs/{run_id}/report.md` (run evidence, bearer token, only the token's own runs), `GET /v1/me`, the admin endpoints under `/v1/admin/` (bearer token, admin users only; the [remote mode](#remote-mode) calls them), `POST /v1/leases/{lease_id}/viewer`, `GET /v1/leases/{lease_id}/screenshot.jpg` and the `seiji forward` WebSocket `GET /v1/leases/{lease_id}/forward` (bearer token, only the token's own leases), the viewer routes under `/view/` (viewer session cookie), and `GET /healthz` (no token, answers `ok`). [mcp.md](mcp.md) documents them.
 
 On `SIGTERM` or `SIGINT` it stops the reaper and new MCP requests, logs `shutting down: releasing devices`, and releases every lease of this node at once with `server_shutdown`. Releasing cancels running runs, which end with the status `cancelled` and keep their evidence, so open requests end quickly; then it waits for them and exits 0. The launchd plist gives it 120 s (`ExitTimeOut`) for this. If launchd kills the process first, the next start ends the leases with `server_restart` and marks the runs `error`.
 
 ## `seiji user`
 
 ```sh
-seiji user [-c PATH] <add|list|set|disable|enable|rotate-token|remove> ...
+seiji user [-c PATH | --remote] <add|list|set|disable|enable|rotate-token|remove> ...
 ```
 
 | Command | What it does |
@@ -126,7 +130,7 @@ Output of the other commands:
 ## `seiji usage`
 
 ```sh
-seiji usage [-c PATH] [--month YYYY-MM]
+seiji usage [-c PATH | --remote] [--month YYYY-MM]
 ```
 
 Prints the device-minutes of every user for one UTC calendar month, the current month by default. Usage counts every billed lease that overlaps the month, clipped to the month; an active lease counts up to now. Leases that ended with `boot_failed` are not billed. `est. USD` needs `costPerDeviceHourUsd`; without it the column shows `-`. A bad month fails with `month must be YYYY-MM`.
@@ -148,7 +152,7 @@ The nodes and the model catalog, read from and written to the store that the con
 ### `seiji cluster nodes`
 
 ```sh
-seiji cluster nodes [-c PATH]
+seiji cluster nodes [-c PATH | --remote]
 ```
 
 One line per node that has written a heartbeat: its id, role, state, devices in use / capacity per platform (`-` when it runs none), the first 12 characters of its commit, the age of its last heartbeat by the database clock, and the catalog models it offers.
@@ -187,8 +191,8 @@ models          3: 2 ios, 1 android
 ### `seiji cluster drain` and `undrain`
 
 ```sh
-seiji cluster drain [-c PATH] <node>
-seiji cluster undrain [-c PATH] <node>
+seiji cluster drain [-c PATH | --remote] <node>
+seiji cluster undrain [-c PATH | --remote] <node>
 ```
 
 `drain` sets the node's state to `draining`: its admission refuses new leases with `this host (node "<node>") is draining and takes no new leases; try again later`, and its leases run to their end. The node's heartbeats keep the state. `undrain` sets it back to `active`. An unknown node fails with `no node "<node>"; see seiji cluster nodes`.
@@ -196,10 +200,10 @@ seiji cluster undrain [-c PATH] <node>
 ### `seiji cluster models`
 
 ```sh
-seiji cluster models [-c PATH]
-seiji cluster models set [-c PATH] <name> --platform ios --device-type <type> --runtime <runtime>
-seiji cluster models set [-c PATH] <name> --platform android --avd <avd>
-seiji cluster models remove [-c PATH] <name>
+seiji cluster models [-c PATH | --remote]
+seiji cluster models set [-c PATH | --remote] <name> --platform ios --device-type <type> --runtime <runtime>
+seiji cluster models set [-c PATH | --remote] <name> --platform android --avd <avd>
+seiji cluster models remove [-c PATH | --remote] <name>
 ```
 
 Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): name, platform, and the device type and runtime or the AVD. `set` adds a model or replaces the one of that name; an iOS model takes `--device-type` and `--runtime` (identifiers or names as `xcrun simctl list` prints them), an Android model takes `--avd`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `remove` deletes a model; leases of that model run to their end. Each node reads the catalog at its next heartbeat and offers the models its host runs. On a single host (no `cluster` section) the config's `ios.models` and `android.models` win at the next start of `seiji serve`: a model they list is written back as the config says, so edit the config for those, and use `set` and `remove` for the others.
@@ -232,6 +236,27 @@ Every node trusts /usr/local/etc/seiji/cluster-ca/root-ca.pem; the enrollment CA
 ```
 
 Node certificates come from the enrollment CA. `seiji cluster init` and `seiji node join` (a later step) make them: the node makes its key pair and a certificate request, and the control node signs it for 30 days.
+
+## Remote mode
+
+```sh
+seiji login --url https://seiji.example.com    # once, with an admin's token
+seiji user add carol --monthly-minutes 600 --remote
+seiji cluster drain mac-b --remote
+```
+
+With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain` and `models` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
+
+The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji user add` and `seiji user rotate-token` print the new token once; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
+
+| Message | Cause |
+|---|---|
+| ``You are not signed in. Run `seiji login --url <server>`.`` | No credential: run `seiji login` |
+| ``the server refused the token; run `seiji login --url <server>` `` | The token is wrong, or its user is disabled or removed |
+| `admin access required` | The token's user is not in `adminUsers` |
+| ``--remote takes `cluster nodes`, `drain`, `undrain` and `models`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
+
+`seiji user remove --remote` deletes the user's builds and runs in the server's `dataDir`.
 
 ## `seiji tenant provision`
 
@@ -507,6 +532,45 @@ The second and later lines come only with `--target`. On a refusal it exits 1:
 | `this build pins no release key; pass --key` | The build's `release/signing.pub` is still the placeholder. |
 
 `seiji release schema` prints the database schema range of this build, for the release workflow: `{"expands_to":3,"requires_at_least":0}`. `expands_to` is the schema version this build migrates a database to; `requires_at_least` is the oldest one it migrates from.
+
+## `seiji updater`
+
+The root updater: it installs a newer signed release on this host and restarts the daemon. One run is one check. launchd runs it every 15 minutes on macOS ([`deploy/dev.seiji.updater.plist`](../deploy/dev.seiji.updater.plist)), and a systemd timer on Linux ([`deploy/seiji-updater.timer`](../deploy/seiji-updater.timer)); [install.md](install.md#automatic-updates-with-the-root-updater) turns them on. It is not in sudoers: the daemon account cannot start it.
+
+```sh
+sudo seiji updater [--config FILE]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config` | The updater's config. Default `/usr/local/etc/seiji/updater.json` ([configuration.md](configuration.md#the-updater-config)). Root must own it and its directory, and neither may be writable by its group or others. |
+
+A run takes these steps, and stops at the first that says no. The running version is the version of the binary that runs the updater, so the services run `/usr/local/bin/seiji updater`.
+
+1. Fetch `release-manifest.json` and its `.minisig` from `manifestUrl`, over HTTPS.
+2. Check the signature with `publicKey` (default: the key the binary pins), and the fields, as [`seiji release verify`](#seiji-release) does. A release older than the running version is refused, unless `allowDowngrade` is `true`.
+3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before.
+4. Check the host requirements of the manifest's `host`, each a `>=X.Y` string: `macos` (`sw_vers -productVersion`), `xcode` (`xcodebuild -version`) and `axe` (`axe --version`), run as `nobody`. Linux checks none of them, and a requirement the updater does not know is not checked.
+5. Defer outside `windowHours` (UTC).
+6. Ask the daemon on `questionSocket` whether it may restart now. It may when it has no active lease. No answer defers too.
+7. Download the target's files (`seiji`, and `seiji-sim` when `simBin` is set), check each size and SHA-256 against the manifest, and unpack them into a staging directory in `installDir`. Ask the daemon again, since the download takes a while.
+8. Keep the running version's files in `<installDir>/<running version>/` for a rollback, move the new ones to `<installDir>/<version>/`, then install each file: a copy to `<bin>.new`, then a rename over `<bin>`.
+9. Restart the daemon with `restartCommand`. Within `healthTimeoutSeconds`, the installed `seiji --version` must print `seiji <version> (<first 10 of the commit>)` and `healthUrl` must answer `2xx`. Otherwise, or when the install or the restart fails, it puts the previous version back, restarts the daemon, writes the reason to `<installDir>/failed/<version>`, and exits 1.
+10. Remove all but the newest `keepVersions` versions from `installDir`.
+
+It logs each decision on stderr, one line each, and ends with one of:
+
+| Line | Exit | Meaning |
+|---|---|---|
+| `installed <version>` | 0 | The release is installed and healthy. |
+| `up to date: this host runs <version>` | 0 | Nothing newer. |
+| `deferred: <reason>` | 0 | Outside the window, the daemon has active leases or does not answer, or another run holds the lock. A later run tries again. |
+| `skipped: <reason>` | 0 | Another channel, a host requirement not met, `updates_from`, or a release that failed before. Delete `<installDir>/failed/<version>` to try that release again. |
+| `refusing the release: <reason>` | 1 | A bad signature, another key, an older version. Nothing changed. |
+| `release <version> failed (<reason>); <previous> is back` | 1 | Rolled back. The reason is `not healthy within <n> s: …`, or the install or restart error. |
+| `seiji updater runs as root: …` | 1 | Run without root. |
+
+A failed download or checksum (`the SHA-256 of <url> is <sum>, not the manifest's <sum>`, `<url> has <n> bytes, not the manifest's <m>`) also exits 1 and changes nothing.
 
 ## Exit codes and errors
 

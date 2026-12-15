@@ -4,7 +4,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 
 | Term | Meaning |
 |---|---|
-| **Admin** | A user whose name is in `adminUsers` in the config. Admins can list users and change budgets and concurrency through the admin HTTP endpoints, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
+| **Admin** | A user whose name is in `adminUsers` in the config. Through the admin HTTP endpoints, which `seiji user`, `seiji usage` and `seiji cluster` call with `--remote`, admins can add, remove, disable and enable users, rotate their tokens and change their quotas, read usage, drain nodes, change the model catalog, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
 | **adb** | The Android Debug Bridge (`<android.sdkRoot>/platform-tools/adb`); all emulators on the host share one adb server on port 5037, because Maestro hardcodes that port. |
 | **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency, the node's state and the node's capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
 | **Admission lock** | The in-process lock of `seiji serve` around port selection and the admission request, so two calls in one process never pick the same port. |
@@ -51,6 +51,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Release key** | The ed25519 key pair in minisign format that signs release manifests. The public key is `release/signing.pub`, pinned in the binary; the secret key is only in the GitHub environment `release`. |
 | **Release manifest** | `release-manifest.json` of a release, signed with the release key: version, commit, channel, schema range, `updates_from`, host requirements, and every file with its URL, size and SHA-256. Not the run manifest. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |
+| **Root updater** | `seiji updater`, a root job of launchd or systemd (not sudo) that installs a newer signed release and rolls it back when it is not healthy. It reads only its root-owned `updater.json`; the daemon only tells it when it may restart. |
 | **Run** | One recorded test on a lease's device, with the id `r_<12 hex>`, the kind `actions`, `flow` or `xctest`, and the status `running`, then `passed`, `failed`, `error` or `cancelled`. |
 | **Seat** | One place for a user; `seats` in the config is the maximum number of users, disabled ones included. |
 | **Selector** | The fields (`id`, `label`, `value`, `contains`, `element_type`) that name an element in the accessibility tree for `tap`, `wait_for`, the assertions and `scroll` `until`. |
