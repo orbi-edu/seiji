@@ -133,8 +133,8 @@ Every tool that needs a lease shares these errors. `release_device` can return t
 | `lease is being released` | A release of the lease is in progress |
 | `lease <lease id> was released` | The lease ended while the call waited for the device |
 | `lease <lease id> was released during the operation (<end reason>)` | The lease ended while the call ran. Recorded runs return a `cancelled` run instead |
-| `user "<user>" has no macOS account` | `os_user` isolation, and the user row has no tenant account |
-| ``macOS account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation, and the tenant account does not exist on the host |
+| `user "<user>" has no tenant account` | `os_user` isolation, and the user row has no tenant account |
+| ``tenant account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation, and the tenant account does not exist on the host |
 
 ### iOS-only tools
 
@@ -220,10 +220,10 @@ The platforms and device models that the host offers, with the current use.
 | Field | Type | Meaning |
 |---|---|---|
 | `platform` | string | `ios` or `android` |
-| `models` | array of strings | The model names from `ios.models` or `android.models`, sorted |
-| `default_model` | string | The model that `acquire_device` uses when you pass no `model` |
-| `capacity` | integer | The host-wide device limit for the platform (`capacity.ios` or `capacity.android`) |
-| `in_use` | integer | Active leases of all users on the platform, `booting` and `ready` |
+| `models` | array of strings | The catalog models that this host runs ([concepts.md](concepts.md#the-model-catalog)), sorted |
+| `default_model` | string or null | The model that `acquire_device` uses when you pass no `model`; `null` when the host does not run the config's default |
+| `capacity` | integer | The host's device limit for the platform (`capacity.ios` or `capacity.android`) |
+| `in_use` | integer | Active leases of all users on the platform on this host, `booting` and `ready` |
 
 **Errors:** none in normal use. A SQLite failure returns its text.
 
@@ -279,7 +279,9 @@ Boots a fresh iOS simulator or Android emulator for you. The call returns when t
 | Error text | Cause |
 |---|---|
 | `<platform> is not available on this host` | No `model`, and the platform is not configured |
-| `unknown <platform> model "<model>"; available: [...]` | The model is not in the config. An unconfigured platform lists `[]` |
+| `unknown <platform> model "<model>"; available: [...]` | The model is not in the model catalog. `available` lists the models this host offers; an unconfigured platform lists `[]` |
+| `<platform> model "<model>" is not available on this host; available: [...]` | The model is in the catalog, but this host lacks its simulator device type or runtime, or its AVD |
+| `this host (node "<node>") is draining and takes no new leases; try again later` | An operator drained the host (`seiji cluster drain`) |
 | `user "<user>" is disabled` | The user was disabled |
 | `user no longer exists` | The user was removed |
 | `monthly budget exhausted: <used> of <monthlyMinutes> device-minutes used in <YYYY-MM>` | The budget of the month is used up. It resets on the first day of the next month, 00:00 UTC |
@@ -288,7 +290,7 @@ Boots a fresh iOS simulator or Android emulator for you. The call returns when t
 | `no free emulator console port in android.consolePortRange` | No even port of `android.consolePortRange` is free together with the port above it |
 | `device failed to start (not billed): <cause>` | The create or the boot failed. Seiji deletes the device and ends the lease as `boot_failed`, which is not billed |
 | `the lease was released while the device booted` | A `release_device` call, or the reaper, ended the lease during the boot. Seiji deletes the device. The lease keeps the end reason of the release and is billed |
-| `user "<user>" has no macOS account`, ``macOS account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation without a tenant account. Seiji checks the account before it creates the lease, so no lease is left |
+| `user "<user>" has no tenant account`, ``tenant account "<tenant account>" is missing; run `sudo seiji tenant provision` `` | `os_user` isolation without a tenant account. Seiji checks the account before it creates the lease, so no lease is left |
 
 Examples of `<cause>` after `device failed to start (not billed): `: `simctl create exited 1: …`, `simctl bootstatus timed out: …` (after `ios.bootTimeoutSeconds`), `emulator did not finish booting in 240s` (`android.bootTimeoutSeconds`), `emulator exited during boot: <end of the emulator log>`.
 

@@ -9,6 +9,7 @@
 - [`seiji serve`](#seiji-serve)
 - [`seiji user`](#seiji-user)
 - [`seiji usage`](#seiji-usage)
+- [`seiji cluster`](#seiji-cluster)
 - [`seiji tenant provision`](#seiji-tenant-provision)
 - [`seiji doctor`](#seiji-doctor)
 - [`seiji cluster import`](#seiji-cluster-import)
@@ -32,7 +33,7 @@
 | Command | Run it as | Why |
 |---|---|---|
 | `seiji serve` | daemon account `seiji` (launchd `UserName`) | It owns the data directory and is the only account sudoers lets run the root helpers. |
-| `seiji user …`, `seiji usage` | daemon account: `sudo -u seiji seiji …` | They open the store for writing: `seiji.db` (WAL mode, table creation) with umask `077`, or rqlite with the daemon's TLS files. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
+| `seiji user …`, `seiji usage`, the other `seiji cluster …` commands | daemon account: `sudo -u seiji seiji …` | They open the store for writing: `seiji.db` (WAL mode, table creation) with umask `077`, or rqlite with the daemon's TLS files. Run as another account, they fail on file permissions, or create files the daemon cannot read or write. |
 | `seiji cluster import` | daemon account: `sudo -u seiji seiji cluster import …` | It reads the host's `seiji.db` and talks to rqlite with the daemon's TLS files. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
 | `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
@@ -52,13 +53,14 @@ Runs the MCP server. In order, it:
 
 1. Loads the config and opens `<dataDir>/seiji.db`.
 2. Sets `<dataDir>` and `<dataDir>/run` to mode `0711` and `<dataDir>/run/pids` to mode `1733`.
-3. Recovers: closes every run still recorded as `running` with the status `error`, the verdict `server restarted during the run` and a manifest that lists the files written before the restart, whose bytes count against the user's evidence quota. Then it ends every lease still recorded as active with the end reason `server_restart`, billed up to its last recorded activity (not the downtime), and deletes its device: `simctl shutdown` and `simctl delete` for a simulator, `adb -s emulator-<port> emu kill` for an emulator, run as the lease's account. Then it deletes every simulator named `seiji-*` in each user's device set (one pass for all users in shared mode), which covers a crash between `simctl create` and the database write. See [troubleshooting.md](troubleshooting.md#leftover-devices-after-a-crash).
-4. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago.
-5. Binds `listen.host:listen.port` and logs `seiji listening on http://<host>:<port>/mcp`.
+3. Recovers this node: closes every run of this node's leases still recorded as `running` with the status `error`, the verdict `server restarted during the run` and a manifest that lists the files written before the restart, whose bytes count against the user's evidence quota. Then it ends every lease of this node still recorded as active with the end reason `server_restart`, billed up to its last recorded activity (not the downtime), and deletes its device: `simctl shutdown` and `simctl delete` for a simulator, `adb -s emulator-<port> emu kill` for an emulator, run as the lease's account. Then it deletes every simulator named `seiji-*` in each user's device set (one pass for all users in shared mode), which covers a crash between `simctl create` and the database write. See [troubleshooting.md](troubleshooting.md#leftover-devices-after-a-crash).
+4. Joins the cluster as its node (`cluster.nodeId`, or `local` without a `cluster` section): puts the config's `ios.models` and `android.models` into the model catalog (on a single host at every start; in a cluster only into an empty catalog, see [concepts.md](concepts.md#the-model-catalog)), asks the host which catalog models it runs (`xcrun simctl list -j devicetypes` and `runtimes`, run as the daemon account; for Android the AVD under `android.avdHome`, and `/dev/kvm` on Linux), reads the host facts (`sw_vers` or `/etc/os-release`, `xcodebuild -version`, `axe --version`), and writes the node's first heartbeat. Then it writes the heartbeat every `cluster.heartbeatSeconds` (5 s by default) and reads the catalog again each time. See [architecture.md](architecture.md#nodes-and-the-heartbeat).
+5. Starts the reaper (every 15 s). It releases leases, deletes builds older than `appRetentionHours`, and deletes runs that ended more than `evidence.retentionHours` ago.
+6. Binds `listen.host:listen.port` and logs `seiji listening on http://<host>:<port>/mcp`.
 
 Routes: `/mcp` (Streamable HTTP MCP, bearer token), `POST /v1/apps` (build upload, bearer token), `DELETE /v1/apps/{app_id}` (deletes one of the token's own builds, bearer token), `GET /v1/runs/{run_id}/files/{*path}`, `GET /v1/runs/{run_id}/evidence.zip` and `GET /v1/runs/{run_id}/report.md` (run evidence, bearer token, only the token's own runs), `GET /v1/me`, `GET /v1/admin/users` and `PUT /v1/admin/users/{id}/limits` (admin endpoints, bearer token, admin users only), `POST /v1/leases/{lease_id}/viewer`, `GET /v1/leases/{lease_id}/screenshot.jpg` and the `seiji forward` WebSocket `GET /v1/leases/{lease_id}/forward` (bearer token, only the token's own leases), the viewer routes under `/view/` (viewer session cookie), and `GET /healthz` (no token, answers `ok`). [mcp.md](mcp.md) documents them.
 
-On `SIGTERM` or `SIGINT` it stops the reaper and new MCP requests, logs `shutting down: releasing devices`, and releases every lease at once with `server_shutdown`. Releasing cancels running runs, which end with the status `cancelled` and keep their evidence, so open requests end quickly; then it waits for them and exits 0. The launchd plist gives it 120 s (`ExitTimeOut`) for this. If launchd kills the process first, the next start ends the leases with `server_restart` and marks the runs `error`.
+On `SIGTERM` or `SIGINT` it stops the reaper and new MCP requests, logs `shutting down: releasing devices`, and releases every lease of this node at once with `server_shutdown`. Releasing cancels running runs, which end with the status `cancelled` and keep their evidence, so open requests end quickly; then it waits for them and exits 0. The launchd plist gives it 120 s (`ExitTimeOut`) for this. If launchd kills the process first, the next start ends the leases with `server_restart` and marks the runs `error`.
 
 ## `seiji user`
 
@@ -117,7 +119,7 @@ Output of the other commands:
 | `disable` | `disabled <name>; held devices are released within 15s` |
 | `enable` | `enabled <name>` |
 | `rotate-token` | `new token for <name> (shown once): sj_...` |
-| `remove` | `removed <name> (its macOS account, if any, is left in place)` |
+| `remove` | `removed <name> (its tenant account, if any, is left in place)` |
 
 ## `seiji usage`
 
@@ -136,6 +138,69 @@ total                3264.0                          40.80
 ```
 
 `leases` counts the billed leases that overlap the month. A removed user disappears from every month, because `seiji user remove` deletes the history.
+
+## `seiji cluster`
+
+The nodes and the model catalog, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import).
+
+### `seiji cluster nodes`
+
+```sh
+seiji cluster nodes [-c PATH]
+```
+
+One line per node that has written a heartbeat: its id, role, state, devices in use / capacity per platform (`-` when it runs none), the first 12 characters of its commit, the age of its last heartbeat by the database clock, and the catalog models it offers.
+
+```text
+id               role     state         ios android commit       heartbeat  models
+mac-a            device   active        1/8       - 5d7c89d0f1a2        2s ago  ipad-pro-13,iphone-17-pro
+linux-a          device   draining        -     0/4 5d7c89d0f1a2        3s ago  pixel-9
+```
+
+### `seiji cluster status`
+
+```sh
+seiji cluster status [-c PATH]
+```
+
+The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, and the catalog by platform. With `store.kind` `"rqlite"` it also asks rqlite (`/nodes`) for the Raft leader, the voters and the non-voting replicas, each with its Raft address; a node that the asked `rqlited` cannot reach is marked `(unreachable)`.
+
+```text
+store           sqlite /usr/local/var/seiji/seiji.db
+schema version  4
+nodes           2: 1 active, 1 draining; 2 with a heartbeat in the last 60s
+models          3: 2 ios, 1 android
+```
+
+```text
+store           rqlite https://127.0.0.1:4001
+raft leader     control-1
+raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
+raft replicas   -
+schema version  4
+nodes           3: 3 active, 0 draining; 2 with a heartbeat in the last 60s
+models          3: 2 ios, 1 android
+```
+
+### `seiji cluster drain` and `undrain`
+
+```sh
+seiji cluster drain [-c PATH] <node>
+seiji cluster undrain [-c PATH] <node>
+```
+
+`drain` sets the node's state to `draining`: its admission refuses new leases with `this host (node "<node>") is draining and takes no new leases; try again later`, and its leases run to their end. The node's heartbeats keep the state. `undrain` sets it back to `active`. An unknown node fails with `no node "<node>"; see seiji cluster nodes`.
+
+### `seiji cluster models`
+
+```sh
+seiji cluster models [-c PATH]
+seiji cluster models set [-c PATH] <name> --platform ios --device-type <type> --runtime <runtime>
+seiji cluster models set [-c PATH] <name> --platform android --avd <avd>
+seiji cluster models remove [-c PATH] <name>
+```
+
+Without a subcommand, lists the [model catalog](concepts.md#the-model-catalog): name, platform, and the device type and runtime or the AVD. `set` adds a model or replaces the one of that name; an iOS model takes `--device-type` and `--runtime` (identifiers or names as `xcrun simctl list` prints them), an Android model takes `--avd`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `remove` deletes a model; leases of that model run to their end. Each node reads the catalog at its next heartbeat and offers the models its host runs. On a single host (no `cluster` section) the config's `ios.models` and `android.models` win at the next start of `seiji serve`: a model they list is written back as the config says, so edit the config for those, and use `set` and `remove` for the others.
 
 ## `seiji tenant provision`
 
@@ -182,7 +247,8 @@ Exercises the real host path for one user, as the daemon would, without a lease 
 | `axe --version` | `--platform ios` | `axe.bin --version` as the user's account (30 s limit). |
 | `seiji-sim --version` | `--platform ios` | `viewer.simBin --version` as the user's account (30 s limit). |
 | `simulator preferences table` | `--platform ios` | Creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666` if it does not exist, as `seiji serve` does at startup, and prints its state. Under `os_user` it fails unless the mode is `666`, because the simulators of every tenant account must write it; in shared mode it fails when the daemon account cannot write it. Without it, simulators keep no preference cache, and keys take seconds ([troubleshooting.md](troubleshooting.md#keys-are-seconds-late)). |
-| `create <platform> <model>` | always | Creates a device of the platform's `defaultModel`: simulator `seiji-doctor-<8 hex>`, or an emulator on the first free even port of `android.consolePortRange` that no active lease holds. |
+| `catalog models this host runs` | always | Puts the config's models into the model catalog as `seiji serve` does, then lists each catalog model of a configured platform with `runs` or `missing on this host`, from the same probe `seiji serve` uses (`xcrun simctl list -j devicetypes` and `runtimes` as the daemon account; the AVD under `android.avdHome`). |
+| `create <platform> <model>` | always | Creates a device of the platform's `defaultModel`, with its spec from the catalog: simulator `seiji-doctor-<8 hex>`, or an emulator on the first free even port of `android.consolePortRange` that no active lease of this node holds. |
 | `boot` | always | Waits for boot with the configured boot timeout. |
 | `screenshot` | always | Captures a screenshot and converts it to JPEG. |
 | `accessibility tree (axe describe-ui)` | `--platform ios` | Reads the accessibility tree with `axe describe-ui` and prints the number of elements. |
@@ -201,6 +267,8 @@ uid=601(seiji-alice) gid=20(staff) groups=20(staff),701(seiji-tenants)
 seiji-sim 0.1.0
 == simulator preferences table
 apple.sim.cfprefs.user.daemonv: shared, mode 666
+== catalog models this host runs
+iphone-16            ios      com.apple.CoreSimulator.SimDeviceType.iPhone-16 com.apple.CoreSimulator.SimRuntime.iOS-18-5: runs
 == create ios iphone-16
 device <UDID>
 == boot

@@ -1074,13 +1074,13 @@ fn sync_recording(pool: &Arc<Pool>, ctx: &DeviceCtx, rt: &Arc<LeaseRuntime>, use
     let on = pool.viewers.recordings.on();
     match hub.recorder() {
         None if on && !hub.record_failed.load(Ordering::Relaxed) => {
-            let model = pool.config.ios.as_ref().and_then(|i| i.models.get(&ctx.model));
+            let model = pool.ios_model(&ctx.model);
             let info = recording::Info {
                 lease: ctx.lease_id.clone(),
                 user: user.to_string(),
                 platform: ctx.platform.as_str().to_string(),
                 model: ctx.model.clone(),
-                runtime: model.map(|m| m.runtime.clone()),
+                runtime: model.map(|m| m.runtime),
             };
             let rec = match pool.viewers.recordings.start(info) {
                 Ok(rec) => rec,
@@ -2192,7 +2192,7 @@ async fn info(
 ) -> Result<Response, ViewError> {
     let v = pool.viewing(&sid, &headers).await?;
     let (_, rt) = pool.viewer_ctx(&v)?;
-    let model = pool.config.ios.as_ref().and_then(|i| i.models.get(&v.lease.model));
+    let model = pool.ios_model(&v.lease.model);
     let hub = hub_of(&pool, &v.lease.id);
     // The viewers' own touches hold the op lock too; only someone else's hold is busy.
     let holding = hub.as_ref().map_or(0, |h| h.holding.load(Ordering::SeqCst));
@@ -2203,8 +2203,8 @@ async fn info(
         "lease_id": v.lease.id,
         "user": v.user.name,
         "model": v.lease.model,
-        "device_type": model.map(|m| m.device_type.clone()),
-        "runtime": model.map(|m| m.runtime.clone()),
+        "device_type": model.as_ref().map(|m| m.device_type.clone()),
+        "runtime": model.map(|m| m.runtime),
         "udid": v.lease.device_id,
         "started_at": v.lease.started_at,
         "ends_at_latest": v.lease.started_at + v.user.quota.max_lease_minutes * 60,

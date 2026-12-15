@@ -28,7 +28,7 @@ const KILL_GRACE: Duration = Duration::from_secs(5);
 pub struct Account {
     /// Seiji user name.
     pub name: String,
-    /// macOS account (`os_user` isolation) or `None` (shared).
+    /// The tenant account (`os_user` isolation) or `None` (shared).
     pub os_user: Option<String>,
     /// Root of the tenant's files: `~<os_user>/seiji` or `<dataDir>/tenants/<name>`.
     pub workspace: PathBuf,
@@ -235,7 +235,7 @@ impl Runner {
                 cmd.arg("--").arg(&spec.program).args(&spec.args);
                 cmd
             }
-            (IsolationMode::OsUser, None) => bail!("user {:?} has no macOS account (os_user isolation)", account.name),
+            (IsolationMode::OsUser, None) => bail!("user {:?} has no tenant account (os_user isolation)", account.name),
             (IsolationMode::Shared, _) => {
                 let mut cmd = Command::new(&spec.program);
                 cmd.args(&spec.args);
@@ -324,6 +324,19 @@ impl Runner {
             None => Vec::new(),
         };
         Ok(Output { code: status.code(), stdout, stderr, timed_out, cancelled })
+    }
+
+    /// Runs a fixed host probe (`simctl list`, `xcodebuild -version`) as the daemon's own
+    /// account, in either isolation mode. Never for a user's device: those go through `run`.
+    pub async fn run_host(&self, spec: CmdSpec, timeout: Duration) -> Result<Output> {
+        let host = Runner {
+            mode: IsolationMode::Shared,
+            helper: self.helper.clone(),
+            pid_dir: self.pid_dir.clone(),
+            base_path: self.base_path.clone(),
+        };
+        let daemon = Account { name: "daemon".into(), os_user: None, workspace: PathBuf::new() };
+        host.run(&daemon, spec, timeout, &CancellationToken::new()).await
     }
 
     /// Runs a command whose stdout is written to `dest` (daemon-owned), at most `max_bytes`.
