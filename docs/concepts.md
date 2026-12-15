@@ -159,14 +159,15 @@ max(0, min(ended_at or now, to) − max(started_at, from))   seconds
 **Admission** is the check that creates a lease. `acquire_device` runs it in this order:
 
 1. Resolve the model: the `model` argument, or the platform's `defaultModel`. Fail with `android is not available on this host` (or `ios ...`) when the platform is not configured, or `unknown ios model "x"; available: [...]` when the model is not in the config.
-2. Take the **admission lock**. The steps below run under it, so two calls cannot both take the last slot.
-3. Read the user again. Fail when the user is gone (`user no longer exists`) or disabled (`user "alice" is disabled`).
-4. Budget: skip when `monthlyUnlimited` is true. Otherwise, fail when the used seconds of the month are at least `monthlyMinutes × 60` (`monthly budget exhausted: 1200.0 of 1200 device-minutes used in 2026-11`).
-5. Concurrency: fail when the user's active leases (`booting` or `ready`, both platforms) are at least `maxConcurrent` (`you already hold 2 device(s), your limit is 2; release one first`).
-6. Capacity: fail when the platform's active leases are at least its capacity (`host is full: 12/12 ios devices in use; try again later`).
-7. Ports: pick a free TCP port on `127.0.0.1` that no active lease uses as the [driver port](#driver-ports). For Android, also pick the first even **console port** `p` in `android.consolePortRange` where `p` and `p + 1` are free and unused ("no free emulator console port in android.consolePortRange").
-8. Resolve the user's account. Under `os_user` the tenant account must exist (`` macOS account "seiji-alice" is missing; run `sudo seiji tenant provision` ``). A failure here leaves no lease.
-9. Insert the lease as `booting`, take the lease's op lock before any other call can see the lease, and release the admission lock.
+2. Resolve the user's account. Under `os_user` the tenant account must exist (`` macOS account "seiji-alice" is missing; run `sudo seiji tenant provision` ``). A failure here leaves no lease.
+3. Take the **admission lock** and pick the ports: a free TCP port on `127.0.0.1` that no active lease uses as the [driver port](#driver-ports). For Android, also the first even **console port** `p` in `android.consolePortRange` where `p` and `p + 1` are free and unused. The lock makes sure that two calls in one `seiji serve` never pick the same port.
+4. Send one store request. It checks the steps below in order and inserts the lease as `booting` only when all of them pass. The checks and the insert are one transaction, so two calls cannot both take the last slot, even without the lock. A failed check stops the request and inserts nothing.
+   1. The user: fail when the user is gone (`user no longer exists`) or disabled (`user "alice" is disabled`).
+   2. Budget: skip when `monthlyUnlimited` is true. Otherwise, fail when the used seconds of the month are at least `monthlyMinutes × 60` (`monthly budget exhausted: 1200.0 of 1200 device-minutes used in 2026-11`).
+   3. Concurrency: fail when the user's active leases (`booting` or `ready`, both platforms) are at least `maxConcurrent` (`you already hold 2 device(s), your limit is 2; release one first`).
+   4. Capacity: fail when the platform's active leases are at least its capacity (`host is full: 12/12 ios devices in use; try again later`).
+   5. Console port: an Android lease without a free console port fails ("no free emulator console port in android.consolePortRange").
+5. Take the lease's op lock before any other call can see the lease, and release the admission lock.
 
 Create and boot run after the admission lock is released, so a slow boot does not block other users' admissions. They run under the lease's op lock, so a release that arrives during the boot waits until the boot stops and then finds the device.
 

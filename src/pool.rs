@@ -15,7 +15,7 @@ use crate::config::{Config, IsolationMode, Platform};
 use crate::devices::{DeviceCtx, Devices, InstalledApp};
 use crate::exec::{Account, Runner};
 use crate::maestro::Maestro;
-use crate::store::{App, Lease, LeaseStatus, Store, User, month_window, now};
+use crate::store::{App, Lease, LeaseStatus, Store, User, month_label, month_window, now};
 
 pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -37,8 +37,13 @@ pub struct Pool {
     pub(crate) devices: Arc<dyn Devices>,
     pub(crate) runner: Arc<Runner>,
     pub(crate) maestro: Maestro,
+    /// Serializes port selection and the insert of the lease's runtime, so two admissions in this
+    /// process never pick the same port. The checks are in `Store::admit`.
     admission: Mutex<()>,
     runtime: StdMutex<HashMap<String, Arc<LeaseRuntime>>>,
+    /// Serializes evidence reservations: each one reads the reservations and the stored bytes as
+    /// one view.
+    pub(crate) evidence_gate: Mutex<()>,
     /// Evidence bytes promised to runs in progress, per user, so parallel runs share the quota.
     pub(crate) evidence_reserved: StdMutex<HashMap<i64, u64>>,
     /// Live screen viewer tickets, sessions and streams.
@@ -130,11 +135,6 @@ fn status_str(s: LeaseStatus) -> &'static str {
     }
 }
 
-pub fn month_label(ts: i64) -> String {
-    let dt = time::OffsetDateTime::from_unix_timestamp(ts).expect("valid timestamp");
-    format!("{:04}-{:02}", dt.year(), dt.month() as u8)
-}
-
 fn free_tcp_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
@@ -182,6 +182,7 @@ impl Pool {
             maestro,
             admission: Mutex::new(()),
             runtime: StdMutex::new(HashMap::new()),
+            evidence_gate: Mutex::new(()),
             evidence_reserved: StdMutex::new(HashMap::new()),
             viewers,
             forwards: Default::default(),
@@ -273,8 +274,8 @@ impl Pool {
             .collect())
     }
 
-    /// Updates admin-editable limits under the admission lock, re-checking the caller's identity
-    /// and admin authority at execution time.
+    /// Updates admin-editable limits, re-checking the caller's identity and admin authority at
+    /// execution time. Admission reads the limits in its own request.
     pub async fn set_admin_limits(
         &self,
         caller_id: i64,
@@ -284,8 +285,6 @@ impl Pool {
         max_concurrent: i64,
         max_builds: Option<i64>,
     ) -> Result<AdminLimitsOutcome> {
-        let _guard = self.admission.lock().await;
-        // Re-check caller under the lock: they may have been disabled/deleted while queued.
         let caller = match self.store.user_by_id(caller_id).await? {
             Some(u) if !u.disabled => u,
             _ => return Ok(AdminLimitsOutcome::CallerGone),
@@ -303,7 +302,8 @@ impl Pool {
         Ok(AdminLimitsOutcome::Ok(self.store.user_by_id(target_id).await?.context("user vanished after update")?))
     }
 
-    /// Admits, creates and boots a device. Admission is atomic; boot happens outside the lock.
+    /// Admits, creates and boots a device. `Store::admit` checks and inserts the lease in one
+    /// request; boot happens outside the admission lock.
     pub async fn acquire(&self, user: &User, platform: Platform, model: Option<String>) -> Result<LeaseView> {
         let model = match model {
             Some(m) => m,
@@ -317,33 +317,12 @@ impl Pool {
             bail!("unknown {} model {model:?}; available: {:?}", platform.as_str(), self.config.models(platform));
         }
 
-        let (lease, user, rt, account, op) = {
+        // Resolve the account before the lease exists, so a missing account leaves no lease.
+        // A user's account never changes, so the caller's copy of the user is enough.
+        let account = self.account(user)?;
+        let (lease, user, rt, op) = {
             let _guard = self.admission.lock().await;
-            let user = self.fresh_user(user).await?;
-            let t = now();
-            let (from, to) = month_window(t);
-            let used = self.store.used_seconds(user.id, from, to, t).await?;
-            if !user.quota.monthly_unlimited && budget_exhausted(user.quota.monthly_minutes, used) {
-                bail!(
-                    "monthly budget exhausted: {:.1} of {} device-minutes used in {}",
-                    used as f64 / 60.0,
-                    user.quota.monthly_minutes,
-                    month_label(t)
-                );
-            }
             let active = self.store.active_leases().await?;
-            let mine = active.iter().filter(|l| l.user_id == user.id).count() as i64;
-            if mine >= user.quota.max_concurrent {
-                bail!(
-                    "you already hold {mine} device(s), your limit is {}; release one first",
-                    user.quota.max_concurrent
-                );
-            }
-            let capacity = self.config.capacity(platform);
-            let in_use = active.iter().filter(|l| l.platform == platform).count() as i64;
-            if in_use >= capacity {
-                bail!("host is full: {in_use}/{capacity} {} devices in use; try again later", platform.as_str());
-            }
             let used_ports: HashSet<u16> = active
                 .iter()
                 .flat_map(|l| [Some(l.driver_port), l.console_port, l.console_port.map(|p| p + 1)])
@@ -355,10 +334,12 @@ impl Pool {
                     break p;
                 }
             };
+            // Without a free console port, `admit` refuses the lease after its other checks.
             let console_port = match platform {
                 Platform::Ios => None,
-                Platform::Android => Some(free_console_port(&self.config, &used_ports)?),
+                Platform::Android => free_console_port(&self.config, &used_ports).ok(),
             };
+            let t = now();
             let lease = Lease {
                 id: format!("l_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 user_id: user.id,
@@ -373,9 +354,7 @@ impl Pool {
                 ended_at: None,
                 end_reason: None,
             };
-            // Resolve the account before the lease exists, so a missing account leaves no lease.
-            let account = self.account(&user)?;
-            self.store.insert_lease(&lease).await?;
+            let user = self.store.admit(&lease, self.config.capacity(platform)).await?;
             let rt = Arc::new(LeaseRuntime {
                 op: Arc::new(Mutex::new(())),
                 cancel: CancellationToken::new(),
@@ -386,7 +365,7 @@ impl Pool {
             // during boot then waits for the boot to finish or fail, and never misses a device.
             let op = rt.op.clone().try_lock_owned().expect("fresh op lock");
             self.runtime.lock().expect("runtime mutex").insert(lease.id.clone(), rt.clone());
-            (lease, user, rt, account, op)
+            (lease, user, rt, op)
         };
 
         let mut ctx = self.ctx(&lease, account);

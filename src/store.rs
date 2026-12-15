@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
@@ -32,6 +32,12 @@ pub fn parse_month(s: &str) -> Result<(i64, i64)> {
     let month = time::Month::try_from(m.parse::<u8>()?)?;
     let date = time::Date::from_calendar_date(y.parse()?, month, 1)?;
     Ok(month_window(date.midnight().assume_utc().unix_timestamp()))
+}
+
+/// `YYYY-MM` of the UTC month containing `ts`.
+pub fn month_label(ts: i64) -> String {
+    let dt = time::OffsetDateTime::from_unix_timestamp(ts).expect("valid timestamp");
+    format!("{:04}-{:02}", dt.year(), dt.month() as u8)
 }
 
 pub fn hash_token(token: &str) -> String {
@@ -213,6 +219,33 @@ fn opt_text_at(r: &Row, i: usize) -> Result<Option<String>> {
     }
 }
 
+/// A named `CHECK` assertion failed, so its request rolled back.
+#[derive(Debug)]
+pub(crate) struct CheckFailed(String);
+
+impl std::fmt::Display for CheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "assertion {} failed", self.0)
+    }
+}
+
+impl std::error::Error for CheckFailed {}
+
+/// The name of the assertion that refused `err`'s request, if an assertion did.
+fn failed_check(err: &anyhow::Error) -> Option<&str> {
+    err.downcast_ref::<CheckFailed>().map(|c| c.0.as_str())
+}
+
+/// Statements that abort their request with the constraint `name` unless `cond` is true. `cond`
+/// is a `SELECT` of one column; no row counts as false.
+fn assertion(name: &str, cond: &str, params: Vec<Value>) -> Vec<Stmt> {
+    vec![
+        Stmt::new(format!("CREATE TEMP TABLE _assert (ok INTEGER NOT NULL, CONSTRAINT {name} CHECK (ok))"), vec![]),
+        Stmt::new(format!("INSERT INTO _assert (ok) VALUES (COALESCE(({cond}), 0))"), params),
+        Stmt::new("DROP TABLE _assert", vec![]),
+    ]
+}
+
 /// The SQLite backend: one connection behind a mutex, used only on blocking threads.
 struct Sqlite {
     conn: Arc<Mutex<Connection>>,
@@ -284,7 +317,7 @@ impl Sqlite {
     }
 
     /// Runs `stmts` in order. With `transaction` they run in one IMMEDIATE transaction that rolls
-    /// back on the first error.
+    /// back on the first error. A failed named `CHECK` becomes a [`CheckFailed`].
     async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
         self.with_conn(move |conn| {
             if transaction {
@@ -297,25 +330,33 @@ impl Sqlite {
             }
         })
         .await
+        .map_err(|e| {
+            let check = match e.downcast_ref::<rusqlite::Error>() {
+                Some(rusqlite::Error::SqliteFailure(_, Some(msg))) => {
+                    msg.strip_prefix("CHECK constraint failed: ").map(str::to_owned)
+                }
+                _ => None,
+            };
+            check.map_or(e, |name| anyhow!(CheckFailed(name)))
+        })
     }
 }
 
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS users (
+/// The tables of the first release. Later changes are [`MIGRATIONS`].
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   token_hash TEXT NOT NULL UNIQUE,
   os_user TEXT,
   monthly_minutes INTEGER NOT NULL,
-  monthly_unlimited INTEGER NOT NULL DEFAULT 0,
   max_concurrent INTEGER NOT NULL,
   max_lease_minutes INTEGER NOT NULL,
   idle_minutes INTEGER NOT NULL,
   disabled INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  max_builds INTEGER
-);
-CREATE TABLE IF NOT EXISTS leases (
+  created_at INTEGER NOT NULL
+)",
+    "CREATE TABLE IF NOT EXISTS leases (
   id TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   platform TEXT NOT NULL,
@@ -329,18 +370,18 @@ CREATE TABLE IF NOT EXISTS leases (
   ended_at INTEGER,
   end_reason TEXT,
   billable INTEGER NOT NULL DEFAULT 1
-);
-CREATE INDEX IF NOT EXISTS leases_user ON leases(user_id, started_at);
-CREATE INDEX IF NOT EXISTS leases_active ON leases(status) WHERE status != 'ended';
-CREATE TABLE IF NOT EXISTS apps (
+)",
+    "CREATE INDEX IF NOT EXISTS leases_user ON leases(user_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS leases_active ON leases(status) WHERE status != 'ended'",
+    "CREATE TABLE IF NOT EXISTS apps (
   id TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   filename TEXT NOT NULL,
   path TEXT NOT NULL,
   size INTEGER NOT NULL,
   created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS runs (
+)",
+    "CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   lease_id TEXT NOT NULL,
@@ -352,9 +393,46 @@ CREATE TABLE IF NOT EXISTS runs (
   ended_at INTEGER,
   bytes INTEGER NOT NULL DEFAULT 0,
   summary TEXT
-);
-CREATE INDEX IF NOT EXISTS runs_user ON runs(user_id, started_at);
-"#;
+)",
+    "CREATE INDEX IF NOT EXISTS runs_user ON runs(user_id, started_at)",
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+    // A database from before `meta` has the columns of the first migrations or not. They were
+    // added in this order, so their count is its version.
+    "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version',
+       (SELECT COUNT(*) FROM pragma_table_info('users') WHERE name IN ('monthly_unlimited', 'max_builds')))",
+];
+
+/// Schema changes after the first release, in order: migration `i` raises `schema_version` from
+/// `i` to `i + 1`. Append only; never edit a migration that has shipped.
+const MIGRATIONS: &[&[&str]] = &[
+    &["ALTER TABLE users ADD COLUMN monthly_unlimited INTEGER NOT NULL DEFAULT 0"],
+    &["ALTER TABLE users ADD COLUMN max_builds INTEGER"],
+    // Two active leases never share a port, even when admission's lock does not cover them both.
+    &[
+        "CREATE UNIQUE INDEX leases_driver_port ON leases(driver_port) WHERE status != 'ended'",
+        "CREATE UNIQUE INDEX leases_console_port ON leases(console_port) WHERE status != 'ended'",
+    ],
+];
+
+/// The statement that adds `lease` to the ledger.
+fn insert_lease(lease: &Lease) -> Stmt {
+    Stmt::new(
+        "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        vec![
+            lease.id.clone().into(),
+            lease.user_id.into(),
+            lease.platform.as_str().into(),
+            lease.model.clone().into(),
+            lease.device_id.clone().into(),
+            (lease.driver_port as i64).into(),
+            lease.console_port.map(|p| p as i64).into(),
+            lease.status.as_str().into(),
+            lease.started_at.into(),
+            lease.last_activity_at.into(),
+        ],
+    )
+}
 
 const USER_COLS: &str = "id, name, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, disabled, max_builds";
 const LEASE_COLS: &str = "id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at, ended_at, end_reason";
@@ -413,37 +491,46 @@ fn first<T>(rows: Rows, f: fn(&Row) -> Result<T>) -> Result<Option<T>> {
 
 /// Billable seconds of all leases of `user_id` that overlap `[from, to)`, clipped to the window.
 /// Active leases count up to `now`.
-const USAGE_SQL: &str =
-    "SELECT COALESCE(SUM(MAX(0, MIN(COALESCE(ended_at, ?3), ?2) - MAX(started_at, ?1))), 0), COUNT(*)
+const USAGE_SQL: &str = "SELECT COALESCE(SUM(MAX(0, MIN(COALESCE(ended_at, ?3), ?2) - MAX(started_at, ?1))), 0) AS used_seconds, COUNT(*) AS leases
      FROM leases WHERE user_id = ?4 AND billable = 1 AND started_at < ?2 AND COALESCE(ended_at, ?3) > ?1";
 
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub async fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        let mut conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
-        // Serialize schema inspection and migration across concurrent CLI/server opens.
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // Columns added after the first release; existing rows get the default.
-        for (col, ddl) in [
-            ("monthly_unlimited", "ALTER TABLE users ADD COLUMN monthly_unlimited INTEGER NOT NULL DEFAULT 0"),
-            ("max_builds", "ALTER TABLE users ADD COLUMN max_builds INTEGER"),
-        ] {
-            let has_col: bool =
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('users') WHERE name = ?1)", [col], |r| {
-                    r.get(0)
-                })?;
-            if !has_col {
-                tx.execute_batch(ddl)?;
+        let store = Self { db: Sqlite { conn: Arc::new(Mutex::new(conn)) } };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    /// Creates the first release's tables when they are missing, then applies the migrations the
+    /// database lacks. Each migration is one request that asserts the version it starts from, so
+    /// two processes that open the database at once apply it once.
+    async fn migrate(&self) -> Result<()> {
+        self.db.execute(SCHEMA.iter().map(|sql| Stmt::new(*sql, vec![])).collect(), true).await?;
+        let rows = self.query("SELECT value FROM meta WHERE key = 'schema_version'", vec![]).await?;
+        let version = first(rows, |r| i64_at(r, 0))?.context("schema_version missing")?;
+        for (from, migration) in (0_i64..).zip(MIGRATIONS).skip(version.max(0) as usize) {
+            let mut stmts = assertion(
+                "schema_version",
+                "SELECT value = ?1 FROM meta WHERE key = 'schema_version'",
+                vec![from.into()],
+            );
+            stmts.extend(migration.iter().map(|sql| Stmt::new(*sql, vec![])));
+            stmts.push(Stmt::new("UPDATE meta SET value = ?1 WHERE key = 'schema_version'", vec![(from + 1).into()]));
+            match self.db.execute(stmts, true).await {
+                Ok(_) => {}
+                // Another process applied this migration first.
+                Err(e) if failed_check(&e) == Some("schema_version") => {}
+                Err(e) => return Err(e.context(format!("migrating the schema to version {}", from + 1))),
             }
         }
-        tx.commit()?;
-        Ok(Self { db: Sqlite { conn: Arc::new(Mutex::new(conn)) } })
+        Ok(())
     }
 
     async fn query(&self, sql: impl Into<String>, params: Vec<Value>) -> Result<Rows> {
@@ -466,36 +553,33 @@ impl Store {
         quota: Quota,
         seats: i64,
     ) -> Result<(User, String)> {
-        let count = i64_at(&self.query("SELECT COUNT(*) FROM users", vec![]).await?.rows[0], 0)?;
-        if count >= seats {
-            bail!("all {seats} seats are taken; raise `seats` in the config or remove a user");
-        }
+        let mut stmts = assertion("seats_left", "SELECT COUNT(*) < ?1 FROM users", vec![seats.into()]);
         let token = new_token();
-        let mut out = self
-            .db
-            .execute(
-                vec![Stmt::new(
-                    format!(
-                        "INSERT INTO users (name, token_hash, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, max_builds, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING {USER_COLS}"
-                    ),
-                    vec![
-                        name.into(),
-                        hash_token(&token).into(),
-                        os_user.into(),
-                        quota.monthly_minutes.into(),
-                        quota.monthly_unlimited.into(),
-                        quota.max_concurrent.into(),
-                        quota.max_lease_minutes.into(),
-                        quota.idle_minutes.into(),
-                        quota.max_builds.into(),
-                        now().into(),
-                    ],
-                )],
-                true,
-            )
-            .await
-            .with_context(|| format!("adding user {name:?}"))?;
+        stmts.push(Stmt::new(
+            format!(
+                "INSERT INTO users (name, token_hash, os_user, monthly_minutes, monthly_unlimited, max_concurrent, max_lease_minutes, idle_minutes, max_builds, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING {USER_COLS}"
+            ),
+            vec![
+                name.into(),
+                hash_token(&token).into(),
+                os_user.into(),
+                quota.monthly_minutes.into(),
+                quota.monthly_unlimited.into(),
+                quota.max_concurrent.into(),
+                quota.max_lease_minutes.into(),
+                quota.idle_minutes.into(),
+                quota.max_builds.into(),
+                now().into(),
+            ],
+        ));
+        let mut out = match self.db.execute(stmts, true).await {
+            Ok(out) => out,
+            Err(e) if failed_check(&e) == Some("seats_left") => {
+                bail!("all {seats} seats are taken; raise `seats` in the config or remove a user")
+            }
+            Err(e) => return Err(e.context(format!("adding user {name:?}"))),
+        };
         let user = first(out.pop().expect("one result").returning, user_row)?.context("inserted user missing")?;
         Ok((user, token))
     }
@@ -587,27 +671,34 @@ impl Store {
 
     /// Deletes a user and its history; returns its id. Refuses while the user holds devices.
     pub async fn remove_user(&self, name: &str) -> Result<i64> {
-        let rows = self.query("SELECT id FROM users WHERE name = ?1", vec![name.into()]).await?;
-        let id = first(rows, |r| i64_at(r, 0))?.with_context(|| format!("no user {name:?}"))?;
-        let rows =
-            self.query("SELECT COUNT(*) FROM leases WHERE user_id = ?1 AND status != 'ended'", vec![id.into()]).await?;
-        let active = i64_at(&rows.rows[0], 0)?;
-        if active > 0 {
-            bail!("{name:?} holds {active} device(s); disable the user and wait for them to be released");
+        const ACTIVE: &str = "FROM leases WHERE user_id = (SELECT id FROM users WHERE name = ?1) AND status != 'ended'";
+        let by_name = || vec![Value::from(name)];
+        let mut stmts = assertion("user_exists", "SELECT EXISTS (SELECT 1 FROM users WHERE name = ?1)", by_name());
+        stmts.extend(assertion("user_idle", &format!("SELECT NOT EXISTS (SELECT 1 {ACTIVE})"), by_name()));
+        for table in ["apps", "runs", "leases"] {
+            stmts.push(Stmt::new(
+                format!("DELETE FROM {table} WHERE user_id = (SELECT id FROM users WHERE name = ?1)"),
+                by_name(),
+            ));
         }
-        let delete = |sql: &str| Stmt::new(sql, vec![id.into()]);
-        self.db
-            .execute(
-                vec![
-                    delete("DELETE FROM apps WHERE user_id = ?1"),
-                    delete("DELETE FROM runs WHERE user_id = ?1"),
-                    delete("DELETE FROM leases WHERE user_id = ?1"),
-                    delete("DELETE FROM users WHERE id = ?1"),
-                ],
-                true,
-            )
-            .await?;
-        Ok(id)
+        stmts.push(Stmt::new("DELETE FROM users WHERE name = ?1 RETURNING id", by_name()));
+        match self.db.execute(stmts, true).await {
+            Ok(mut out) => {
+                first(out.pop().expect("one result").returning, |r| i64_at(r, 0))?.context("removed user missing")
+            }
+            Err(e) => match failed_check(&e) {
+                Some("user_exists") => bail!("no user {name:?}"),
+                Some("user_idle") => {
+                    let active = self.count(format!("SELECT COUNT(*) {ACTIVE}"), by_name()).await?;
+                    bail!("{name:?} holds {active} device(s); disable the user and wait for them to be released")
+                }
+                _ => Err(e),
+            },
+        }
+    }
+
+    async fn count(&self, sql: impl Into<String>, params: Vec<Value>) -> Result<i64> {
+        i64_at(self.query(sql, params).await?.rows.first().context("count returned no row")?, 0)
     }
 
     // ---- usage ----
@@ -633,25 +724,90 @@ impl Store {
 
     // ---- leases ----
 
-    pub async fn insert_lease(&self, lease: &Lease) -> Result<()> {
-        self.execute_one(
-            "INSERT INTO leases (id, user_id, platform, model, device_id, driver_port, console_port, status, started_at, last_activity_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            vec![
-                lease.id.clone().into(),
-                lease.user_id.into(),
-                lease.platform.as_str().into(),
-                lease.model.clone().into(),
-                lease.device_id.clone().into(),
-                (lease.driver_port as i64).into(),
-                lease.console_port.map(|p| p as i64).into(),
-                lease.status.as_str().into(),
-                lease.started_at.into(),
-                lease.last_activity_at.into(),
-            ],
-        )
-        .await?;
-        Ok(())
+    /// Admits `lease` as `booting` in one request. The request asserts, in this order: the owner
+    /// exists and is not disabled; has budget left this month, unless unlimited; holds fewer
+    /// leases than `maxConcurrent`; the platform has fewer active leases than `capacity`; an
+    /// Android lease has a console port. Then it inserts the lease. Returns the owner as it is
+    /// after admission.
+    pub async fn admit(&self, lease: &Lease, capacity: i64) -> Result<User> {
+        let (uid, t) = (lease.user_id, lease.started_at);
+        let (from, to) = month_window(t);
+        let mut stmts = assertion("user_exists", "SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)", vec![uid.into()]);
+        stmts.extend(assertion("user_enabled", "SELECT disabled = 0 FROM users WHERE id = ?1", vec![uid.into()]));
+        stmts.extend(assertion(
+            "budget_left",
+            // `used_seconds / 60 < minutes` is `used_seconds < minutes * 60` without overflow.
+            &format!(
+                "SELECT monthly_unlimited OR (SELECT used_seconds FROM ({USAGE_SQL})) / 60 < monthly_minutes FROM users WHERE id = ?4"
+            ),
+            vec![from.into(), to.into(), t.into(), uid.into()],
+        ));
+        stmts.extend(assertion(
+            "concurrency_left",
+            "SELECT (SELECT COUNT(*) FROM leases WHERE user_id = ?1 AND status != 'ended') < max_concurrent FROM users WHERE id = ?1",
+            vec![uid.into()],
+        ));
+        stmts.extend(assertion(
+            "capacity_left",
+            "SELECT COUNT(*) < ?2 FROM leases WHERE platform = ?1 AND status != 'ended'",
+            vec![lease.platform.as_str().into(), capacity.into()],
+        ));
+        if lease.platform == Platform::Android {
+            stmts.extend(assertion(
+                "console_port_found",
+                "SELECT ?1 IS NOT NULL",
+                vec![lease.console_port.map(i64::from).into()],
+            ));
+        }
+        stmts.push(insert_lease(lease));
+        if let Err(e) = self.db.execute(stmts, true).await {
+            return Err(self.admission_refused(e, lease, capacity).await);
+        }
+        self.user_by_id(uid).await?.context("user no longer exists")
+    }
+
+    /// The message for an admission that `err` refused. Reads the store again only for the
+    /// numbers in the message.
+    async fn admission_refused(&self, err: anyhow::Error, lease: &Lease, capacity: i64) -> anyhow::Error {
+        let Some(check) = failed_check(&err).map(str::to_owned) else { return err };
+        match check.as_str() {
+            "user_exists" => return anyhow!("user no longer exists"),
+            "console_port_found" => return anyhow!("no free emulator console port in android.consolePortRange"),
+            _ => {}
+        }
+        let message = async {
+            let user = self.user_by_id(lease.user_id).await?.context("user no longer exists")?;
+            Ok(match check.as_str() {
+                "user_enabled" => anyhow!("user {:?} is disabled", user.name),
+                "budget_left" => {
+                    let t = lease.started_at;
+                    let (from, to) = month_window(t);
+                    let used = self.used_seconds(user.id, from, to, t).await?;
+                    anyhow!(
+                        "monthly budget exhausted: {:.1} of {} device-minutes used in {}",
+                        used as f64 / 60.0,
+                        user.quota.monthly_minutes,
+                        month_label(t)
+                    )
+                }
+                "concurrency_left" => {
+                    let sql = "SELECT COUNT(*) FROM leases WHERE user_id = ?1 AND status != 'ended'";
+                    let mine = self.count(sql, vec![user.id.into()]).await?;
+                    anyhow!(
+                        "you already hold {mine} device(s), your limit is {}; release one first",
+                        user.quota.max_concurrent
+                    )
+                }
+                "capacity_left" => {
+                    let platform = lease.platform.as_str();
+                    let sql = "SELECT COUNT(*) FROM leases WHERE platform = ?1 AND status != 'ended'";
+                    let in_use = self.count(sql, vec![platform.into()]).await?;
+                    anyhow!("host is full: {in_use}/{capacity} {platform} devices in use; try again later")
+                }
+                _ => err,
+            })
+        };
+        message.await.unwrap_or_else(|e: anyhow::Error| e)
     }
 
     /// The idle clock starts when the device is usable, not at admission.
@@ -680,14 +836,13 @@ impl Store {
 
     /// Ends a lease. Returns false if it had already ended. A lease that never booted is not billed.
     pub async fn end_lease(&self, id: &str, reason: &str, at: i64, billable: bool) -> Result<bool> {
-        let n = self
+        let out = self
             .execute_one(
-                "UPDATE leases SET status = 'ended', ended_at = ?2, end_reason = ?3, billable = ?4 WHERE id = ?1 AND status != 'ended'",
+                "UPDATE leases SET status = 'ended', ended_at = ?2, end_reason = ?3, billable = ?4 WHERE id = ?1 AND status != 'ended' RETURNING id",
                 vec![id.into(), at.into(), reason.into(), billable.into()],
             )
-            .await?
-            .rows_affected;
-        Ok(n > 0)
+            .await?;
+        Ok(!out.returning.rows.is_empty())
     }
 
     pub async fn lease(&self, id: &str) -> Result<Option<Lease>> {

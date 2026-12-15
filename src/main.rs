@@ -12,7 +12,7 @@ use seiji::config::{Config, IsolationMode, Platform, Quota};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{self, Pool, account_for, free_console_port};
-use seiji::store::{Store, month_window, now, parse_month};
+use seiji::store::{Store, month_label, month_window, now, parse_month};
 use seiji::{http, tenant};
 
 #[derive(Parser)]
@@ -304,7 +304,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
-    let store = Store::open(&config.db_path())?;
+    let store = Store::open(&config.db_path()).await?;
     match cmd {
         UserCmd::Add { name, quota } => {
             valid_name(&name)?;
@@ -378,14 +378,14 @@ async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
 }
 
 async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
-    let store = Store::open(&config.db_path())?;
+    let store = Store::open(&config.db_path()).await?;
     let t = now();
     let (from, to) = match month {
         Some(m) => parse_month(m)?,
         None => month_window(t),
     };
     let rows = store.usage(from, to, t).await?;
-    println!("month {}", pool::month_label(from));
+    println!("month {}", month_label(from));
     println!("{:<16} {:>10} {:>10} {:>6} {:>7}  est. USD", "user", "used min", "quota", "used%", "leases");
     let (mut total_min, mut total_usd) = (0.0, 0.0);
     for r in &rows {
@@ -427,9 +427,9 @@ fn init_tracing() {
     fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "seiji=info".into())).init();
 }
 
-fn build_pool(config: Config) -> Result<Arc<Pool>> {
+async fn build_pool(config: Config) -> Result<Arc<Pool>> {
     let config = Arc::new(config);
-    let store = Arc::new(Store::open(&config.db_path())?);
+    let store = Arc::new(Store::open(&config.db_path()).await?);
     let runner = Arc::new(Runner::new(&config)?);
     let devices: Arc<dyn Devices> = Arc::new(HostDevices::new(config.clone(), runner.clone()));
     Ok(Arc::new(Pool::new(config, store, runner, devices)))
@@ -441,7 +441,7 @@ async fn serve(config: Config) -> Result<()> {
     if config.ios.is_some() {
         share_prefs_table();
     }
-    let pool = build_pool(config)?;
+    let pool = build_pool(config).await?;
     pool.recover().await?;
     let shutdown = CancellationToken::new();
     pool.spawn_reaper(shutdown.clone());
@@ -487,7 +487,7 @@ fn share_prefs_table() {
 async fn doctor(config: Config, name: &str, platform: Platform) -> Result<()> {
     init_tracing();
     let config = Arc::new(config);
-    let store = Store::open(&config.db_path())?;
+    let store = Store::open(&config.db_path()).await?;
     let user = store.user_by_name(name).await?.with_context(|| format!("no user {name:?}"))?;
     let runner = Arc::new(Runner::new(&config)?);
     let devices = HostDevices::new(config.clone(), runner.clone());

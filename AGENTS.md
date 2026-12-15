@@ -62,6 +62,7 @@ document in the same commit.
 | `tests/e2e.rs`, `tests/runs.rs` | End-to-end tests: leases and billing; recorded runs and evidence. |
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
+| `tests/store.rs` | The store's single-request writes against `Store` directly: admission races and refusals, `end_lease`, `remove_user`, migrations. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist. |
 | `.github/workflows/` | `ci.yml` (fmt, clippy, tests); `release.yml` (attaches the Tern plugin to each published release). |
@@ -124,8 +125,11 @@ These rules protect the host. A change that breaks one of them is a security bug
 ### 4.4 Billing and admission
 
 - The `leases` table is the only source of usage. Do not add another counter.
-- Admission is atomic: the checks and the insert of the `booting` lease happen under
-  `Pool.admission`. Do not move an `await` that releases the lock between a check and the insert.
+- Admission is atomic: `Store::admit` checks the user, budget, concurrency and capacity and
+  inserts the `booting` lease in one store request. Do not move a check out of that request.
+  `Pool.admission` guards port selection up to the insert; do not release it in between.
+- A `Store` write method never reads, decides in Rust, then writes. Put the condition into the
+  SQL: `WHERE`, `RETURNING`, or a named `CHECK` assertion (see `assertion` in `src/store.rs`).
 - A lease ends exactly once, through `Store::end_lease`. Only the caller whose `end_lease`
   returns `true` destroys the device.
 - A failed boot is not billed (`boot_failed`, `billable = 0`). Every other end reason is billed.

@@ -6,8 +6,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 |---|---|
 | **Admin** | A user whose name is in `adminUsers` in the config. Admins can list users and change budgets and concurrency through the admin HTTP endpoints, list every user's devices, and get a viewer link to any user's device. Authority comes only from the config, never from client-supplied flags. An admin is still an unprivileged macOS tenant. |
 | **adb** | The Android Debug Bridge (`<android.sdkRoot>/platform-tools/adb`); all emulators on the host share one adb server on port 5037, because Maestro hardcodes that port. |
-| **Admission** | The atomic check under the admission lock (budget, concurrency, capacity, ports) that creates a `booting` lease, or fails at once because Seiji has no queue. |
-| **Admission lock** | The in-process lock of `seiji serve` that makes admission atomic, so two calls cannot both take the last slot. |
+| **Admission** | The check that creates a `booting` lease: one store request that checks the user, budget, concurrency and capacity and inserts the lease in one transaction, or fails at once because Seiji has no queue. |
+| **Admission lock** | The in-process lock of `seiji serve` around port selection and the admission request, so two calls in one process never pick the same port. |
 | **AVD** | An Android Virtual Device in `android.avdHome`; each Android model names one, and emulators start it with `-read-only` so all leases share it unchanged. |
 | **AXe** | The third-party CLI ([cameroncooke/AXe](https://github.com/cameroncooke/AXe), `axe.bin`) that taps, types, swipes and reads the accessibility tree of an iOS simulator through Apple's private accessibility and HID frameworks; `run_actions`, `inspect_screen` on iOS and the viewer's text input use it. |
 | **Budget** | The monthly device-minutes of a user (`monthlyMinutes`), counted per UTC calendar month. |
