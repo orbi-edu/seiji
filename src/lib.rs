@@ -11,6 +11,7 @@ pub mod jpeg;
 pub mod maestro;
 pub mod mcp;
 pub mod pool;
+pub mod release;
 pub mod runs;
 #[cfg(target_os = "macos")]
 pub mod simprefs;

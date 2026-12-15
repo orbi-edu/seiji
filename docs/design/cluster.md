@@ -684,7 +684,7 @@ A tag `vX.Y.Z` builds every artifact in GitHub Actions and attaches them to the 
 | `seiji-sim` | macOS arm64 | a macOS runner with the fleet's Xcode. It opens CoreSimulator and SimulatorKit at run time (`dlopen`), so it links no private framework of the build machine; the health check finds a host it does not fit. |
 | `seiji-tern-plugin-<tag>.tar.gz` | — | the existing release job |
 | `release-manifest.json` | — | the last job, after every build |
-| `release-manifest.json.sig` | — | the signing job |
+| `release-manifest.json.minisig` | — | the signing job |
 
 The manifest is the one file a node trusts:
 
@@ -697,17 +697,21 @@ The manifest is the one file a node trusts:
   "updates_from": "1.7.0",
   "host": { "macos": ">=26.0", "xcode": ">=27.2", "axe": ">=2.0.4", "rqlite": "9.x" },
   "artifacts": [
-    { "name": "seiji", "target": "aarch64-apple-darwin", "url": "https://github.com/…/seiji-1.8.0-aarch64-apple-darwin.tar.gz", "bytes": 23398672, "sha256": "…" }
+    { "name": "seiji", "target": "aarch64-apple-darwin", "url": "https://github.com/…/seiji-v1.8.0-aarch64-apple-darwin.tar.gz", "bytes": 23398672, "sha256": "…" }
   ]
 }
 ```
 
 - **Signature.** An ed25519 key (minisign format) signs the manifest. The signing job runs in a
   GitHub Environment with required reviewers, so no release is signed without a second person, and
-  the private key never reaches a node. Nodes pin the public key.
+  the private key never reaches a node. Nodes pin the public key. `seiji release verify` checks
+  it ([security.md](../security.md#release-signing)).
+- **Artifacts.** `name` is `seiji`, `seiji-sim` or `seiji-tern-plugin`; `target` is a Rust target
+  triple, or `any` for the Tern plugin.
 - **Channels.** `stable` is a full release; `canary` is a prerelease.
 - **Host requirements.** A node whose Xcode, AXe or macOS does not meet `host` does not update and
-  says why. This updater does not install Xcode, runtimes, AXe or the Android SDK.
+  says why. This updater does not install Xcode, runtimes, AXe or the Android SDK. `host` and
+  `updates_from` come from `release/requirements.json` at the tag.
 - **rqlite** has its own pinned version and checksums in the manifest. Its voters update one at a
   time, only while the others keep a majority.
 

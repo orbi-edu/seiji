@@ -68,7 +68,7 @@
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
-| R2 | not started | | needs the signing key and a GitHub Environment |
+| R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | not started | | |
 | R4 | not started | | |
 | I1–I5 | not started | | each needs approval before it runs |
@@ -422,8 +422,9 @@ Behaviour does not change.
     `seiji --help`: every container names its command.
   - The build stages run on the build platform and cross-compile (`--target`, Debian cross gcc),
     and the last stage has no `RUN`, so arm64 builds on an amd64 runner without QEMU.
-  - The context is `Cargo.toml`, `Cargo.lock`, `build.rs` and `src/` only; a new file the build
-    reads outside `src/` must go into `.dockerignore`'s allow list. No `.git`: `build.rs` falls
+  - The context is `Cargo.toml`, `Cargo.lock`, `build.rs`, `src/` and `release/signing.pub` (the
+    release key the binary pins, since R2) only; a new file the build reads outside `src/` must go
+    into `.dockerignore`'s allow list. No `.git`: `build.rs` falls
     back to the `SEIJI_COMMIT` environment variable (the `SEIJI_COMMIT` build argument) when
     `git` does not know the commit.
   - The Rust image is `rust:1.89-bookworm` (the `rust-version`); bump `RUST_VERSION` with it.
@@ -490,6 +491,39 @@ Behaviour does not change.
   older version.
 - **Done:** a dry run makes and verifies a manifest. Needs the Environment and the key, created
   by the operator or with the operator's approval.
+- **Notes:**
+  - `src/release.rs`: `Manifest` (`version`, `commit`, `channel` `Channel::Stable | Canary`,
+    `schema` `Schema { expands_to, requires_at_least }`, `updates_from`, `host` map,
+    `artifacts` `[Artifact { name, target, url, bytes, sha256 }]`; unknown fields are allowed).
+    `verify(manifest_bytes, signature_text, &key, current: Option<&semver::Version>) ->
+    Result<Verified>` checks the minisign signature first (prehashed ed25519 only, no legacy),
+    then: semantic `version` and `updates_from`, `updates_from <= version`, 40-hex `commit`,
+    64-hex `sha256`s, and `version >= current`. `Verified::artifact(name, target)` fails with
+    `release <v> has no <name> for <target>`. `parse_key(text)` takes a `.pub` file's text or the
+    base64 line and refuses the placeholder; `pinned_key()` is `release/signing.pub` embedded
+    with `include_str!`. Crates: `minisign-verify` (no dependencies) and `semver`.
+  - Schema range: `store::SCHEMA_VERSION` (the number of migrations) is `expands_to`;
+    `release::SCHEMA_REQUIRES_AT_LEAST` (0: every migration is kept) is `requires_at_least`.
+    `seiji release schema` prints both; the workflow reads them from the tag's x86_64 Linux build.
+    A contract migration must raise `SCHEMA_REQUIRES_AT_LEAST`.
+  - `release/requirements.json` holds `updates_from` and `host` (macOS, Xcode, AXe minimums, as
+    `>=X.Y` strings). Bump it in the release that needs it. The `rqlite` entry of
+    [cluster.md](cluster.md#releases) is not there yet: add it when hosts run `rqlited` (C3, C6).
+  - `release.yml`: `manifest` (after the three builds; `scripts/release-manifest.sh <tag>
+    <channel> <dist> <seiji>`; channel `canary` for a prerelease) and `sign` (environment
+    `release` unless a dry run; minisign from apt; `RELEASE_SIGNING_KEY` is the whole unencrypted
+    secret key file; signs with trusted comment `seiji <tag>`; then the tag's seiji verifies the
+    three `seiji` targets, with the pinned key, or `--key` the run's key in a dry run). `upload`
+    now also needs `sign` and attaches `release-manifest.json` and
+    `release-manifest.json.minisig`. `check` fails a non-dry run while `release/signing.pub` is
+    the placeholder. The empty-string `environment` of a dry run follows GitHub's rule that an
+    empty name means no environment; the first dry run on GitHub confirms it.
+  - For R3: the updater reads the key from `updater.json` and calls `release::parse_key` on it,
+    then `release::verify(&manifest, &sig, &key, Some(&running_version))` (or `None` with
+    `allowDowngrade`), then `verified.artifact("seiji", TARGET)` (and `seiji-sim` on macOS), and
+    checks each download's size and SHA-256 against it before the install. `manifest.host` holds
+    the strings; R3 parses the `>=` ranges. Equal versions pass `verify`; the updater skips a
+    release it already runs. R3 also checks `manifest.channel` against its own channel.
 
 ### R3. Root updater
 

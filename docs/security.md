@@ -1,6 +1,6 @@
 # Security model
 
-This document describes the trust boundaries of Seiji, the path of each credential, the invariants of the root helpers, the file and network exposure, the risks of Maestro flows, XCTest bundles and builds, the handling of recorded evidence, the viewer, the tunnels of `seiji forward`, and the known limits. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
+This document describes the trust boundaries of Seiji, the path of each credential, the invariants of the root helpers, the file and network exposure, the risks of Maestro flows, XCTest bundles and builds, the handling of recorded evidence, the viewer, the tunnels of `seiji forward`, release signing, and the known limits. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
 ## Contents
 
@@ -17,6 +17,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Uploads and downloads](#uploads-and-downloads)
 - [The viewer](#the-viewer)
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
+- [Release signing](#release-signing)
 - [Known limits](#known-limits)
 - [Operator checklist](#operator-checklist)
 
@@ -399,6 +400,28 @@ Mitigations:
 
 An open tunnel restarts its lease's idle timer every 60 s, so the lease is not released for idling while the tunnel is open. `maxLeaseMinutes` and the budget still apply, and the reaper ends the lease, and with it the tunnel, as usual.
 
+## Release signing
+
+A release's `release-manifest.json` lists every file of the release with its size and SHA-256 ([cluster.md](design/cluster.md#releases)). It is the one file that `seiji release verify`, and later the root updater, trust: the release page, its `.sha256` files and the download URLs are not trusted on their own. The release workflow signs the manifest with an ed25519 key in [minisign](https://jedisct1.github.io/minisign/) format; the signature is `release-manifest.json.minisig`.
+
+- **The public key** is `release/signing.pub` in the repository. `seiji` pins the file of the commit it is built from: `seiji release verify` uses it when `--key` is not given. Until the operator commits the real key, the file is a placeholder, and a release that is not a dry run fails in its first job.
+- **The secret key** exists only as the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`, plus an offline copy that the operator keeps. It is never in the repository, never a repository or organization secret, and never on a node.
+- **The environment** `release` has required reviewers, so no release is signed without a second person, and only `v*` tags (and `main`, for a run by hand) may use it. Only the `sign` job of `.github/workflows/release.yml` names it. A dry run uses no environment: it signs with a key made for that run, so it never reaches the release key.
+- **No password on the key.** It is made with `minisign -G -W`. A password would be a second secret in the same environment, behind the same reviewers, so it would add nothing there. Encrypt the offline copy instead.
+- **What the signature proves.** That the manifest came from the `sign` job, which a reviewer approved, of the tag's workflow. It does not prove that the code is safe: the reviewer approves the release.
+- **Rotation.** Make a new key pair, replace the secret and `release/signing.pub` together, and release. A binary built before the change pins the old key, so it checks a later release only with `--key`.
+
+Setting it up, once, as the operator:
+
+1. On a trusted machine, in a clone, make the key pair. `-f` replaces the placeholder. Keep the secret key offline, encrypted, and delete the plain file after step 3:
+   ```sh
+   minisign -G -W -f -p release/signing.pub -s seiji-release.key
+   ```
+2. In the repository's settings, create the environment `release`: add the required reviewers, turn on "Prevent self-review", and limit its deployment branches and tags to the tag pattern `v*` and the branch `main`.
+3. Add the environment secret `RELEASE_SIGNING_KEY`: the whole content of `seiji-release.key`, both lines.
+4. Commit the new `release/signing.pub` through a pull request.
+5. Check the path with a dry run; it needs neither the key nor a reviewer: `gh workflow run release.yml -f tag=<an existing tag>`. The next published release waits for a reviewer at its `sign` job.
+
 ## Known limits
 
 - **`os_user` is not tested on a real host.** On macOS it runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. On Linux, CI runs the root helpers as root, but no emulator has run as a tenant account yet. Run `seiji doctor <user>` for each user. The fallback is `isolation.mode: "shared"`, where separation between users is enforced only by Seiji.
@@ -464,5 +487,6 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 14. Set `forward.enabled` to `false` if tenants must not share the host's loopback: an open tunnel's port is open to every local account ([Tunnels](#tunnels-seiji-forward)).
 15. When a token leaks, run `seiji user rotate-token`. To stop a user at once, run `seiji user disable`.
 16. Back up `<dataDir>/seiji.db`. It holds the users, the token hashes, the usage ledger and the run index. The evidence itself is in `<dataDir>/runs`.
+17. Set up release signing before the first signed release, and keep the secret key only in the `release` environment and an offline copy ([Release signing](#release-signing)).
 
 [install.md](install.md) gives the full setup. [troubleshooting.md](troubleshooting.md) covers `seiji doctor` failures.
