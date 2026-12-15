@@ -29,7 +29,7 @@
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
 - The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either. `seiji updater` reads only its own [`updater.json`](configuration.md#the-updater-config); its `--config` names that file and has no `-c` and no `SEIJI_CONFIG`.
-- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
+- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove|update` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -45,7 +45,7 @@
 | `seiji cluster init`, `seiji node join`, `seiji node leave` | root: `sudo seiji …`; not in sudoers | They write the node's files, install and remove the services and create tenant accounts. What needs the store runs as the daemon account, in a `seiji` child process. See [security.md](security.md#the-root-commands-of-a-node). |
 | `seiji updater` | root, started by launchd (`dev.seiji.updater`) or systemd (`seiji-updater.timer`); not in sudoers | It replaces `/usr/local/bin/seiji`, which only root may write. See [`seiji updater`](#seiji-updater). |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
-| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
+| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
 | `seiji release …` | any account | It reads only the files you name. |
 
@@ -149,7 +149,7 @@ total                3264.0                          40.80
 
 ## `seiji cluster`
 
-The nodes and the model catalog, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import). `seiji cluster ca init` reads no config.
+The nodes, the model catalog and the rollouts of releases, read from and written to the store that the config's [`store`](configuration.md#store) section names (by default `<dataDir>/seiji.db`). On a single host the only node is `local`. Moving a single host's database into rqlite is [`seiji cluster import`](#seiji-cluster-import). `seiji cluster ca init` reads no config.
 
 ### `seiji cluster nodes`
 
@@ -171,13 +171,14 @@ linux-a          device   draining        -     0/4 5d7c89d0f1a2        3s ago  
 seiji cluster status [-c PATH]
 ```
 
-The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, and the catalog by platform. With `store.kind` `"rqlite"` it also asks rqlite (`/nodes`) for the Raft leader, the voters and the non-voting replicas, each with its Raft address; a node that the asked `rqlited` cannot reach is marked `(unreachable)`.
+The store, its schema version, the nodes by state with how many have a heartbeat within `cluster.workerLostSeconds`, the catalog by platform, and the newest [rollout](#seiji-cluster-update) (`-` without one). With `store.kind` `"rqlite"` it also asks rqlite (`/nodes`) for the Raft leader, the voters and the non-voting replicas, each with its Raft address; a node that the asked `rqlited` cannot reach is marked `(unreachable)`.
 
 ```text
 store           sqlite /usr/local/var/seiji/seiji.db
-schema version  7
+schema version  8
 nodes           2: 1 active, 1 draining, 0 lost, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
+rollout         -
 ```
 
 ```text
@@ -185,9 +186,10 @@ store           rqlite https://127.0.0.1:4001
 raft leader     control-1
 raft voters     control-1 control-1.example.internal:4002, mac-a mac-a.example.internal:4002, linux-a linux-a.example.internal:4002 (unreachable)
 raft replicas   -
-schema version  7
+schema version  8
 nodes           3: 2 active, 0 draining, 1 lost, 0 pending, 0 removed; 2 with a heartbeat in the last 60s
 models          3: 2 ios, 1 android
+rollout         1.8.0 running, mac-a drains (2 of 3)
 ```
 
 ### `seiji cluster drain` and `undrain`
@@ -301,6 +303,32 @@ rqlited trusts only /usr/local/etc/seiji/cluster-ca/store-ca.pem: it signs the s
 
 Node certificates come from the enrollment CA. A joining host makes its key pair and a certificate request, and the control node's [enrollment endpoint](security.md#joining-a-cluster) signs it for 30 days; every node renews its certificate 10 days before it expires.
 
+### `seiji cluster update`
+
+```sh
+seiji cluster update status [-c PATH | --remote]
+seiji cluster update approve|pause|resume|abort [-c PATH | --remote] <version>
+```
+
+A new release reaches the nodes of a cluster one at a time, canaries first, without ending a lease: its [rollout](concepts.md#rollouts). `status` lists every rollout, the newest first: its version, state, whose turn it is and the reason of a pause, the release's commit, the order of the nodes with the canaries marked, and when its state or turn last changed.
+
+```text
+1.8.0 paused, next: mac-a (1 of 3): node mac-a restarted on commit 5d7c89d0f1 after its update to 1.8.0 (commit 0a1b2c3d4e): its updater put the previous version back, or the release did not start (commit 0a1b2c3d4e)
+  order  mac-a (canary), mac-b, linux-a
+  since  42s ago
+```
+
+The turn shows as `next: <node>`, `<node> drains`, `<node> restarts`, `<node> is healthy` (it waits out `healthSeconds`, and a canary its soak time) or, when it is done, `every node`.
+
+| Command | From | To |
+|---|---|---|
+| `approve <version>` | `waiting_approval` (`cluster.updates.mode` `approve`) | `running`: the first node takes its turn when its updater asks next |
+| `pause <version>` | `running` | `paused`: no node takes a new turn. A node that drains for its turn takes leases again; a restart under way goes on. |
+| `resume <version>` | `paused` | `running`: the node at the rollout's place takes its turn again. A node whose update failed skips the release until its failed marker is deleted (see [`seiji updater`](#seiji-updater)): delete it first. |
+| `abort <version>` | `waiting_approval`, `running` or `paused` | `aborted`: no node updates to the release any more. Nodes that run it already keep it. |
+
+A rollout in another state fails with `the rollout of <version> is <state>; <command> takes a rollout that is <states>`; an unknown version with `no rollout of "<version>"; see seiji cluster update status`. `pause` and `abort` record who asked (`paused by <admin>`, `local` on the store's host).
+
 ### `seiji cluster store-cert`
 
 ```sh
@@ -354,7 +382,7 @@ seiji user add carol --monthly-minutes 600 --remote
 seiji cluster drain mac-b --remote
 ```
 
-With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
+With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
 
 The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji user add` and `seiji user rotate-token` print the new token once, and `seiji cluster token create` the new join token; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
 
@@ -363,7 +391,7 @@ The commands take the same arguments and print the same lines as on the store's 
 | ``You are not signed in. Run `seiji login --url <server>`.`` | No credential: run `seiji login` |
 | ``the server refused the token; run `seiji login --url <server>` `` | The token is wrong, or its user is disabled or removed |
 | `admin access required` | The token's user is not in `adminUsers` |
-| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
+| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
 
 `seiji user remove --remote` deletes the user's builds and runs in the server's `dataDir`.
 
@@ -709,10 +737,10 @@ A run takes these steps, and stops at the first that says no. The running versio
 
 1. Fetch `release-manifest.json` and its `.minisig` from `manifestUrl`, over HTTPS.
 2. Check the signature with `publicKey` (default: the key the binary pins), and the fields, as [`seiji release verify`](#seiji-release) does. A release older than the running version is refused, unless `allowDowngrade` is `true`.
-3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before.
+3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before. It tells the daemon that it skips the release, so that a cluster's rollout pauses when it is this node's turn.
 4. Check the host requirements of the manifest's `host`, each a `>=X.Y` string: `macos` (`sw_vers -productVersion`), `xcode` (`xcodebuild -version`) and `axe` (`axe --version`), run as `nobody`. Linux checks none of them, and a requirement the updater does not know is not checked.
-5. Defer outside `windowHours` (UTC).
-6. Ask the daemon on `questionSocket` whether it may restart now. It may when it has no active lease. No answer defers too.
+5. Defer outside `windowHours` (UTC). In a cluster it first tells the daemon, so that the node keeps its rollout turn; it does not restart, whatever the answer.
+6. Ask the daemon on `questionSocket` whether it may restart now for this release (its version, commit and schema range). A single host may when it has no active lease. A node of a cluster may when it holds the release's [rollout](concepts.md#rollouts) turn and its leases have ended; the first node whose updater asks starts the rollout. No answer defers too.
 7. Download the target's files (`seiji`, and `seiji-sim` when `simBin` is set), check each size and SHA-256 against the manifest, and unpack them into a staging directory in `installDir`. Ask the daemon again, since the download takes a while.
 8. Keep the running version's files in `<installDir>/<running version>/` for a rollback, move the new ones to `<installDir>/<version>/`, then install each file: a copy to `<bin>.new`, then a rename over `<bin>`.
 9. Restart the daemon with `restartCommand`. Within `healthTimeoutSeconds`, the installed `seiji --version` must print `seiji <version> (<first 10 of the commit>)` and `healthUrl` must answer `2xx`. Otherwise, or when the install or the restart fails, it puts the previous version back, restarts the daemon, writes the reason to `<installDir>/failed/<version>`, and exits 1.
@@ -724,7 +752,7 @@ It logs each decision on stderr, one line each, and ends with one of:
 |---|---|---|
 | `installed <version>` | 0 | The release is installed and healthy. |
 | `up to date: this host runs <version>` | 0 | Nothing newer. |
-| `deferred: <reason>` | 0 | Outside the window, the daemon has active leases or does not answer, or another run holds the lock. A later run tries again. |
+| `deferred: <reason>` | 0 | Outside the window, the daemon has active leases or does not answer, the cluster's rollout holds this node back (`the cluster's rollout: <why>; not now`), or another run holds the lock. A later run tries again. |
 | `skipped: <reason>` | 0 | Another channel, a host requirement not met, `updates_from`, or a release that failed before. Delete `<installDir>/failed/<version>` to try that release again. |
 | `refusing the release: <reason>` | 1 | A bad signature, another key, an older version. Nothing changed. |
 | `release <version> failed (<reason>); <previous> is back` | 1 | Rolled back. The reason is `not healthy within <n> s: …`, or the install or restart error. |

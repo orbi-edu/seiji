@@ -97,6 +97,63 @@ pub struct Cluster {
     /// Enrollment: this node holds the enrollment CA, signs the certificates of joining nodes
     /// and renews node certificates. Needs `nodeApi`; a node of any role may hold it.
     pub enrollment: Option<Enrollment>,
+    /// The rollout of a new release over the nodes ([`crate::rollout`]). The node that finds a
+    /// release first writes its values into the release's rollout.
+    #[serde(default)]
+    pub updates: Updates,
+}
+
+/// How a release rolls out over the cluster: one node at a time, canaries first.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Updates {
+    /// `approve`: a rollout waits for `seiji cluster update approve`; `auto`: it starts at once.
+    #[serde(default)]
+    pub mode: UpdateMode,
+    /// The nodes that update first, in order. Empty: the node with the fewest active leases.
+    #[serde(default)]
+    pub canary: Vec<String>,
+    /// How long a canary runs the new release before the next node's turn.
+    #[serde(default = "default_soak_minutes")]
+    pub soak_minutes: u64,
+    /// With `healthSeconds`: how long the node in turn may go without its updater asking before
+    /// any node pauses the rollout. A node whose leases have not ended keeps its turn while its
+    /// updater asks; no lease ends for an update.
+    #[serde(default = "default_drain_max_minutes")]
+    pub drain_max_minutes: u64,
+    /// How long a node has, from its restart, to heartbeat with the release's commit.
+    #[serde(default = "default_health_seconds")]
+    pub health_seconds: u64,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self {
+            mode: UpdateMode::default(),
+            canary: Vec::new(),
+            soak_minutes: default_soak_minutes(),
+            drain_max_minutes: default_drain_max_minutes(),
+            health_seconds: default_health_seconds(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    #[default]
+    Approve,
+    Auto,
+}
+
+fn default_soak_minutes() -> u64 {
+    30
+}
+fn default_drain_max_minutes() -> u64 {
+    60
+}
+fn default_health_seconds() -> u64 {
+    300
 }
 
 /// The enrollment listener and the enrollment CA's files ([`crate::join`]).
@@ -164,6 +221,7 @@ static SINGLE_HOST: LazyLock<Cluster> = LazyLock::new(|| Cluster {
     worker_lost_seconds: default_worker_lost(),
     node_api: None,
     enrollment: None,
+    updates: Updates::default(),
 });
 
 /// A node id: 1-63 chars of `[a-z0-9-]`, not starting with `-`.
@@ -819,6 +877,12 @@ impl Config {
                     }
                     None => {}
                 }
+            }
+            if let Some(id) = c.updates.canary.iter().find(|id| !valid_node_id(id)) {
+                bail!("cluster.updates.canary: {id:?} is not a node id");
+            }
+            if c.updates.health_seconds == 0 || c.updates.drain_max_minutes == 0 {
+                bail!("cluster.updates.healthSeconds and cluster.updates.drainMaxMinutes must be > 0");
             }
         }
         if config.data_dir.is_relative() {

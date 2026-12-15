@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use common::*;
 use seiji::config::Platform;
-use seiji::updater::{self, Answer, Host, Outcome, TARGET, UpdaterConfig};
+use seiji::updater::{self, Answer, Host, Outcome, Question, TARGET, UpdaterConfig};
 
 const COMMIT: &str = "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d";
 const OLD_SEIJI: &str = "#!/bin/sh\necho 'seiji 1.0.0 (0000000000)'\n";
@@ -386,8 +386,15 @@ async fn a_daemon_with_an_active_lease_defers_the_update() {
     let alice = w.env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     let lease = w.env.pool.acquire(&alice, Platform::Ios, None, &Default::default()).await.unwrap();
 
-    let answer = updater::ask(&w.config.question_socket).await.unwrap();
-    assert_eq!(answer, Answer { active_leases: 1, draining: false, may_restart: false });
+    let question = Question {
+        version: "1.1.0".into(),
+        commit: COMMIT.into(),
+        schema: seiji::release::Schema { expands_to: 4, requires_at_least: 0 },
+        skipped: None,
+        outside_window: false,
+    };
+    let answer = updater::ask(&w.config.question_socket, &question).await.unwrap();
+    assert_eq!(answer, Answer { active_leases: 1, draining: false, may_restart: false, wait: None });
     match w.run("1.0.0").await.unwrap() {
         Outcome::Deferred(why) => assert!(why.contains("1 active lease"), "{why}"),
         other => panic!("{other:?}"),

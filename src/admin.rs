@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cluster::{ACTIVE, CatalogModel, DRAINING, ModelSpec};
 use crate::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota, Role};
+use crate::rollout::{ABORTED, PAUSED, RUNNING, Rollout, WAITING_APPROVAL};
 use crate::store::{
     JoinToken, Store, User, failed_check, join_token_id, join_token_id_of, month_label, month_window, now, parse_month,
 };
@@ -685,4 +686,80 @@ pub async fn remove_model(store: &Store, name: &str) -> Result<Done> {
         return Err(AdminError::NotFound(format!("no model {name:?} in the catalog")));
     }
     done(format!("model {name} removed; its leases run to their end"))
+}
+
+// ---- rollouts ----
+
+/// Every rollout, the newest first, as `seiji cluster update status` shows them.
+#[derive(Serialize, Deserialize)]
+pub struct Rollouts {
+    pub rollouts: Vec<Rollout>,
+}
+
+pub async fn rollouts(store: &Store) -> Result<Rollouts> {
+    Ok(Rollouts { rollouts: store.rollouts().await? })
+}
+
+/// What `seiji cluster update approve|pause|resume|abort` does to a rollout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolloutChange {
+    /// `waiting_approval` to `running`.
+    Approve,
+    /// `running` to `paused`: no node takes a new turn; the node in turn keeps a restart under
+    /// way and lets go of a turn it has not restarted for.
+    Pause,
+    /// `paused` to `running`: the node at the rollout's position takes its turn again.
+    Resume,
+    /// Any unfinished state to `aborted`: no node updates to it any more.
+    Abort,
+}
+
+impl RolloutChange {
+    pub fn parse(verb: &str) -> Option<Self> {
+        Some(match verb {
+            "approve" => Self::Approve,
+            "pause" => Self::Pause,
+            "resume" => Self::Resume,
+            "abort" => Self::Abort,
+            _ => return None,
+        })
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Abort => "abort",
+        }
+    }
+}
+
+/// Changes the state of the rollout of `version`; `by` is the admin who asks.
+pub async fn change_rollout(store: &Store, version: &str, change: RolloutChange, by: &str) -> Result<Done> {
+    let (from, to, reason, message): (&[&str], _, _, _) = match change {
+        RolloutChange::Approve => (&[WAITING_APPROVAL], RUNNING, None, "approved: the first node takes its turn"),
+        RolloutChange::Pause => {
+            (&[RUNNING], PAUSED, Some(format!("paused by {by}")), "paused: no node takes a new turn")
+        }
+        RolloutChange::Resume => (&[PAUSED], RUNNING, None, "resumed: the next node takes its turn"),
+        RolloutChange::Abort => (
+            &[WAITING_APPROVAL, RUNNING, PAUSED],
+            ABORTED,
+            Some(format!("aborted by {by}")),
+            "aborted: no node updates to it any more",
+        ),
+    };
+    if !store.set_rollout_state(version, from, to, reason.as_deref(), now()).await? {
+        return Err(match store.rollouts().await?.into_iter().find(|r| r.version == version) {
+            None => AdminError::NotFound(format!("no rollout of {version:?}; see `seiji cluster update status`")),
+            Some(r) => AdminError::Conflict(format!(
+                "the rollout of {version} is {}; {} takes a rollout that is {}",
+                r.state,
+                change.verb(),
+                from.join(" or ")
+            )),
+        });
+    }
+    done(format!("rollout of {version} {message}"))
 }

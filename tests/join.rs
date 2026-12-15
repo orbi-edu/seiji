@@ -445,7 +445,7 @@ impl HostOps for FakeOps {
         self.call("daemon");
         let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(config)?)?;
         let stop = CancellationToken::new();
-        let node = start_node(&config, &self.base, FakeDevices::default(), &stop).await;
+        let node = start_node(&config, &self.base, FakeDevices::default(), stop.clone(), None).await;
         *self.daemon.lock().unwrap() = Some((node.pool, node.url, stop));
         Ok(())
     }

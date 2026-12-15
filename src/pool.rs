@@ -89,6 +89,11 @@ pub struct Pool {
     fenced: AtomicBool,
     /// When the next retention pass is due (Unix seconds).
     next_retention: StdMutex<i64>,
+    /// The commit this node runs and reports in its heartbeat: the binary's.
+    pub(crate) commit: String,
+    /// The release whose rollout turn this process took, kept, or found itself healthy in. A
+    /// node in turn that does not hold it here has restarted since ([`Pool::rollout_job`]).
+    pub(crate) rollout_held: StdMutex<Option<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,7 +249,15 @@ impl Pool {
             peers: Default::default(),
             fenced: AtomicBool::new(false),
             next_retention: StdMutex::new(0),
+            commit: crate::COMMIT.unwrap_or("unknown").to_string(),
+            rollout_held: StdMutex::new(None),
         }
+    }
+
+    /// The same pool on another commit: a test starts a node as if it ran another build.
+    pub fn with_commit(mut self, commit: &str) -> Self {
+        self.commit = commit.to_string();
+        self
     }
 
     pub fn account(&self, user: &User) -> Result<Account> {

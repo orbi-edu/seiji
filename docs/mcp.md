@@ -1762,15 +1762,15 @@ Lowering `max_concurrent` blocks new acquisitions but does not evict already-hel
 
 ### The admin API of the CLI
 
-These routes do what `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove` do on the store's host; the CLI calls them with `--remote` ([cli.md](cli.md#remote-mode)). They run the same code, so the checks and the messages are the same. Each needs a bearer token of a user in `adminUsers`. Users are named in the path by name (`[a-z0-9-]`), not by id as in `PUT /v1/admin/users/{id}/limits`. Bodies are JSON, and an unknown field is an error. A change answers `200` `{"message": "<what the CLI prints>"}`. Every route can answer:
+These routes do what `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove|update` do on the store's host; the CLI calls them with `--remote` ([cli.md](cli.md#remote-mode)). They run the same code, so the checks and the messages are the same. Each needs a bearer token of a user in `adminUsers`. Users are named in the path by name (`[a-z0-9-]`), not by id as in `PUT /v1/admin/users/{id}/limits`. Bodies are JSON, and an unknown field is an error. A change answers `200` `{"message": "<what the CLI prints>"}`. Every route can answer:
 
 | Status | Body | Cause |
 |---|---|---|
 | `400` | `{"error": "..."}` | A body that is not valid JSON of the route, or a value the command refuses (a bad name, a quota below its minimum, a bad month, a model without its fields) |
 | `401` | plain text | Missing, invalid or disabled token |
 | `403` | `{"error": "admin access required"}` | The caller is not in `adminUsers`. The route changes nothing |
-| `404` | `{"error": "no user \"<name>\""}`, ``{"error": "no node \"<node>\"; see `seiji cluster nodes`"}``, `{"error": "no model \"<name>\" in the catalog"}` or ``{"error": "no join token \"<id>\"; see `seiji cluster token list`"}`` | No such user, node, model or join token |
-| `409` | `{"error": "..."}` | The store refuses: all seats are taken, the name is in use, the user holds devices, the tenant account of `os_user` isolation is missing, the node is not in the state the change needs, a node to remove holds leases or is the last Raft voter, or the answering node does not enroll nodes |
+| `404` | `{"error": "no user \"<name>\""}`, ``{"error": "no node \"<node>\"; see `seiji cluster nodes`"}``, `{"error": "no model \"<name>\" in the catalog"}`, ``{"error": "no join token \"<id>\"; see `seiji cluster token list`"}`` or ``{"error": "no rollout of \"<version>\"; see `seiji cluster update status`"}`` | No such user, node, model, join token, rollout or rollout change |
+| `409` | `{"error": "..."}` | The store refuses: all seats are taken, the name is in use, the user holds devices, the tenant account of `os_user` isolation is missing, the node is not in the state the change needs, a node to remove holds leases or is the last Raft voter, the answering node does not enroll nodes, or the rollout is not in the state the change needs |
 | `500` | `{"error": "..."}` | The store failed |
 
 #### `POST /v1/admin/users`
@@ -1858,6 +1858,20 @@ The model catalog, as `seiji cluster models`: `{"models": [{"name": "iphone-16",
 #### `PUT /v1/admin/models/{name}` and `DELETE /v1/admin/models/{name}`
 
 `PUT` adds the model or replaces the one of that name, as `seiji cluster models set`. The body is `{"platform": "ios", "device_type": "…", "runtime": "…"}` or `{"platform": "android", "avd": "…"}`. Model names have 1 to 64 characters of `[a-z0-9._-]`. `DELETE` removes it; its leases run to their end.
+
+#### `GET /v1/admin/rollouts`
+
+Every [rollout](concepts.md#rollouts), the newest first, as `seiji cluster update status`:
+
+```json
+{"rollouts": [{"version": "1.8.0", "commit": "0a1b2c3d…", "state": "running", "order": ["mac-a", "mac-b", "linux-a"], "canaries": 1, "soak_seconds": 1800, "drain_seconds": 3600, "health_seconds": 300, "position": 1, "current": "mac-b", "asked_at": 1797000120, "restart_at": null, "healthy_at": null, "created_at": 1796990000, "since": 1797000000, "reason": null}]}
+```
+
+`state` is `waiting_approval`, `running`, `paused`, `done` or `aborted`. `order` lists the node ids, the first `canaries` of them canaries. `position` is the index in `order` of the node whose turn is now or next; `current` is the node that holds the turn, or `null`. `asked_at`, `restart_at` and `healthy_at` are when the updater of the node in turn (or next) last asked, when the node was last told it may restart, and when it came back healthy on the release's commit. `since` is when the state or the turn last changed. Times are Unix seconds. `soak_seconds`, `drain_seconds` and `health_seconds` come from the `cluster.updates` of the node that started the rollout ([configuration.md](configuration.md#cluster)).
+
+#### `POST /v1/admin/rollouts/{version}/{change}`
+
+`{change}` is `approve`, `pause`, `resume` or `abort`, as [`seiji cluster update`](cli.md#seiji-cluster-update). No body. A rollout in another state answers `409` `the rollout of <version> is <state>; <change> takes a rollout that is <states>`; another `{change}` answers `404`.
 
 ### `GET /v1/admin/leases`
 
