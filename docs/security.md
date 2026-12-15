@@ -6,6 +6,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 
 - [Trust boundaries](#trust-boundaries)
 - [Credentials](#credentials)
+- [The admin API](#the-admin-api)
 - [Root helper invariants](#root-helper-invariants)
 - [The daemon account](#the-daemon-account)
 - [Filesystem layout and permissions](#filesystem-layout-and-permissions)
@@ -65,7 +66,7 @@ flowchart LR
 | Boundary | Control |
 |---|---|
 | Agent → edge | TLS at the proxy. Seiji itself serves plain HTTP. |
-| Edge → daemon | A bearer token on `/mcp`, `POST /v1/apps`, `GET /v1/runs/{run_id}/...`, `GET /v1/me`, `/v1/admin/...` and `/v1/leases/{lease_id}/...`. A missing, unknown or disabled token gets `401`. The admin endpoints (`GET /v1/admin/users`, `PUT /v1/admin/users/{id}/limits`, `GET /v1/admin/leases`, `POST /v1/admin/leases/{lease_id}/viewer`, `GET` and `PUT /v1/admin/viewer`, `GET /v1/admin/viewer/trace`) also require the user's name to be in `adminUsers`; non-admin users get `403`. Admin authority comes only from the operator-controlled config, never from client-supplied flags. No endpoint grants or changes roles, creates users, reveals tokens or changes global host capacity. `PUT /v1/admin/viewer` changes four viewer settings until the next restart: the gesture pacing cap, whether pages may use WebRTC on the UDP ports that `seiji.json` already sets (it cannot open other ports or add addresses), the viewer trace, and the frame rate of every stream (1–60, as in `seiji.json`). The trace is a daemon-owned file (`<dataDir>/viewer-trace.jsonl`, mode `600`, at most 64 MiB) with every viewer's timings, of every user: no touch coordinates, keys or text, but it does show when each user's viewer was open and active. Seiji logs each change with the admin. `/mcp` checks the `Host` header against `listen.allowedHosts`. `POST /v1/apps` has a body limit of `maxUploadBytes`. The viewer routes (`/view/...`) use a session cookie instead of the token (see [The viewer](#the-viewer)). `GET /healthz` is open. |
+| Edge → daemon | A bearer token on `/mcp`, `POST /v1/apps`, `GET /v1/runs/{run_id}/...`, `GET /v1/me`, `/v1/admin/...` and `/v1/leases/{lease_id}/...`. A missing, unknown or disabled token gets `401`. Every admin endpoint (`/v1/admin/...`) also requires the user's name to be in `adminUsers`; non-admin users get `403`, and the request changes nothing. Admin authority comes only from the operator-controlled config, never from client-supplied flags. No endpoint grants or changes roles or changes global host capacity; [the admin API](#the-admin-api) lists what an admin token can do. `PUT /v1/admin/viewer` changes four viewer settings until the next restart: the gesture pacing cap, whether pages may use WebRTC on the UDP ports that `seiji.json` already sets (it cannot open other ports or add addresses), the viewer trace, and the frame rate of every stream (1–60, as in `seiji.json`). The trace is a daemon-owned file (`<dataDir>/viewer-trace.jsonl`, mode `600`, at most 64 MiB) with every viewer's timings, of every user: no touch coordinates, keys or text, but it does show when each user's viewer was open and active. Seiji logs each change with the admin. `/mcp` checks the `Host` header against `listen.allowedHosts`. `POST /v1/apps` has a body limit of `maxUploadBytes`. The viewer routes (`/view/...`) use a session cookie instead of the token (see [The viewer](#the-viewer)). `GET /healthz` is open. |
 | User → user (in Seiji) | Every lease operation checks that the lease belongs to the caller ("no active lease ... for you"). A build is found by id and owner together ("no uploaded app ..."). A run is found by id and owner together (`no run "r_..." for you`, HTTP `404` on the downloads). |
 | Daemon → root | sudoers allows `seiji` to run only `seiji exec-as *` and `seiji kill-as *`, with `-n` and `env_reset`. The helpers never read the config. They refuse every account that is not a valid tenant account. |
 | Daemon → root updater | The updater is a root job of launchd or systemd, not in sudoers. It reads only its root-owned `updater.json` and the signed release. The daemon answers one question on a unix socket, whether it may restart now, which sets only when the updater installs ([The root updater](#the-root-updater)). |
@@ -78,7 +79,7 @@ flowchart LR
 
 | Credential | Stored in | Used by | Shown |
 |---|---|---|---|
-| User token | `users.token_hash`: the SHA-256 (hex) of the token only. The plaintext is in the agent's MCP client config, and on a developer's Mac in the login keychain after `seiji login`. | the auth middleware | Once, by `seiji user add` or `seiji user rotate-token`. |
+| User token | `users.token_hash`: the SHA-256 (hex) of the token only. The plaintext is in the agent's MCP client config, and on a developer's Mac in the login keychain after `seiji login`. | the auth middleware | Once, by `seiji user add` or `seiji user rotate-token`: on the store's host, or with `--remote` in the answer of `POST /v1/admin/users` or `POST /v1/admin/users/{name}/token` (`Cache-Control: no-store`). |
 | Client token on a developer's Mac | `seiji login` stores it in the macOS login keychain: a generic password with service `seiji` and the server URL as account. `~/Library/Application Support/seiji/client.json` holds only `{url, user}`, no token. `seiji logout` deletes both. | `seiji token print`, the Tern plugin | `seiji token print` prints it on request. |
 | Viewer ticket | Server memory only. 64 hex characters, single use, valid 60 s. | `GET /view/open/{ticket}` | In the viewer link, once. |
 | Viewer session secret | Server memory: only its SHA-256. The browser keeps it in the `seiji_view` cookie. | every `/view/s/{sid}/...` request | Never; it is set as an `HttpOnly` cookie. |
@@ -91,10 +92,23 @@ Tokens:
 - The server hashes the presented token and looks up the hash. It never stores or logs the plaintext. The auth middleware logs only database errors.
 - `seiji user rotate-token <user>` makes a new token. The old token stops working at the next request.
 - `seiji user disable <user>` refuses the token at once and releases the user's devices within 15 s.
-- A token has no expiry and no role. Every user has the same 23 tools. User management needs the `seiji` CLI on the host with access to the database.
+- A token has no expiry and no role. Every user has the same 23 tools. User management needs the `seiji` CLI on the host with access to the database, or a token of a user in `adminUsers` ([the admin API](#the-admin-api)).
 - Seiji has no rate limit on failed authentications. A random 256-bit token is not practical to guess. Add rate limits at the proxy if you need them.
 - Agent clients keep the token in their MCP config (for example the `--header` of `claude mcp add`). Treat that file as a secret. [mcp.md](mcp.md#client-setup) shows the client setup.
 - On a developer's Mac, `seiji login --url <server>` reads the token from stdin (no echo on a terminal), checks it with `GET /v1/me`, and stores it in the login keychain. `seiji token print` gives it to the Tern plugin, which keeps it in memory only. `SEIJI_URL` and `SEIJI_TOKEN` override the keychain; use them only in CI and tests. See [cli.md](cli.md#seiji-login).
+
+## The admin API
+
+The admin API is the `/v1/admin/...` routes ([mcp.md](mcp.md#the-admin-api-of-the-cli)). `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` call it with `--remote` and the token of `seiji login` ([cli.md](cli.md#remote-mode)). Only a user whose name is in `adminUsers` may call it; `adminUsers` changes only in the config and with a restart, and no route changes it. Over the network, an admin token can:
+
+- add users, up to `seats`, and receive each new token once; rotate any user's token, and receive the new one once;
+- disable, enable and remove any user, the admin included. Removing deletes the user's usage history, builds and runs; it refuses while the user holds devices;
+- change any user's quota, unlimited budget included;
+- read every user's usage, quotas and active leases, and watch or drive any user's iOS screen ([The viewer](#the-viewer));
+- drain and undrain nodes, and add, change and remove catalog models;
+- change the viewer settings of `PUT /v1/admin/viewer` and read the viewer trace, diagnosis and recordings.
+
+It cannot read a stored token (the store has only their SHA-256s), make a user an admin, change `seats`, capacity or any other config key, create or change tenant accounts (`seiji tenant provision` stays root on the host), reach the root helpers, or run `seiji cluster status` or `import`. A token returned by `add` or `rotate-token` is in that one answer only: the server does not log it, and a later list never carries it. Treat an admin token like the database itself: whoever holds it controls every user and every node's admission. Keep `adminUsers` short, and rotate an admin token that may have leaked.
 
 ## Root helper invariants
 

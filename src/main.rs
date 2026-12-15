@@ -8,12 +8,15 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 
-use seiji::cluster::{self, ACTIVE, CatalogModel, DRAINING, ModelSpec};
-use seiji::config::{AndroidModel, Config, IosModel, IsolationMode, Platform, Quota, StoreKind};
+use reqwest::Method;
+use seiji::admin::{self, Done, Model, Models, NewToken, Nodes, QuotaChange, Usage, Users};
+use seiji::client::AdminApi;
+use seiji::cluster::{self, ACTIVE, DRAINING};
+use seiji::config::{Config, Platform, StoreKind};
 use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
-use seiji::pool::{self, Pool, account_for, free_console_port};
-use seiji::store::{Store, month_label, month_window, now, parse_month};
+use seiji::pool::{Pool, account_for, free_console_port};
+use seiji::store::Store;
 use seiji::{http, node_api, tenant};
 
 #[derive(Parser)]
@@ -34,6 +37,14 @@ struct ConfigArg {
     config: PathBuf,
 }
 
+#[derive(Args)]
+struct RemoteArg {
+    /// Act through the admin API of the server `seiji login` signed in to, with its token,
+    /// instead of on the store of this host's config. Accepted before or after the subcommand.
+    #[arg(long, global = true)]
+    remote: bool,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the MCP server.
@@ -42,6 +53,8 @@ enum Cmd {
     User {
         #[command(flatten)]
         config: ConfigArg,
+        #[command(flatten)]
+        remote: RemoteArg,
         #[command(subcommand)]
         cmd: UserCmd,
     },
@@ -49,6 +62,8 @@ enum Cmd {
     Usage {
         #[command(flatten)]
         config: ConfigArg,
+        #[command(flatten)]
+        remote: RemoteArg,
         /// YYYY-MM (UTC); current month by default.
         #[arg(long)]
         month: Option<String>,
@@ -70,6 +85,8 @@ enum Cmd {
     Cluster {
         #[command(flatten)]
         config: ConfigArg,
+        #[command(flatten)]
+        remote: RemoteArg,
         #[command(subcommand)]
         cmd: ClusterCmd,
     },
@@ -227,19 +244,15 @@ fn parse_max_builds(s: &str) -> Result<MaxBuilds, String> {
 }
 
 impl QuotaFlags {
-    fn apply(&self, base: Quota) -> Result<Quota> {
-        let q = Quota {
-            monthly_minutes: self.monthly_minutes.unwrap_or(base.monthly_minutes),
-            monthly_unlimited: self.monthly_unlimited.unwrap_or(base.monthly_unlimited),
-            max_concurrent: self.max_concurrent.unwrap_or(base.max_concurrent),
-            max_lease_minutes: self.max_lease_minutes.unwrap_or(base.max_lease_minutes),
-            idle_minutes: self.idle_minutes.unwrap_or(base.idle_minutes),
-            max_builds: self.max_builds.map_or(base.max_builds, |m| m.0),
-        };
-        if !q.is_valid() {
-            bail!("quotas must be positive (monthly-minutes may be 0)");
+    fn change(&self) -> QuotaChange {
+        QuotaChange {
+            monthly_minutes: self.monthly_minutes,
+            monthly_unlimited: self.monthly_unlimited,
+            max_concurrent: self.max_concurrent,
+            max_lease_minutes: self.max_lease_minutes,
+            idle_minutes: self.idle_minutes,
+            max_builds: self.max_builds.map(|m| m.0),
         }
-        Ok(q)
     }
 }
 
@@ -341,20 +354,6 @@ enum ModelsCmd {
     Remove { name: String },
 }
 
-fn valid_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 32
-        || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
-        bail!("user names must be 1-32 chars of [a-z0-9-]");
-    }
-    Ok(())
-}
-
-fn os_user_for(config: &Config, name: &str) -> String {
-    format!("{}{name}", config.isolation.user_prefix)
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if !matches!(cli.cmd, Cmd::ExecAs(_) | Cmd::ExecDrop(_) | Cmd::KillAs { .. }) {
@@ -367,9 +366,9 @@ fn main() -> Result<()> {
         Cmd::ExecDrop(a) => tenant::exec_drop(a.into()),
         Cmd::KillAs { user, pgid, signal } => tenant::kill_as(&user, pgid, signal),
         Cmd::Tenant { cmd: TenantCmd::Provision { config, name } } => {
-            valid_name(&name)?;
+            admin::valid_name(&name)?;
             let config = Config::load(&config.config)?;
-            let account = tenant::provision(&os_user_for(&config, &name))?;
+            let account = tenant::provision(&admin::os_user_for(&config, &name))?;
             println!(
                 "{} account {} ready (uid {}, home {})",
                 tenant::OS_NAME,
@@ -380,14 +379,17 @@ fn main() -> Result<()> {
             println!("next: seiji user add {name}");
             Ok(())
         }
-        Cmd::User { config, cmd } => runtime()?.block_on(user_cmd(&Config::load(&config.config)?, cmd)),
-        Cmd::Usage { config, month } => runtime()?.block_on(usage(&Config::load(&config.config)?, month.as_deref())),
+        Cmd::User { config, remote, cmd } => {
+            runtime()?.block_on(async { user_cmd(&Target::open(&config, &remote).await?, cmd).await })
+        }
+        Cmd::Usage { config, remote, month } => {
+            runtime()?.block_on(async { usage(&Target::open(&config, &remote).await?, month.as_deref()).await })
+        }
         Cmd::Serve(config) => runtime()?.block_on(serve(Config::load(&config.config)?)),
         Cmd::Doctor { config, user, platform } => {
             runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
         }
-        Cmd::Cluster { cmd: ClusterCmd::Ca { cmd: CaCmd::Init { dir } }, .. } => ca_init(&dir),
-        Cmd::Cluster { config, cmd } => runtime()?.block_on(cluster_cmd(&Config::load(&config.config)?, cmd)),
+        Cmd::Cluster { config, remote, cmd } => runtime()?.block_on(cluster_cmd(&config, &remote, cmd)),
         Cmd::Login { url } => runtime()?.block_on(seiji::client::login(&url)),
         Cmd::Logout => seiji::client::logout(),
         Cmd::Token { cmd: TokenCmd::Print { json } } => seiji::client::token_print(json),
@@ -452,78 +454,105 @@ fn release_verify(
     Ok(())
 }
 
-async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
-    let store = Store::open(config).await?;
-    match cmd {
-        UserCmd::Add { name, quota } => {
-            valid_name(&name)?;
-            let quota = quota.apply(config.default_quota)?;
-            let os_user = match config.isolation.mode {
-                IsolationMode::OsUser => {
-                    let os_user = os_user_for(config, &name);
-                    tenant::validate_tenant(&os_user)
-                        .with_context(|| format!("run `sudo seiji tenant provision {name}` first"))?;
-                    Some(os_user)
-                }
-                IsolationMode::Shared => None,
-            };
-            let (user, token) = store.add_user(&name, os_user.as_deref(), quota, config.seats).await?;
-            println!("user {} added", user.name);
-            println!("token (shown once): {token}");
+/// Where `seiji user`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` act: the
+/// store of this host's config, or the admin API of the server signed in to (`--remote`).
+enum Target {
+    Local { config: Box<Config>, store: Store },
+    Remote(AdminApi),
+}
+
+impl Target {
+    async fn open(config: &ConfigArg, remote: &RemoteArg) -> Result<Self> {
+        if remote.remote {
+            return Ok(Target::Remote(AdminApi::signed_in()?));
         }
-        UserCmd::List => {
-            println!(
-                "{:<16} {:<20} {:>10} {:>5} {:>9} {:>6} {:>6}  status",
-                "name", "os account", "min/mo", "conc", "lease-min", "idle", "builds"
-            );
-            for u in store.users().await? {
-                let budget = if u.quota.monthly_unlimited {
-                    "unlimited".to_string()
-                } else {
-                    u.quota.monthly_minutes.to_string()
-                };
-                println!(
-                    "{:<16} {:<20} {:>10} {:>5} {:>9} {:>6} {:>6}  {}",
-                    u.name,
-                    u.os_user.as_deref().unwrap_or("-"),
-                    budget,
-                    u.quota.max_concurrent,
-                    u.quota.max_lease_minutes,
-                    u.quota.idle_minutes,
-                    config.max_builds(&u.quota),
-                    if u.disabled { "disabled" } else { "active" }
-                );
-            }
-            println!("seats: {}/{}", store.users().await?.len(), config.seats);
-        }
-        UserCmd::Set { name, quota } => {
-            let user = store.user_by_name(&name).await?.with_context(|| format!("no user {name:?}"))?;
-            store.set_quota(&name, quota.apply(user.quota)?).await?;
-            println!("updated {name}");
-        }
-        UserCmd::Disable { name } => {
-            store.set_disabled(&name, true).await?;
-            println!("disabled {name}; held devices are released within {}s", pool::REAP_INTERVAL.as_secs());
-        }
-        UserCmd::Enable { name } => {
-            store.set_disabled(&name, false).await?;
-            println!("enabled {name}");
-        }
-        UserCmd::RotateToken { name } => {
-            println!("new token for {name} (shown once): {}", store.rotate_token(&name).await?)
-        }
-        UserCmd::Remove { name } => {
-            let id = store.remove_user(&name).await?;
-            for kind in ["apps", "runs"] {
-                let dir = config.data_dir.join(kind).join(id.to_string());
-                if dir.exists() {
-                    std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
-                }
-            }
-            println!("removed {name} (its tenant account, if any, is left in place)");
-        }
+        let config = Config::load(&config.config)?;
+        let store = Store::open(&config).await?;
+        Ok(Target::Local { config: Box::new(config), store })
     }
+}
+
+/// A path segment of an admin API route.
+fn seg(s: &str) -> String {
+    seiji::client::percent_encode(s)
+}
+
+async fn user_cmd(at: &Target, cmd: UserCmd) -> Result<()> {
+    let done: Done = match (at, cmd) {
+        (at, UserCmd::Add { name, quota }) => {
+            let added: NewToken = match at {
+                Target::Local { config, store } => admin::add_user(config, store, &name, &quota.change()).await?,
+                Target::Remote(api) => {
+                    let body = serde_json::json!({ "name": name, "quota": quota.change() });
+                    api.call(Method::POST, "/v1/admin/users", Some(body)).await?
+                }
+            };
+            println!("user {} added", added.user);
+            println!("token (shown once): {}", added.token);
+            return Ok(());
+        }
+        (at, UserCmd::List) => {
+            let list: Users = match at {
+                Target::Local { config, store } => admin::users(config, store).await?,
+                Target::Remote(api) => api.call(Method::GET, "/v1/admin/users", None).await?,
+            };
+            print_users(&list);
+            return Ok(());
+        }
+        (at, UserCmd::RotateToken { name }) => {
+            let new: NewToken = match at {
+                Target::Local { store, .. } => admin::rotate_token(store, &name).await?,
+                Target::Remote(api) => {
+                    api.call(Method::POST, &format!("/v1/admin/users/{}/token", seg(&name)), None).await?
+                }
+            };
+            println!("new token for {} (shown once): {}", new.user, new.token);
+            return Ok(());
+        }
+        (Target::Local { store, .. }, UserCmd::Set { name, quota }) => {
+            admin::set_quota(store, &name, &quota.change()).await?
+        }
+        (Target::Local { store, .. }, UserCmd::Disable { name }) => admin::set_disabled(store, &name, true).await?,
+        (Target::Local { store, .. }, UserCmd::Enable { name }) => admin::set_disabled(store, &name, false).await?,
+        (Target::Local { config, store }, UserCmd::Remove { name }) => admin::remove_user(config, store, &name).await?,
+        (Target::Remote(api), UserCmd::Set { name, quota }) => {
+            let body = serde_json::to_value(quota.change())?;
+            api.call(Method::PUT, &format!("/v1/admin/users/{}/quota", seg(&name)), Some(body)).await?
+        }
+        (Target::Remote(api), UserCmd::Disable { name }) => {
+            api.call(Method::POST, &format!("/v1/admin/users/{}/disable", seg(&name)), None).await?
+        }
+        (Target::Remote(api), UserCmd::Enable { name }) => {
+            api.call(Method::POST, &format!("/v1/admin/users/{}/enable", seg(&name)), None).await?
+        }
+        (Target::Remote(api), UserCmd::Remove { name }) => {
+            api.call(Method::DELETE, &format!("/v1/admin/users/{}", seg(&name)), None).await?
+        }
+    };
+    println!("{}", done.message);
     Ok(())
+}
+
+fn print_users(list: &Users) {
+    println!(
+        "{:<16} {:<20} {:>10} {:>5} {:>9} {:>6} {:>6}  status",
+        "name", "os account", "min/mo", "conc", "lease-min", "idle", "builds"
+    );
+    for u in &list.users {
+        let budget = if u.monthly_unlimited { "unlimited".to_string() } else { u.monthly_minutes.to_string() };
+        println!(
+            "{:<16} {:<20} {:>10} {:>5} {:>9} {:>6} {:>6}  {}",
+            u.name,
+            u.os_user.as_deref().unwrap_or("-"),
+            budget,
+            u.max_concurrent,
+            u.max_lease_minutes,
+            u.idle_minutes,
+            u.max_builds.unwrap_or(list.max_builds_per_user),
+            if u.disabled { "disabled" } else { "active" }
+        );
+    }
+    println!("seats: {}/{}", list.users.len(), list.seats);
 }
 
 async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
@@ -536,32 +565,31 @@ async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
-    let store = Store::open(config).await?;
-    let t = now();
-    let (from, to) = match month {
-        Some(m) => parse_month(m)?,
-        None => month_window(t),
+async fn usage(at: &Target, month: Option<&str>) -> Result<()> {
+    let report: Usage = match at {
+        Target::Local { config, store } => admin::usage(config, store, month).await?,
+        Target::Remote(api) => {
+            let query = month.map(|m| format!("?month={}", seg(m))).unwrap_or_default();
+            api.call(Method::GET, &format!("/v1/admin/usage{query}"), None).await?
+        }
     };
-    let rows = store.usage(from, to, t).await?;
-    println!("month {}", month_label(from));
+    println!("month {}", report.month);
     println!("{:<16} {:>10} {:>10} {:>6} {:>7}  est. USD", "user", "used min", "quota", "used%", "leases");
     let (mut total_min, mut total_usd) = (0.0, 0.0);
-    for r in &rows {
+    for r in &report.users {
         let used = r.used_seconds as f64 / 60.0;
-        let (quota_str, pct_str) = if r.user.quota.monthly_unlimited {
+        let (quota_str, pct_str) = if r.monthly_unlimited {
             ("unlimited".to_string(), "    -".to_string())
         } else {
-            let pct =
-                if r.user.quota.monthly_minutes > 0 { used / r.user.quota.monthly_minutes as f64 * 100.0 } else { 0.0 };
-            (r.user.quota.monthly_minutes.to_string(), format!("{pct:>5.0}%"))
+            let pct = if r.monthly_minutes > 0 { used / r.monthly_minutes as f64 * 100.0 } else { 0.0 };
+            (r.monthly_minutes.to_string(), format!("{pct:>5.0}%"))
         };
-        let usd = config.cost_per_device_hour_usd.map(|rate| used / 60.0 * rate);
+        let usd = report.cost_per_device_hour_usd.map(|rate| used / 60.0 * rate);
         total_min += used;
         total_usd += usd.unwrap_or(0.0);
         println!(
             "{:<16} {:>10.1} {:>10} {} {:>7}  {}",
-            r.user.name,
+            r.user,
             used,
             quota_str,
             pct_str,
@@ -576,20 +604,24 @@ async fn usage(config: &Config, month: Option<&str>) -> Result<()> {
         "",
         "",
         "",
-        config.cost_per_device_hour_usd.map_or("-".into(), |_| format!("{total_usd:.2}"))
+        report.cost_per_device_hour_usd.map_or("-".into(), |_| format!("{total_usd:.2}"))
     );
     Ok(())
 }
 
-async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
+async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) -> Result<()> {
+    let target = || Target::open(config, remote);
     match cmd {
-        ClusterCmd::Import { db } => cluster_import(config, &db).await,
-        ClusterCmd::Nodes => cluster_nodes(config).await,
-        ClusterCmd::Status => cluster_status(config).await,
-        ClusterCmd::Drain { node } => cluster_set_state(config, &node, DRAINING).await,
-        ClusterCmd::Undrain { node } => cluster_set_state(config, &node, ACTIVE).await,
-        ClusterCmd::Models { cmd } => cluster_models(config, cmd).await,
-        ClusterCmd::Ca { .. } => unreachable!("seiji cluster ca needs no config"),
+        ClusterCmd::Nodes => cluster_nodes(&target().await?).await,
+        ClusterCmd::Drain { node } => cluster_set_state(&target().await?, &node, true).await,
+        ClusterCmd::Undrain { node } => cluster_set_state(&target().await?, &node, false).await,
+        ClusterCmd::Models { cmd } => cluster_models(&target().await?, cmd).await,
+        _ if remote.remote => {
+            bail!("--remote takes `cluster nodes`, `drain`, `undrain` and `models`; the others run only on the host")
+        }
+        ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
+        ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
+        ClusterCmd::Ca { cmd: CaCmd::Init { dir } } => ca_init(&dir),
     }
 }
 
@@ -605,28 +637,25 @@ fn ca_init(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn cluster_nodes(config: &Config) -> Result<()> {
-    let store = Store::open(config).await?;
-    let nodes = store.nodes().await?;
-    let active = store.active_leases().await?;
+async fn cluster_nodes(at: &Target) -> Result<()> {
+    let list: Nodes = match at {
+        Target::Local { store, .. } => admin::nodes(store).await?,
+        Target::Remote(api) => api.call(Method::GET, "/v1/admin/nodes", None).await?,
+    };
     println!(
         "{:<16} {:<8} {:<9} {:>7} {:>7} {:<12} {:>9}  models",
         "id", "role", "state", "ios", "android", "commit", "heartbeat"
     );
-    for n in &nodes {
+    for n in &list.nodes {
         // In use / capacity per platform the node runs.
         let devices = |p: Platform| {
-            n.capabilities.platforms.get(p.as_str()).map_or("-".to_string(), |c| {
-                let in_use = active.iter().filter(|l| l.node_id == n.id && l.platform == p).count();
-                format!("{in_use}/{}", c.capacity)
-            })
+            n.platforms.get(p.as_str()).map_or("-".to_string(), |c| format!("{}/{}", c.in_use, c.capacity))
         };
-        let models: Vec<&str> =
-            n.capabilities.platforms.values().flat_map(|c| c.models.iter().map(String::as_str)).collect();
+        let models: Vec<&str> = n.platforms.values().flat_map(|c| c.models.iter().map(String::as_str)).collect();
         println!(
             "{:<16} {:<8} {:<9} {:>7} {:>7} {:<12} {:>9}  {}",
             n.id,
-            n.capabilities.role.as_str(),
+            n.role,
             n.state,
             devices(Platform::Ios),
             devices(Platform::Android),
@@ -635,7 +664,7 @@ async fn cluster_nodes(config: &Config) -> Result<()> {
             if models.is_empty() { "-".to_string() } else { models.join(",") }
         );
     }
-    if nodes.is_empty() {
+    if list.nodes.is_empty() {
         println!("no node has written a heartbeat yet; nodes appear once `seiji serve` runs");
     }
     Ok(())
@@ -677,53 +706,47 @@ async fn cluster_status(config: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn cluster_set_state(config: &Config, node: &str, state: &str) -> Result<()> {
-    let store = Store::open(config).await?;
-    if !store.set_node_state(node, state).await? {
-        bail!("no node {node:?}; see `seiji cluster nodes`");
-    }
-    if state == DRAINING {
-        println!("node {node} is draining: it takes no new leases; its leases run to their end");
-    } else {
-        println!("node {node} is {state}");
-    }
+async fn cluster_set_state(at: &Target, node: &str, draining: bool) -> Result<()> {
+    let done: Done = match at {
+        Target::Local { store, .. } => admin::set_node_state(store, node, draining).await?,
+        Target::Remote(api) => {
+            let verb = if draining { "drain" } else { "undrain" };
+            api.call(Method::POST, &format!("/v1/admin/nodes/{}/{verb}", seg(node)), None).await?
+        }
+    };
+    println!("{}", done.message);
     Ok(())
 }
 
-async fn cluster_models(config: &Config, cmd: Option<ModelsCmd>) -> Result<()> {
-    let store = Store::open(config).await?;
-    match cmd {
-        None => {
-            println!("{:<20} {:<8} spec", "name", "platform");
-            for m in store.models().await? {
-                println!("{:<20} {:<8} {}", m.name, m.spec.platform().as_str(), m.spec.describe());
-            }
-        }
-        Some(ModelsCmd::Set { name, platform, device_type, runtime, avd }) => {
-            if name.is_empty()
-                || name.len() > 64
-                || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
-            {
-                bail!("model names must be 1-64 chars of [a-z0-9._-]");
-            }
-            let spec = match (Platform::parse(&platform)?, device_type, runtime, avd) {
-                (Platform::Ios, Some(device_type), Some(runtime), None) => {
-                    ModelSpec::Ios(IosModel { device_type, runtime })
-                }
-                (Platform::Android, None, None, Some(avd)) => ModelSpec::Android(AndroidModel { avd }),
-                (Platform::Ios, ..) => bail!("an iOS model takes --device-type and --runtime"),
-                (Platform::Android, ..) => bail!("an Android model takes --avd"),
+async fn cluster_models(at: &Target, cmd: Option<ModelsCmd>) -> Result<()> {
+    let done: Done = match (at, cmd) {
+        (at, None) => {
+            let list: Models = match at {
+                Target::Local { store, .. } => admin::models(store).await?,
+                Target::Remote(api) => api.call(Method::GET, "/v1/admin/models", None).await?,
             };
-            store.set_models(&[CatalogModel { name: name.clone(), spec }]).await?;
-            println!("model {name} set; each node offers it from its next heartbeat if its host runs it");
-        }
-        Some(ModelsCmd::Remove { name }) => {
-            if !store.remove_model(&name).await? {
-                bail!("no model {name:?} in the catalog");
+            println!("{:<20} {:<8} spec", "name", "platform");
+            for m in &list.models {
+                println!("{:<20} {:<8} {}", m.name, m.model.platform, m.model.spec()?.describe());
             }
-            println!("model {name} removed; its leases run to their end");
+            return Ok(());
         }
-    }
+        (at, Some(ModelsCmd::Set { name, platform, device_type, runtime, avd })) => {
+            let model = Model { platform, device_type, runtime, avd };
+            match at {
+                Target::Local { store, .. } => admin::set_model(store, &name, &model).await?,
+                Target::Remote(api) => {
+                    let body = serde_json::to_value(&model)?;
+                    api.call(Method::PUT, &format!("/v1/admin/models/{}", seg(&name)), Some(body)).await?
+                }
+            }
+        }
+        (Target::Local { store, .. }, Some(ModelsCmd::Remove { name })) => admin::remove_model(store, &name).await?,
+        (Target::Remote(api), Some(ModelsCmd::Remove { name })) => {
+            api.call(Method::DELETE, &format!("/v1/admin/models/{}", seg(&name)), None).await?
+        }
+    };
+    println!("{}", done.message);
     Ok(())
 }
 

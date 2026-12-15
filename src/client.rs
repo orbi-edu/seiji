@@ -184,6 +184,51 @@ pub fn token_print(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The admin API of the server this CLI is signed in to, for `seiji user|usage|cluster
+/// --remote`. The token is the one of `seiji login` (or `SEIJI_URL` with `SEIJI_TOKEN`).
+pub struct AdminApi {
+    c: Credential,
+    http: reqwest::Client,
+}
+
+impl AdminApi {
+    pub fn signed_in() -> Result<Self> {
+        let c = credential().map_err(|(_, message)| anyhow::anyhow!(message))?;
+        let http = reqwest::Client::builder()
+            .user_agent(reqwest::header::HeaderValue::from_static(crate::USER_AGENT))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        Ok(AdminApi { c, http })
+    }
+
+    /// Calls `method path` with an optional JSON body; a refusal becomes the server's message.
+    pub async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<T> {
+        let mut req = self.http.request(method, format!("{}{path}", self.c.url)).bearer_auth(&self.c.token);
+        if let Some(body) = body {
+            req = req.header("content-type", "application/json").body(serde_json::to_vec(&body)?);
+        }
+        let resp = req.send().await.with_context(|| format!("reaching {}", self.c.url))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("the server refused the token; run `seiji login --url {}`", self.c.url);
+        }
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            let doc: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+            match doc.as_ref().and_then(|d| d["error"].as_str()) {
+                Some(message) => bail!("{message}"),
+                None => bail!("{}{path}: {status}", self.c.url),
+            }
+        }
+        serde_json::from_slice(&bytes).with_context(|| format!("reading the answer of {}{path}", self.c.url))
+    }
+}
+
 /// An error for `--json` output: a code and a message for a person.
 type Fail = (&'static str, String);
 
@@ -537,7 +582,8 @@ pub enum Point {
     ReactNative(Option<String>),
 }
 
-fn percent_encode(s: &str) -> String {
+/// Percent-encodes everything but URL-safe characters: a query value or a path segment.
+pub fn percent_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),

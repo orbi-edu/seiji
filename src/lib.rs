@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod admin;
 pub mod ca;
 pub mod client;
 pub mod cluster;
