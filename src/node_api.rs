@@ -1,17 +1,18 @@
 //! The node API: `/node/v1/…` between the nodes of a cluster, on its own listener. Mutual TLS
 //! with the cluster CA: a peer needs a certificate that chains to the root (`cluster.nodeApi.caFile`)
 //! and whose serial is not on the deny list (`revoked_certs`). Every request and response carries
-//! `Seiji-Node-Api: 1`.
+//! `Seiji-Node-Api: 1`. Besides `ping`, a node asks a lease's home node to admit and boot it
+//! (`POST /node/v1/leases/{id}/boot`) and to run each request on it (`POST /node/v1/leases/{id}/call`).
 
-use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Path as UrlPath, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -26,6 +27,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -34,9 +36,11 @@ use tokio_rustls::server::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::ca;
-use crate::config::NodeApi;
-use crate::pool::Pool;
-use crate::store::Store;
+use crate::cluster::NodeRow;
+use crate::config::{Config, NodeApi, Platform};
+use crate::mcp::LeaseTool;
+use crate::pool::{Pool, valid_lease_id};
+use crate::store::{NodeRefused, Store, node_refused};
 
 /// The header every node API request and response carries, with [`VERSION`].
 pub const HEADER: &str = "seiji-node-api";
@@ -65,6 +69,67 @@ pub struct Ping {
     pub version: String,
     /// The caller's node id, as the answering node read it from the caller's certificate.
     pub peer: String,
+}
+
+/// The body of `POST /node/v1/leases/{id}/boot`: admit lease `id` for the user on this node, as
+/// `acquire_device` does, and boot its device.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BootRequest {
+    pub user_id: i64,
+    pub platform: Platform,
+    pub model: String,
+}
+
+/// The body of `POST /node/v1/leases/{id}/call`: one request on lease `id`, for a user. The home
+/// node reads the user again and runs today's checks, the owner check included.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LeaseCall {
+    pub user_id: i64,
+    pub op: LeaseOp,
+}
+
+/// A request on a lease that runs on its home node.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum LeaseOp {
+    /// An MCP lease tool; answers its `CallToolResult`.
+    Tool { call: Box<LeaseTool> },
+    /// `POST /v1/leases/{id}/viewer`; answers a `ViewerLink`.
+    Viewer { control: bool },
+    /// `POST /v1/admin/leases/{id}/viewer`, with the admin as the user; answers a `ViewerLink`.
+    AdminViewer { control: bool },
+    /// `GET /v1/leases/{id}/screenshot.jpg`; answers the JPEG in base64.
+    Screenshot,
+}
+
+/// What the home node answers to a boot or a lease call.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer<T> {
+    Ok(T),
+    /// The request failed with `message`. `node_refused`: the node, not the user, refused an
+    /// admission, so placement tries the next node.
+    Err {
+        message: String,
+        node_refused: bool,
+    },
+}
+
+impl<T> Answer<T> {
+    fn of(result: Result<T>) -> Self {
+        match result {
+            Ok(v) => Answer::Ok(v),
+            Err(e) => Answer::Err { message: format!("{e:#}"), node_refused: node_refused(&e) },
+        }
+    }
+
+    pub fn into_result(self) -> Result<T> {
+        match self {
+            Answer::Ok(v) => Ok(v),
+            Answer::Err { message, node_refused: true } => Err(anyhow!(NodeRefused(message))),
+            Answer::Err { message, node_refused: false } => Err(anyhow!(message)),
+        }
+    }
 }
 
 /// Starts the node API when the config has `cluster.nodeApi`; `None` without it. The deny list
@@ -121,12 +186,74 @@ fn router(pool: Arc<Pool>) -> Router {
     Router::new()
         .route("/node/v1/ping", get(ping))
         .route("/node/v1/renew", post(crate::join::renew))
+        .route("/node/v1/leases/{id}/boot", post(boot))
+        .route("/node/v1/leases/{id}/call", post(call))
         .layer(axum::middleware::from_fn(check_version))
         .with_state(pool)
 }
 
 async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer>) -> Json<Ping> {
     Json(Ping { node: pool.config.node().node_id.clone(), version: env!("CARGO_PKG_VERSION").into(), peer: peer.node })
+}
+
+/// `POST /node/v1/leases/{id}/boot`. The boot runs on its own task: it finishes even when the
+/// asking node goes away. When the connection closes before the answer (axum then drops this
+/// handler), nobody gets the lease: [`UnansweredBoot`] ends it unbilled once the boot is done.
+async fn boot(
+    State(pool): State<Arc<Pool>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    UrlPath(id): UrlPath<String>,
+    Json(req): Json<BootRequest>,
+) -> Response {
+    if !valid_lease_id(&id) {
+        return (StatusCode::BAD_REQUEST, format!("{id:?} is not a lease id")).into_response();
+    }
+    tracing::info!(lease = %id, peer = %peer.node, user_id = req.user_id, model = %req.model, "boot for a peer");
+    let booting = pool.clone();
+    let mut guard =
+        UnansweredBoot { pool, task: Some(tokio::spawn(async move { booting.boot_for_peer(id, req).await })) };
+    let task = guard.task.as_mut().expect("the boot task");
+    let result = task.await.unwrap_or_else(|e| Err(anyhow!("the boot stopped: {e}")));
+    guard.task = None;
+    Json(Answer::of(result)).into_response()
+}
+
+/// The boot task of a [`boot`] handler, until the handler has its result. Dropped with the task
+/// still in it (the asking node closed the connection), it ends the lease the boot makes,
+/// unbilled as `boot_failed`, and deletes its device: the asking node never learns of it.
+struct UnansweredBoot {
+    pool: Arc<Pool>,
+    task: Option<tokio::task::JoinHandle<Result<crate::pool::LeaseView>>>,
+}
+
+impl Drop for UnansweredBoot {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let pool = self.pool.clone();
+        runtime.spawn(async move {
+            let Ok(Ok(lease)) = task.await else { return };
+            tracing::warn!(lease = %lease.lease_id, "the asking node left before the boot's answer; ending the lease");
+            if let Err(e) = pool.end_unanswered(&lease.lease_id).await {
+                tracing::warn!(lease = %lease.lease_id, "ending a lease whose boot nobody heard: {e:#}");
+            }
+        });
+    }
+}
+
+/// `POST /node/v1/leases/{id}/call`. Like a boot, the request runs on its own task.
+async fn call(
+    State(pool): State<Arc<Pool>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    UrlPath(id): UrlPath<String>,
+    Json(call): Json<LeaseCall>,
+) -> Response {
+    if !valid_lease_id(&id) {
+        return (StatusCode::BAD_REQUEST, format!("{id:?} is not a lease id")).into_response();
+    }
+    tracing::debug!(lease = %id, peer = %peer.node, user_id = call.user_id, "lease call for a peer");
+    let task = tokio::spawn(async move { pool.call_for_peer(&id, call).await });
+    Json(Answer::of(task.await.unwrap_or_else(|e| Err(anyhow!("the request stopped: {e}"))))).into_response()
 }
 
 /// Refuses a request without `Seiji-Node-Api: 1` with `400`, and puts the header on every
@@ -419,6 +546,7 @@ impl Client {
             .context("loading cluster.nodeApi.certFile and cluster.nodeApi.keyFile")?;
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(HEADER, HeaderValue::from_static(VERSION));
+        // No overall timeout: a lease call lasts as long as its run. Each call sets its own.
         let http = reqwest::Client::builder()
             .tls_certs_only(roots)
             .identity(identity)
@@ -426,7 +554,7 @@ impl Client {
             .default_headers(headers)
             .user_agent(crate::USER_AGENT)
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .context("building the node API client")?;
         Ok(Self { http })
@@ -437,17 +565,11 @@ impl Client {
         let res = self
             .http
             .get(format!("https://{addr}/node/v1/ping"))
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .with_context(|| format!("node API at {addr}"))?;
-        if res.headers().get(HEADER).is_none_or(|v| v != VERSION) {
-            bail!("node API at {addr}: the answer does not speak node API version {VERSION}");
-        }
-        let status = res.status();
-        if !status.is_success() {
-            bail!("node API at {addr}: {status}: {}", res.text().await.unwrap_or_default());
-        }
-        let body = res.bytes().await.with_context(|| format!("node API at {addr}: reading the ping"))?;
+        let body = answer_body(res, addr).await?;
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the ping"))
     }
 
@@ -472,5 +594,160 @@ impl Client {
         }
         let body = res.bytes().await.with_context(|| format!("node API at {addr}: reading the renewal"))?;
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the renewal"))
+    }
+}
+
+/// The body of a node API answer: refused without the version header or with an error status.
+async fn answer_body(res: reqwest::Response, addr: &str) -> Result<bytes::Bytes> {
+    if res.headers().get(HEADER).is_none_or(|v| v != VERSION) {
+        bail!("node API at {addr}: the answer does not speak node API version {VERSION}");
+    }
+    let status = res.status();
+    if !status.is_success() {
+        bail!("node API at {addr}: {status}: {}", res.text().await.unwrap_or_default());
+    }
+    res.bytes().await.with_context(|| format!("node API at {addr}: reading the answer"))
+}
+
+/// A call to a peer that got no answer. `sent`: the peer may have run the request (the answer
+/// was lost); otherwise no address took it.
+#[derive(Debug)]
+pub struct PeerError {
+    pub sent: bool,
+    pub error: anyhow::Error,
+}
+
+/// This node's way to its peers: the node API client, made at the first call, and the address
+/// that answered last for each peer, tried first next time.
+#[derive(Default)]
+pub struct Peers {
+    client: OnceLock<Client>,
+    last: StdMutex<HashMap<String, String>>,
+}
+
+impl Peers {
+    fn client(&self, config: &Config) -> Result<&Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let api = config.node().node_api.as_ref().context("this node has no cluster.nodeApi to reach other nodes")?;
+        let client = Client::new(api)?;
+        Ok(self.client.get_or_init(|| client))
+    }
+
+    /// Posts `body` as JSON to `path` on `node` and reads its [`Answer`]. Dials the node's
+    /// addresses in [`dial_order`], the last one that answered first, and goes to the next one
+    /// only when an address takes no connection: a request that reached the node is never sent
+    /// twice. The node's certificate must name the host dialed.
+    pub async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        config: &Config,
+        node: &NodeRow,
+        path: &str,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<Answer<T>, PeerError> {
+        let unsent = |error| PeerError { sent: false, error };
+        let client = self.client(config).map_err(unsent)?;
+        let body = serde_json::to_vec(body).map_err(|e| unsent(e.into()))?;
+        let site = |labels: &std::collections::BTreeMap<String, String>| labels.get("site").cloned();
+        let same_site = match (site(&config.node().labels), site(&node.capabilities.labels)) {
+            (Some(mine), Some(theirs)) => Some(mine == theirs),
+            _ => None,
+        };
+        let mut addrs = dial_order(&node.advertise, same_site);
+        if let Some(last) = self.last.lock().expect("peers mutex").get(&node.id)
+            && let Some(i) = addrs.iter().position(|a| a == last)
+        {
+            let last = addrs.remove(i);
+            addrs.insert(0, last);
+        }
+        let mut failures = Vec::new();
+        for addr in addrs {
+            let sent = client
+                .http
+                .post(format!("https://{addr}{path}"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
+                .timeout(timeout)
+                .send()
+                .await;
+            let res = match sent {
+                Ok(res) => res,
+                Err(e) if e.is_connect() => {
+                    failures.push(format!("{addr}: {:#}", anyhow::Error::from(e)));
+                    continue;
+                }
+                Err(e) => {
+                    let error = anyhow::Error::from(e).context(format!("node {} at {addr} did not answer", node.id));
+                    return Err(PeerError { sent: true, error });
+                }
+            };
+            self.last.lock().expect("peers mutex").insert(node.id.clone(), addr.clone());
+            // An error status or another version: the node did not run the request.
+            if !res.status().is_success() || res.headers().get(HEADER).is_none_or(|v| v != VERSION) {
+                return Err(unsent(answer_body(res, &addr).await.err().unwrap_or_else(|| anyhow!("no answer"))));
+            }
+            let answer = match res.bytes().await {
+                Ok(bytes) => serde_json::from_slice(&bytes)
+                    .with_context(|| format!("node {} at {addr}: reading the answer", node.id)),
+                Err(e) => {
+                    Err(anyhow::Error::from(e).context(format!("node {} at {addr}: reading the answer", node.id)))
+                }
+            };
+            return answer.map_err(|error| PeerError { sent: true, error });
+        }
+        if failures.is_empty() {
+            return Err(unsent(anyhow!("node {} advertises no address", node.id)));
+        }
+        Err(unsent(anyhow!("node {} answers on none of its addresses ({})", node.id, failures.join("; "))))
+    }
+}
+
+/// The order to dial a peer's `advertise` addresses in. Without a `site` label on both nodes:
+/// the peer's own order. A peer in the same site: its site-local addresses first (private and
+/// link-local IPs, `.local` and `.lan` names), so nodes on one LAN talk on the LAN. A peer in
+/// another site: those last, since a LAN address rarely reaches another site. The peer's order
+/// holds within each group.
+pub fn dial_order(advertise: &[String], same_site: Option<bool>) -> Vec<String> {
+    let Some(same_site) = same_site else { return advertise.to_vec() };
+    let (local, other): (Vec<String>, Vec<String>) = advertise.iter().cloned().partition(|a| site_local(a));
+    if same_site { [local, other].concat() } else { [other, local].concat() }
+}
+
+/// Whether `addr` (`host:port`) reaches only its own site.
+fn site_local(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+        // fc00::/7 (unique local) and fe80::/10 (link-local).
+        Ok(IpAddr::V6(ip)) => ip.segments()[0] & 0xfe00 == 0xfc00 || ip.segments()[0] & 0xffc0 == 0xfe80,
+        Err(_) => {
+            let host = host.to_ascii_lowercase();
+            host.ends_with(".local") || host.ends_with(".lan")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_in_the_same_site_is_dialed_on_the_lan_first_and_one_elsewhere_last() {
+        let advertise: Vec<String> =
+            ["192.168.1.20:4781", "100.101.102.103:4781", "mac-a.lan:4781", "[fd7a::1]:4781", "mesh.example:4781"]
+                .map(String::from)
+                .into();
+        assert_eq!(dial_order(&advertise, None), advertise);
+        assert_eq!(
+            dial_order(&advertise, Some(true)),
+            ["192.168.1.20:4781", "mac-a.lan:4781", "[fd7a::1]:4781", "100.101.102.103:4781", "mesh.example:4781"]
+        );
+        assert_eq!(
+            dial_order(&advertise, Some(false)),
+            ["100.101.102.103:4781", "mesh.example:4781", "192.168.1.20:4781", "mac-a.lan:4781", "[fd7a::1]:4781"]
+        );
     }
 }

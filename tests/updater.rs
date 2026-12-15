@@ -384,7 +384,7 @@ async fn a_daemon_with_an_active_lease_defers_the_update() {
     w.publish("1.1.0", "stable", json!({}));
     add_user(&w.env, "alice", QUOTA).await;
     let alice = w.env.pool.store.user_by_name("alice").await.unwrap().unwrap();
-    let lease = w.env.pool.acquire(&alice, Platform::Ios, None).await.unwrap();
+    let lease = w.env.pool.acquire(&alice, Platform::Ios, None, &Default::default()).await.unwrap();
 
     let answer = updater::ask(&w.config.question_socket).await.unwrap();
     assert_eq!(answer, Answer { active_leases: 1, draining: false, may_restart: false });

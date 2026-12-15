@@ -31,7 +31,7 @@ async fn a_release_during_admission_never_orphans_a_device() {
                 }
             })
         };
-        let acquired = env.pool.acquire(&user, Platform::Ios, None).await;
+        let acquired = env.pool.acquire(&user, Platform::Ios, None, &Default::default()).await;
         done.store(true, Ordering::SeqCst);
         releaser.await.unwrap();
         if let Ok(view) = &acquired {
@@ -64,14 +64,14 @@ async fn an_admission_whose_answer_is_lost_ends_unbilled() {
     let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
     faults.add(common::db::Fault { path: "/db/execute", body: "INSERT INTO leases", applied: true, times: 1 });
     faults.add(common::db::Fault { path: "/db/execute", body: "SET status = 'ended'", applied: false, times: 1 });
-    let err = env.pool.acquire(&user, Platform::Ios, None).await.unwrap_err();
+    let err = env.pool.acquire(&user, Platform::Ios, None, &Default::default()).await.unwrap_err();
     assert!(format!("{err:#}").contains("not billed"), "{err:#}");
     assert_eq!(faults.left(), 0);
     let sql = "SELECT COUNT(*) FROM leases WHERE status = 'ended' AND end_reason = 'boot_failed' AND billable = 0";
     assert_eq!(env.db.query_i64(sql, json!([])).await, 1);
     assert!(env.fake.live.lock().unwrap().is_empty());
     // maxConcurrent is 1: the next acquire gets the slot.
-    assert_eq!(env.pool.acquire(&user, Platform::Ios, None).await.unwrap().status, "ready");
+    assert_eq!(env.pool.acquire(&user, Platform::Ios, None, &Default::default()).await.unwrap().status, "ready");
 }
 
 /// The leader commits a release's `end_lease` and dies before it answers: the release still
@@ -81,7 +81,7 @@ async fn a_release_whose_answer_is_lost_deletes_the_device() {
     let Some((env, faults)) = setup_behind_a_follower().await else { return };
     add_user(&env, "alice", QUOTA).await;
     let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
-    let view = env.pool.acquire(&user, Platform::Ios, None).await.unwrap();
+    let view = env.pool.acquire(&user, Platform::Ios, None, &Default::default()).await.unwrap();
     faults.add(common::db::Fault { path: "/db/execute", body: "SET status = 'ended'", applied: true, times: 1 });
     env.pool.release_for(&user, None).await.unwrap();
     assert_eq!(faults.left(), 0);
@@ -440,7 +440,8 @@ async fn releasing_during_boot_is_billed_and_destroys_the_device() {
 
     let pool = env.pool.clone();
     let booting_user = user.clone();
-    let acquire = tokio::spawn(async move { pool.acquire(&booting_user, Platform::Ios, None).await });
+    let acquire =
+        tokio::spawn(async move { pool.acquire(&booting_user, Platform::Ios, None, &Default::default()).await });
     let id = loop {
         if let Some(l) = env.pool.store.active_leases().await.unwrap().into_iter().next()
             && l.device_id.is_some()

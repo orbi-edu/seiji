@@ -46,8 +46,9 @@ document in the same commit.
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
 | `src/admin.rs` | The admin operations of `seiji user`, `seiji usage` and `seiji cluster` `nodes`, `drain`, `undrain`, `models`, `token`, `approve` and `remove`, shared by the CLI on the store's host and the `/v1/admin/…` routes that the CLI's `--remote` calls. |
 | `src/ca.rs` | The cluster CA: `seiji cluster ca init` (offline root, enrollment CA), node key pairs and certificate requests, node certificates, the node id and serial of a peer certificate. Security-critical. |
-| `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header, a server certificate read again when its files change), `/node/v1/ping`, and the client. Security-critical. |
+| `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header, a server certificate read again when its files change), `/node/v1/ping`, the boot and call routes of a lease's home node, and the client with the address choice. Security-critical. |
 | `src/join.rs` | Joining: the enrollment endpoint of a control node (`POST /node/v1/enroll`, its own server-only TLS listener, a join token), renewal (`POST /node/v1/renew` on the node API, and the hourly check of `seiji serve`), and `join::enroll`, the client that pins the root CA's SHA-256. Security-critical. |
+| `src/routing.rs` | Placement of a new lease on a node, and routing of every request on a lease to its home node over the node API. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
 | `src/actions.rs` | The `run_actions` step model: `Action`, `Selector`, validation, execution, `render_tree`, redaction. |
@@ -78,7 +79,7 @@ document in the same commit.
 | `tests/updater.rs` | The root updater against a release server in the test, with keys the test makes, a daemon's question socket and a fake service manager. |
 | `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`, answers a follower lost, the foreign-key check. |
 | `tests/admin_api.rs` | The admin API of the CLI: each route for an admin and `403` for others, tokens shown once, and the real CLI with `--remote`. |
-| `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, with several nodes in one process. |
+| `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, placement and routing between nodes, with several nodes in one process. |
 | `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
 | `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
@@ -96,7 +97,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs` (needs `rqlited` on `PATH`) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api` (needs `rqlited` on `PATH`) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |
@@ -158,7 +159,9 @@ These rules protect the host. A change that breaks one of them is a security bug
 - A `Store` write method never reads, decides in Rust, then writes. Put the condition into the
   SQL: `WHERE`, `RETURNING`, or a named `CHECK` assertion (see `assertion` in `src/store.rs`).
 - A lease ends exactly once, through `Store::end_lease`. Only the caller whose `end_lease`
-  returns `true` destroys the device.
+  returns `true` destroys the device. The one exception is the boot in `Pool::admit_here`: it
+  deletes the device it made when it stops, whoever ended the lease, because only it knows the
+  device then.
 - A failed boot is not billed (`boot_failed`, `billable = 0`). Every other end reason is billed.
 - New end reasons are part of the interface. Add them to [docs/concepts.md](docs/concepts.md)
   and [docs/glossary.md](docs/glossary.md).

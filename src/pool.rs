@@ -1,13 +1,13 @@
 //! Leases: admission against quotas and host capacity, device lifecycle, and the reaper that
 //! enforces idle timeouts, lease length and monthly budgets.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -15,7 +15,7 @@ use crate::config::{Config, IsolationMode, Platform};
 use crate::devices::{DeviceCtx, Devices, InstalledApp};
 use crate::exec::{Account, Runner};
 use crate::maestro::Maestro;
-use crate::store::{App, Lease, LeaseStatus, Store, User, month_label, month_window, now};
+use crate::store::{App, Lease, LeaseStatus, NodeRefused, Store, User, month_label, month_window, now};
 
 pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -52,19 +52,23 @@ pub struct Pool {
     pub(crate) forwards: crate::forward::Forwards,
     /// The model catalog as this node last read it, and the models its host runs.
     pub(crate) offered: StdMutex<crate::cluster::Offered>,
+    /// The node API client and the address that last answered for each peer.
+    pub(crate) peers: crate::node_api::Peers,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LeaseView {
     pub lease_id: String,
     pub platform: Platform,
     pub model: String,
     pub device_id: Option<String>,
-    pub status: &'static str,
+    pub status: String,
     pub started_at: i64,
     /// The lease is released at this time at the latest (max lease length).
     pub ends_at_latest: i64,
     pub idle_release_minutes: i64,
+    /// The lease's home node: the node that runs its device.
+    pub node: String,
 }
 
 /// An active lease and its owner, for the admin endpoints.
@@ -104,6 +108,8 @@ pub struct ModelsView {
     pub default_model: Option<String>,
     pub capacity: i64,
     pub in_use: i64,
+    /// Free slots for each model: the free slots of every node that runs it, summed.
+    pub free_slots: BTreeMap<String, i64>,
 }
 
 pub enum AppSource {
@@ -135,6 +141,16 @@ fn status_str(s: LeaseStatus) -> &'static str {
         LeaseStatus::Ready => "ready",
         LeaseStatus::Ended => "ended",
     }
+}
+
+/// A new lease id: `l_` and 12 hex digits.
+pub(crate) fn new_lease_id() -> String {
+    format!("l_{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// Whether `id` has the form of [`new_lease_id`].
+pub(crate) fn valid_lease_id(id: &str) -> bool {
+    id.strip_prefix("l_").is_some_and(|h| h.len() == 12 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn free_tcp_port() -> Result<u16> {
@@ -190,6 +206,7 @@ impl Pool {
             viewers,
             forwards: Default::default(),
             offered: Default::default(),
+            peers: Default::default(),
         }
     }
 
@@ -208,16 +225,17 @@ impl Pool {
         }
     }
 
-    fn view(&self, lease: &Lease, user: &User) -> LeaseView {
+    pub(crate) fn view(&self, lease: &Lease, user: &User) -> LeaseView {
         LeaseView {
             lease_id: lease.id.clone(),
             platform: lease.platform,
             model: lease.model.clone(),
             device_id: lease.device_id.clone(),
-            status: status_str(lease.status),
+            status: status_str(lease.status).to_string(),
             started_at: lease.started_at,
             ends_at_latest: lease.started_at + user.quota.max_lease_minutes * 60,
             idle_release_minutes: user.quota.idle_minutes,
+            node: lease.node_id.clone(),
         }
     }
 
@@ -263,29 +281,6 @@ impl Pool {
         })
     }
 
-    /// This node's platforms: the catalog models it offers, its capacity, and its leases.
-    pub async fn models(&self) -> Result<Vec<ModelsView>> {
-        let active = self.store.active_leases_on(&self.config.node().node_id).await?;
-        Ok([Platform::Ios, Platform::Android]
-            .into_iter()
-            .filter(|p| self.config.capacity(*p) > 0)
-            .map(|p| {
-                let models = self.offered(p);
-                ModelsView {
-                    platform: p,
-                    default_model: self
-                        .config
-                        .default_model(p)
-                        .filter(|d| models.iter().any(|m| m == d))
-                        .map(String::from),
-                    models,
-                    capacity: self.config.capacity(p),
-                    in_use: active.iter().filter(|l| l.platform == p).count() as i64,
-                }
-            })
-            .collect())
-    }
-
     /// Updates admin-editable limits, re-checking the caller's identity and admin authority at
     /// execution time. Admission reads the limits in its own request.
     pub async fn set_admin_limits(
@@ -314,9 +309,18 @@ impl Pool {
         Ok(AdminLimitsOutcome::Ok(self.store.user_by_id(target_id).await?.context("user vanished after update")?))
     }
 
-    /// Admits, creates and boots a device. `Store::admit` checks and inserts the lease in one
-    /// request; boot happens outside the admission lock.
-    pub async fn acquire(&self, user: &User, platform: Platform, model: Option<String>) -> Result<LeaseView> {
+    /// Admits lease `id` on this node, then creates and boots its device. `Store::admit` checks
+    /// and inserts the lease in one request; boot happens outside the admission lock. A refusal
+    /// that another node might not give (this host lacks the model or the user's tenant account,
+    /// or the node is full or not active) is a [`NodeRefused`]. Placement
+    /// ([`Pool::acquire`]) calls it here or over the node API on the lease's home node.
+    pub(crate) async fn admit_here(
+        &self,
+        id: String,
+        user: &User,
+        platform: Platform,
+        model: Option<String>,
+    ) -> Result<LeaseView> {
         let model = match model {
             Some(m) => m,
             None => self
@@ -327,18 +331,20 @@ impl Pool {
         };
         let spec = match self.catalog_model(&model) {
             Some((spec, true)) if spec.platform() == platform => spec,
-            Some((spec, false)) if spec.platform() == platform => bail!(
-                "{} model {model:?} is not available on this host; available: {:?}",
-                platform.as_str(),
-                self.offered(platform)
-            ),
+            Some((spec, false)) if spec.platform() == platform => {
+                return Err(anyhow!(NodeRefused(format!(
+                    "{} model {model:?} is not available on this host; available: {:?}",
+                    platform.as_str(),
+                    self.offered(platform)
+                ))));
+            }
             _ => bail!("unknown {} model {model:?}; available: {:?}", platform.as_str(), self.offered(platform)),
         };
         let node_id = self.config.node().node_id.clone();
 
         // Resolve the account before the lease exists, so a missing account leaves no lease.
         // A user's account never changes, so the caller's copy of the user is enough.
-        let account = self.account(user)?;
+        let account = self.account(user).map_err(|e| anyhow!(NodeRefused(format!("{e:#}"))))?;
         let (lease, user, rt, op) = {
             let _guard = self.admission.lock().await;
             let active = self.store.active_leases_on(&node_id).await?;
@@ -360,7 +366,7 @@ impl Pool {
             };
             let t = now();
             let lease = Lease {
-                id: format!("l_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                id,
                 user_id: user.id,
                 platform,
                 model,
@@ -410,6 +416,13 @@ impl Pool {
             Ok(id) if !rt.cancel.is_cancelled() => {
                 self.store.mark_ready(&lease.id, &id, now()).await?;
                 let lease = self.store.lease(&lease.id).await?.context("lease vanished")?;
+                if lease.status == LeaseStatus::Ended {
+                    // Another node ended the lease without this runtime: the node that asked
+                    // for the boot, when its answer was lost. Nobody else knows of this device.
+                    self.runtime.lock().expect("runtime mutex").remove(&lease.id);
+                    self.devices.destroy(&ctx).await;
+                    bail!("lease {} ended while the device booted", lease.id);
+                }
                 tracing::info!(user = %user.name, lease = %lease.id, device = %id, "lease ready");
                 Ok(self.view(&lease, &user))
             }
@@ -428,8 +441,13 @@ impl Pool {
                             .context("device failed to start (not billed)"),
                     ),
                 };
-                if self.store.end_lease(&lease.id, &reason, now(), billable).await? {
-                    self.devices.destroy(&ctx).await;
+                let ended = self.store.end_lease(&lease.id, &reason, now(), billable).await?;
+                // This boot made the device and holds the op lock, so it deletes the device
+                // whoever ended the lease: a release that waited for it returns without a delete,
+                // and another node that ended the lease after a lost answer has no device to delete.
+                self.devices.destroy(&ctx).await;
+                if !ended {
+                    tracing::info!(lease = %lease.id, "the lease had ended elsewhere during the boot");
                 }
                 tracing::warn!(user = %user.name, lease = %lease.id, reason, "boot did not complete: {err:#}");
                 Err(err)
@@ -439,6 +457,16 @@ impl Pool {
 
     /// Ends a lease and deletes its device. Returns false if it was already ended.
     pub async fn release(&self, lease_id: &str, reason: &str) -> Result<bool> {
+        self.end_and_delete(lease_id, reason, true).await
+    }
+
+    /// A lease the asking node never got: ends it unbilled as `boot_failed` and deletes its
+    /// device. The home node calls it when it could not deliver the answer to a boot.
+    pub(crate) async fn end_unanswered(&self, lease_id: &str) -> Result<bool> {
+        self.end_and_delete(lease_id, "boot_failed", false).await
+    }
+
+    async fn end_and_delete(&self, lease_id: &str, reason: &str, billable: bool) -> Result<bool> {
         let rt = self.runtime.lock().expect("runtime mutex").remove(lease_id);
         let _op = match &rt {
             Some(rt) => {
@@ -452,7 +480,7 @@ impl Pool {
         // Resolve the owner first: once the lease has ended, nothing would retry the deletion.
         let user = self.store.user_by_id(lease.user_id).await?.context("lease owner missing")?;
         let ctx = self.ctx(&lease, self.account(&user)?);
-        if !self.store.end_lease(lease_id, reason, now(), true).await? {
+        if !self.store.end_lease(lease_id, reason, now(), billable).await? {
             // With a runtime entry, `acquire` was still booting: it ended the lease with this
             // reason and destroyed the device once the boot stopped.
             return Ok(rt.is_some());
@@ -471,7 +499,7 @@ impl Pool {
     }
 
     /// The caller's lease: the given id (must be theirs), or their only active lease.
-    async fn resolve(&self, user: &User, lease_id: Option<&str>, allow_booting: bool) -> Result<Lease> {
+    pub(crate) async fn resolve(&self, user: &User, lease_id: Option<&str>, allow_booting: bool) -> Result<Lease> {
         let lease = match lease_id {
             Some(id) => self
                 .store

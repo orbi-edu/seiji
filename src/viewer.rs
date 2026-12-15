@@ -669,9 +669,9 @@ impl Viewers {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ViewerLink {
-    /// Open it within `expires_in` seconds; absolute when `listen.publicUrl` is set.
+    /// Open it within `expires_in` seconds; absolute when the node's `publicUrl` is set.
     pub url: String,
     pub expires_in: i64,
     /// Whether the page may send input, or only watch.
@@ -840,7 +840,7 @@ impl Pool {
                 expires: now() + TICKET_SECONDS,
             },
         );
-        let base = self.config.listen.public_url.as_deref().unwrap_or("").trim_end_matches('/');
+        let base = self.config.node_public_url().trim_end_matches('/');
         Ok(ViewerLink {
             url: format!("{base}/view/open/{ticket}"),
             expires_in: TICKET_SECONDS,
@@ -2104,7 +2104,7 @@ pub struct ViewerRequest {
 async fn open(State(pool): State<Arc<Pool>>, Path(ticket): Path<String>) -> Response {
     match pool.open_ticket(&ticket) {
         Ok((sid, secret, lifetime)) => {
-            let secure = pool.config.listen.public_url.as_deref().is_some_and(|u| u.starts_with("https://"));
+            let secure = pool.config.node_public_url().starts_with("https://");
             let cookie = format!(
                 "{COOKIE}={secret}; Path=/view/s/{sid}; Max-Age={lifetime}; HttpOnly; SameSite=Strict{}",
                 if secure { "; Secure" } else { "" }

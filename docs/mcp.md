@@ -95,6 +95,8 @@ Unknown top-level argument names are ignored. Inside an action, a selector or `s
 - The reaper can end a lease during a call (see [concepts.md](concepts.md)). A plain call then returns `lease <lease id> was released during the operation (<end reason>)`, for example `(max_lease_duration)`. A recorded run ends as `cancelled`.
 - A lease is never idle while a call on it runs.
 - If the client gives up before a result comes back (for example a short tool timeout during `acquire_device`), the server still finishes the call. The device still boots and counts against the budget. Call `budget_status` to find the lease in `active_leases`, then use it or release it. A run that the client gave up on still appears in `list_runs`.
+- In a cluster, every call on a lease runs on the lease's home node, the node that runs its device ([concepts.md](concepts.md#placement-and-the-home-node)). The node that receives the call checks that the lease is yours, then forwards the call to the home node and waits; the SSE keepalives go on meanwhile. Errors are the same as on one host. When the home node does not answer, the call fails with `node <node> answers on none of its addresses (...)` or `node <node> at <address> did not answer: ...`.
+- Builds and run files stay on the node that received them until they move to S3 (cluster step C10). In a cluster, `install_app` or `run_xctest` with an `app_id` that another node received fails on the home node, because the build file is not on its disk; install from an https `url` instead. `get_run`, `get_run_artifact`, `export_evidence` and the run downloads read the run on the node that receives the request: a run on another node is not found there.
 
 ### Which calls count as activity
 
@@ -183,7 +185,7 @@ Your device-minute budget for this month, your limits, and the devices you hold.
 | `max_builds` | integer | Builds you can keep at the same time: your quota's `maxBuilds`, or `maxBuildsPerUser` when it has none |
 | `app_retention_hours` | integer | Hours a build is kept after it arrives (`appRetentionHours`) |
 | `estimated_cost_usd` | number | `used_minutes / 60 × costPerDeviceHourUsd`, rounded to cents. Present only when `costPerDeviceHourUsd` is set |
-| `active_leases` | array | Your active leases, as lease objects (see [`acquire_device`](#acquire_device)) |
+| `active_leases` | array | Your active leases, as lease objects (see [`acquire_device`](#acquire_device)), on every node |
 
 `estimated_cost_usd` only splits the host cost. An EC2 Mac dedicated host has a fixed price and a 24-hour minimum allocation. See [concepts.md](concepts.md).
 
@@ -211,19 +213,20 @@ Your device-minute budget for this month, your limits, and the devices you hold.
 
 ### `list_device_models`
 
-The platforms and device models that the host offers, with the current use.
+The platforms and device models that the host offers, or in a cluster the nodes that take leases now (`active`, with a heartbeat younger than `cluster.workerLostSeconds`), with the current use.
 
 **Arguments:** none.
 
-**Result:** one text block with a JSON array. It has one object (`ModelsView`) for each platform that is configured and has a `capacity` above 0:
+**Result:** one text block with a JSON array. It has one object (`ModelsView`) for each platform that a node runs with a `capacity` above 0:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `platform` | string | `ios` or `android` |
-| `models` | array of strings | The catalog models that this host runs ([concepts.md](concepts.md#the-model-catalog)), sorted |
-| `default_model` | string or null | The model that `acquire_device` uses when you pass no `model`; `null` when the host does not run the config's default |
-| `capacity` | integer | The host's device limit for the platform (`capacity.ios` or `capacity.android`) |
-| `in_use` | integer | Active leases of all users on the platform on this host, `booting` and `ready` |
+| `models` | array of strings | The catalog models that at least one node runs ([concepts.md](concepts.md#the-model-catalog)), in catalog order |
+| `default_model` | string or null | The model that `acquire_device` uses when you pass no `model`: the receiving node's `defaultModel`, or else the first one a node publishes; `null` when no node runs it |
+| `capacity` | integer | The device limit for the platform (`capacity.ios` or `capacity.android`), summed over the nodes |
+| `in_use` | integer | Active leases of all users on the platform on those nodes, `booting` and `ready` |
+| `free_slots` | object | For each model in `models`: the free slots of every node that runs it, summed |
 
 **Errors:** none in normal use. A SQLite failure returns its text.
 
@@ -236,14 +239,16 @@ The platforms and device models that the host offers, with the current use.
     "models": ["ipad-air", "iphone-16"],
     "default_model": "iphone-16",
     "capacity": 12,
-    "in_use": 3
+    "in_use": 3,
+    "free_slots": { "ipad-air": 9, "iphone-16": 9 }
   },
   {
     "platform": "android",
     "models": ["pixel-8"],
     "default_model": "pixel-8",
     "capacity": 6,
-    "in_use": 1
+    "in_use": 1,
+    "free_slots": { "pixel-8": 5 }
   }
 ]
 ```
@@ -257,9 +262,12 @@ Boots a fresh iOS simulator or Android emulator for you. The call returns when t
 | Name | Type | Required | Meaning |
 |---|---|---|---|
 | `platform` | string | Yes | `ios` or `android` |
-| `model` | string | No | A device model from `list_device_models`. The host default (`ios.defaultModel` or `android.defaultModel`) when you leave it out |
+| `model` | string | No | A device model from `list_device_models`. The default model (`ios.defaultModel` or `android.defaultModel`) when you leave it out |
+| `labels` | object | No | Node labels the device's node must carry, for example `{"site": "office"}` (see `cluster.labels` in [configuration.md](configuration.md)). Every pair must match. A single host has no labels |
 
 **What happens:** Seiji checks, in one atomic step (admission): your budget, your concurrency limit, the host capacity, and a free driver port (and, for Android, a free console port). Then it inserts a `booting` lease, creates the device and waits for the boot. The iOS simulator is named `seiji-<lease id>`. The Android emulator is `emulator-<console port>`. There is no queue: when the host is full, the call fails at once.
+
+In a cluster, the receiving node first picks the nodes that can take the lease: `active`, with a fresh heartbeat, running the model and carrying the labels, the most free slots first, then by node id. The first one, the home node, runs the admission against its own capacity and boots the device. When that node refuses (it is full, draining, lacks the model, the console port or your tenant account), the next one gets the lease. A refusal of you (budget, concurrency, a disabled user) ends the call at once.
 
 **Result:** one text block with the lease object (`LeaseView`):
 
@@ -273,20 +281,26 @@ Boots a fresh iOS simulator or Android emulator for you. The call returns when t
 | `started_at` | integer | Start of the lease, Unix seconds |
 | `ends_at_latest` | integer | `started_at + maxLeaseMinutes × 60`. The reaper releases the lease at this time at the latest |
 | `idle_release_minutes` | integer | Your `idleMinutes` |
+| `node` | string | The lease's home node: the node that runs the device (`cluster.nodeId`, `local` on a single host) |
 
 **Errors:**
 
 | Error text | Cause |
 |---|---|
-| `<platform> is not available on this host` | No `model`, and the platform is not configured |
-| `unknown <platform> model "<model>"; available: [...]` | The model is not in the model catalog. `available` lists the models this host offers; an unconfigured platform lists `[]` |
-| `<platform> model "<model>" is not available on this host; available: [...]` | The model is in the catalog, but this host lacks its simulator device type or runtime, or its AVD |
+| `<platform> is not available on this host` | No `model`, and the platform is not configured (single host) |
+| `no node offers <platform> now` | No `model`, and no node of the cluster has a default model for the platform |
+| `unknown <platform> model "<model>"; available: [...]` | The model is not in the model catalog. `available` lists the models this host offers, or in a cluster the models the nodes run; an unconfigured platform lists `[]` |
+| `<platform> model "<model>" is not available on this host; available: [...]` | The model is in the catalog, but this host lacks its simulator device type or runtime, or its AVD (single host) |
+| `no node can run <platform> model "<model>" now; available: [...]`, `no node can run <platform> model "<model>" with labels <k>=<v>, ... now; available: [...]` | In a cluster, no `active` node with a fresh heartbeat runs the model and carries the labels |
+| `this host carries no labels; ask without labels <k>=<v>, ...` | `labels` on a single host |
 | `this host (node "<node>") is draining and takes no new leases; try again later` | An operator drained the host (`seiji cluster drain`) |
 | `user "<user>" is disabled` | The user was disabled |
 | `user no longer exists` | The user was removed |
 | `monthly budget exhausted: <used> of <monthlyMinutes> device-minutes used in <YYYY-MM>` | The budget of the month is used up. It resets on the first day of the next month, 00:00 UTC |
 | `you already hold <n> device(s), your limit is <maxConcurrent>; release one first` | The concurrency limit |
-| `host is full: <in use>/<capacity> <platform> devices in use; try again later` | The host capacity for the platform. A platform with capacity 0 gives `0/0` |
+| `host is full: <in use>/<capacity> <platform> devices in use; try again later` | The host capacity for the platform. A platform with capacity 0 gives `0/0`. In a cluster, the refusal of the only node that could take the lease |
+| `no node has room for <platform> model "<model>" now: <node>: <refusal>; ...; try again later` | In a cluster, every node that could take the lease refused it |
+| `node <node> did not answer the boot of lease <lease id>; it is ended, not billed: <cause>` | In a cluster, the home node got the request but no answer came back. Seiji ends the lease as `boot_failed` (or keeps it from starting when its admission comes later); the home node deletes a device it booted for it |
 | `no free emulator console port in android.consolePortRange` | No even port of `android.consolePortRange` is free together with the port above it |
 | `device failed to start (not billed): <cause>` | The create or the boot failed. Seiji deletes the device and ends the lease as `boot_failed`, which is not billed |
 | `the lease was released while the device booted` | A `release_device` call, or the reaper, ended the lease during the boot. Seiji deletes the device. The lease keeps the end reason of the release and is billed |
@@ -311,7 +325,8 @@ Examples of `<cause>` after `device failed to start (not billed): `: `simctl cre
   "status": "ready",
   "started_at": 1794823200,
   "ends_at_latest": 1794830400,
-  "idle_release_minutes": 15
+  "idle_release_minutes": 15,
+  "node": "mac-a"
 }
 ```
 
@@ -779,7 +794,7 @@ iOS: a one-time link (valid 60 s) for a person to watch your simulator live in a
 
 | Field | Type | Meaning |
 |---|---|---|
-| `url` | string | The viewer link, `<publicUrl>/view/open/<ticket>`. Without `listen.publicUrl` it is the path `/view/open/<ticket>` |
+| `url` | string | The viewer link, `<publicUrl>/view/open/<ticket>`, where `publicUrl` is the home node's `cluster.publicUrl` or else `listen.publicUrl`. Without either it is the path `/view/open/<ticket>`. In a cluster the home node makes the ticket, so the link opens there and the video does not cross another node |
 | `expires_in` | integer | Seconds the link stays valid: `60` |
 | `control` | boolean | Whether the viewer may send input |
 | `lease_id` | string | The lease |
@@ -1854,13 +1869,13 @@ Lists every active lease (booting or ready) of every user. Authenticated admin o
 | `401` | plain text | Missing or invalid token |
 | `403` | `{"error": "admin access required"}` | The caller is not in `adminUsers` |
 
-Each entry has the fields of `active_leases` in [`budget_status`](#budget_status) (`lease_id`, `platform`, `model`, `device_id`, `status`, `started_at`, `ends_at_latest`, `idle_release_minutes`), plus `user_id` and `user`, the lease's owner.
+Each entry has the fields of `active_leases` in [`budget_status`](#budget_status) (`lease_id`, `platform`, `model`, `device_id`, `status`, `started_at`, `ends_at_latest`, `idle_release_minutes`, `node`), plus `user_id` and `user`, the lease's owner.
 
 ### `POST /v1/admin/leases/{lease_id}/viewer`
 
 Returns a viewer link to any user's ready iOS lease. Authenticated admin only. The body is optional: `{"control": <bool>}`. Here `control` defaults to `false`, so the link only watches; with `true` the admin drives the device as its user. An unknown field is an error. The response has `Cache-Control: no-store` and the same shape as [`POST /v1/leases/{lease_id}/viewer`](#post-v1leaseslease_idviewer).
 
-The viewer session acts as the lease's owner: the page shows the owner's name, and input runs as the owner's account. It also ends when the admin is disabled or removed. Seiji logs each link with the admin, the user, the lease and `control`.
+The viewer session acts as the lease's owner: the page shows the owner's name, and input runs as the owner's account. It also ends when the admin is disabled or removed. Seiji logs each link with the admin, the user, the lease and `control`. In a cluster, the receiving node checks `adminUsers`, then the lease's home node checks again and makes the link on its own `publicUrl`.
 
 | Status | Body | Cause |
 |---|---|---|
@@ -1928,7 +1943,7 @@ Returns a viewer link to one of your leases, like [`share_screen`](#share_screen
 
 | Status | Body | Cause |
 |---|---|---|
-| `200` | `{"url": "/view/open/<ticket>", "expires_in": 60, "control": true, "lease_id": "<lease id>"}` | The link. `url` is absolute when `listen.publicUrl` is set |
+| `200` | `{"url": "/view/open/<ticket>", "expires_in": 60, "control": true, "lease_id": "<lease id>"}` | The link. `url` is absolute on the home node's `publicUrl` (`cluster.publicUrl`, else `listen.publicUrl`) when one is set |
 | `400` | `{"error": "invalid body: <cause>"}` | The body is not `{"control": <bool>}` |
 | `404` | `{"error": "<text>"}` | The [lease errors](#lease-errors) (the lease is not yours, has ended or is still booting), or `the screen viewer supports iOS simulators only for now` |
 
@@ -1938,7 +1953,7 @@ curl -s -X POST -H "Authorization: Bearer $SEIJI_TOKEN" -d '{"control": false}' 
 
 ### `GET /v1/leases/{lease_id}/screenshot.jpg`
 
-Returns the screen now as a JPEG, the same image as [`take_screenshot`](#take_screenshot), with `Content-Type: image/jpeg` and `Cache-Control: no-store`. It runs on the lease like `take_screenshot`, so it waits for the operation in progress and restarts the idle timer. Every error, the lease errors and a failed capture included, is `404` `{"error": "<text>"}`.
+Returns the screen now as a JPEG, the same image as [`take_screenshot`](#take_screenshot), with `Content-Type: image/jpeg` and `Cache-Control: no-store`. It runs on the lease like `take_screenshot`, on its home node in a cluster, so it waits for the operation in progress and restarts the idle timer. Every error, the lease errors and a failed capture included, is `404` `{"error": "<text>"}`.
 
 ```sh
 curl -s -H "Authorization: Bearer $SEIJI_TOKEN" -o screen.jpg https://seiji.example.com/v1/leases/l_3f9c2a7b1e04/screenshot.jpg
@@ -1953,9 +1968,10 @@ Seiji checks these before the upgrade:
 | Status | Body | Cause |
 |---|---|---|
 | `101` | The WebSocket | The tunnel is open |
+| `307` | `Location: <home node publicUrl>/v1/leases/<lease id>/forward`, `Seiji-Home-Node: <node id>` | In a cluster, the lease runs on another node. The tunnel opens on that node's own hostname. `seiji forward` follows only a `307` or `308` with `Seiji-Home-Node`, at most 3 times, never from `wss` to `ws`, and to another host only over https; it answers any other redirect (an auth proxy's `302`, for example) with `the server refused the tunnel (<status>): ...` and never sends the token there |
 | `401` | `missing, invalid or disabled bearer token` | See [Authentication](#authentication) |
 | `403` | `{"error": "forwarding is off on this server"}` | `forward.enabled` is `false` ([configuration.md](configuration.md#forward)) |
-| `404` | `{"error": "<text>"}` | The [lease errors](#lease-errors): the lease is not yours, has ended or is still booting. Also `lease <lease id> is ending` |
+| `404` | `{"error": "<text>"}` | The [lease errors](#lease-errors): the lease is not yours, has ended or is still booting. Also `lease <lease id> is ending`, and in a cluster `lease <lease id> runs on node <node>, which has no publicUrl of its own (cluster.publicUrl)` |
 | `429` | `{"error": "this lease already has <maxPerLease> tunnels open"}` | The lease already has `forward.maxPerLease` tunnels open (default 4) |
 | `500` | `{"error": "binding a loopback port: <cause>"}` | No port could be bound |
 

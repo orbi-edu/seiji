@@ -267,7 +267,10 @@ async fn an_admin_lists_every_device_and_watches_any_of_them() {
     let carol = env.pool.store.user_by_name("carol").await.unwrap().unwrap();
     env.fake.hang_boot.store(true, Ordering::SeqCst);
     let pool = env.pool.clone();
-    let acquire = tokio::spawn(async move { pool.acquire(&carol, seiji::config::Platform::Ios, None).await });
+    let acquire =
+        tokio::spawn(
+            async move { pool.acquire(&carol, seiji::config::Platform::Ios, None, &Default::default()).await },
+        );
     env.fake.boot_entered.notified().await;
     let booting = env.pool.store.active_leases().await.unwrap().into_iter().find(|l| l.id != lease).unwrap().id;
     let resp = admin_link(&env, &alice, &booting, None).await;

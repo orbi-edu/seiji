@@ -110,6 +110,12 @@ pub struct PlatformCaps {
     pub capacity: i64,
     /// The catalog models this host runs.
     pub models: Vec<String>,
+    /// The node's `defaultModel` for the platform, when the node offers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// The node's `bootTimeoutSeconds` for the platform: how long its boot may take. A node that
+    /// asks it for a boot waits that long, plus a margin.
+    pub boot_timeout_seconds: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -190,6 +196,25 @@ impl Pool {
             .collect()
     }
 
+    /// The catalog models of `platform`, by name, whichever node runs them.
+    pub(crate) fn catalog_names(&self, platform: Platform) -> Vec<String> {
+        let offered = self.offered.lock().expect("offered mutex");
+        offered.catalog.iter().filter(|m| m.spec.platform() == platform).map(|m| m.name.clone()).collect()
+    }
+
+    /// What this node publishes for `platform`: its capacity, the models it offers, its default
+    /// model when it offers it, and its boot timeout.
+    pub(crate) fn platform_caps(&self, platform: Platform) -> PlatformCaps {
+        let models = self.offered(platform);
+        let default_model =
+            self.config.default_model(platform).filter(|d| models.iter().any(|m| m == d)).map(String::from);
+        let boot_timeout_seconds = match platform {
+            Platform::Ios => self.config.ios.as_ref().map_or(0, |c| c.boot_timeout_seconds),
+            Platform::Android => self.config.android.as_ref().map_or(0, |c| c.boot_timeout_seconds),
+        };
+        PlatformCaps { capacity: self.config.capacity(platform), models, default_model, boot_timeout_seconds }
+    }
+
     /// `name`'s catalog spec, and whether this node offers it.
     pub(crate) fn catalog_model(&self, name: &str) -> Option<(ModelSpec, bool)> {
         let offered = self.offered.lock().expect("offered mutex");
@@ -212,12 +237,7 @@ impl Pool {
             platforms: [Platform::Ios, Platform::Android]
                 .into_iter()
                 .filter(|p| self.config.capacity(*p) > 0)
-                .map(|p| {
-                    (
-                        p.as_str().to_string(),
-                        PlatformCaps { capacity: self.config.capacity(p), models: self.offered(p) },
-                    )
-                })
+                .map(|p| (p.as_str().to_string(), self.platform_caps(p)))
                 .collect(),
             host: host.clone(),
             labels: node.labels.clone(),

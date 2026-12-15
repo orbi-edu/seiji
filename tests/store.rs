@@ -92,6 +92,7 @@ on_both_backends!(
     two_admissions_for_the_last_slot_give_one_lease,
     admission_refusals_say_why,
     a_lease_ends_once,
+    an_unanswered_boot_ends_its_lease_even_before_the_admission,
     a_user_with_an_active_lease_is_not_removed,
     databases_from_before_schema_versions_open_and_migrate_once,
     a_database_from_before_nodes_gets_nodes_models_and_lease_homes,
@@ -320,6 +321,32 @@ async fn a_lease_ends_once(backend: Backend) {
     assert_ne!(first.unwrap(), second.unwrap(), "exactly one end_lease returns true");
     assert!(!store.end_lease("l_1", "released", t + 62, true).await.unwrap());
     assert!(!store.end_lease("l_missing", "released", t, true).await.unwrap());
+}
+
+/// A node that sent a boot and got no answer ends the lease, whether the home node's admission
+/// came before or comes after; the time is never billed.
+async fn an_unanswered_boot_ends_its_lease_even_before_the_admission(backend: Backend) {
+    let (_dir, db) = fresh(backend).await;
+    let store = db.open().await;
+    let t = mid_month();
+    let alice = user(&store, "alice", QUOTA).await;
+
+    // The admission is still on its way: it comes after the end, and fails.
+    store.end_unanswered_boot("l_late", alice, Platform::Ios, "m", "local", t).await.unwrap();
+    assert!(store.admit(&lease("l_late", alice, Platform::Ios, 1, t), 1).await.is_err());
+    // The admission came first: the lease ends, once, unbilled.
+    store.admit(&lease("l_early", alice, Platform::Ios, 2, t), 1).await.unwrap();
+    store.end_unanswered_boot("l_early", alice, Platform::Ios, "m", "local", t + 600).await.unwrap();
+    store.end_unanswered_boot("l_early", alice, Platform::Ios, "m", "local", t + 900).await.unwrap();
+    assert!(!store.end_lease("l_early", "released", t + 900, true).await.unwrap());
+
+    assert!(store.active_leases().await.unwrap().is_empty());
+    for id in ["l_late", "l_early"] {
+        let lease = store.lease(id).await.unwrap().unwrap();
+        assert_eq!((lease.status, lease.end_reason.as_deref()), (LeaseStatus::Ended, Some("boot_failed")), "{id}");
+    }
+    assert_eq!(store.lease("l_early").await.unwrap().unwrap().ended_at, Some(t + 600));
+    assert_eq!(store.used_seconds(alice, t - 3600, t + 3600, t + 3600).await.unwrap(), 0);
 }
 
 async fn a_user_with_an_active_lease_is_not_removed(backend: Backend) {

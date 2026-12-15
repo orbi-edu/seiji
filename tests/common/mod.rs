@@ -49,8 +49,11 @@ pub struct FakeDevices {
     pub fail_boot: AtomicBool,
     /// Boot blocks until the lease is released.
     pub hang_boot: AtomicBool,
-    /// Notified (with a stored permit) when `boot()` enters the `hang_boot` wait.
+    /// Notified (with a stored permit) when `boot()` enters the `hang_boot` or `hold_boot` wait.
     pub boot_entered: tokio::sync::Notify,
+    /// Boot waits for `boot_gate`, then goes on as usual (`fail_boot` included).
+    pub hold_boot: AtomicBool,
+    pub boot_gate: tokio::sync::Notify,
     /// Every input and operation, in order, with when it happened, e.g. `tap label=Sign In`,
     /// `type ana`, `op launch_app com.example.demo`.
     pub log: Mutex<Vec<(std::time::Instant, String)>>,
@@ -99,6 +102,10 @@ impl Devices for FakeDevices {
             self.boot_entered.notify_one();
             cancel.cancelled().await;
             bail!("cancelled");
+        }
+        if self.hold_boot.load(Ordering::SeqCst) {
+            self.boot_entered.notify_one();
+            self.boot_gate.notified().await;
         }
         if self.fail_boot.load(Ordering::SeqCst) {
             bail!("runtime missing");
@@ -438,8 +445,15 @@ pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 
 /// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the node
 /// API and the enrollment endpoint (reading the deny list and the certificate files every
-/// [`DENY_LIST_REFRESH`]), the HTTP server. It stops with `shutdown`.
+/// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
+/// node's HTTP URL. It stops with `shutdown`.
 async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let mut config = config.clone();
+    if let Some(cluster) = config.get_mut("cluster").and_then(Value::as_object_mut) {
+        cluster.entry("publicUrl").or_insert_with(|| json!(url));
+    }
     let config = Arc::new(Config::parse(&config.to_string(), base).unwrap());
     let store = Arc::new(Store::open(&config).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
@@ -449,8 +463,6 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
     let node_api = seiji::node_api::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
     let enroll = seiji::join::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
     let app = seiji::http::router(pool.clone(), shutdown.child_token());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let stop = shutdown.clone();
     tokio::spawn(async move {
         axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await.unwrap();
@@ -511,14 +523,32 @@ impl Nodes {
 }
 
 /// Starts one node per `(extra, fake)`, in order: each with its own config (the test config,
-/// 2 iOS slots, `extra` over its top-level keys, e.g. `cluster`) and its own fake host.
+/// 2 iOS slots, `extra` over its top-level keys, e.g. `cluster`) and its own fake host. A
+/// `cluster` section without a `nodeApi` key gets one: a certificate of one cluster CA for
+/// `127.0.0.1`, a free loopback port, and that port as `advertise` unless the section has one.
+/// `"nodeApi": null` leaves the node without a node API.
 pub async fn start_nodes(nodes: Vec<(Value, FakeDevices)>) -> Nodes {
     let dir = tempfile::tempdir().unwrap();
     let db = TestDb::from_env(dir.path().join("data").join("seiji.db")).await;
     let shutdown = CancellationToken::new();
+    let mut ca = None;
     let mut started = Vec::new();
     for (i, (extra, fake)) in nodes.into_iter().enumerate() {
-        let config = test_config(dir.path(), 2, &extra, &db);
+        let mut config = test_config(dir.path(), 2, &extra, &db);
+        if let Some(cluster) = config.get_mut("cluster").and_then(Value::as_object_mut)
+            && !cluster.contains_key("nodeApi")
+        {
+            let ca = &*ca.get_or_insert_with(|| seiji::ca::init(&dir.path().join("ca")).unwrap());
+            let node = cluster["nodeId"].as_str().unwrap().to_string();
+            let (api, _) = node_cert(ca, &ca.root_cert, dir.path(), &node, &["127.0.0.1"]);
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let listen = format!("127.0.0.1:{port}");
+            cluster.insert(
+                "nodeApi".into(),
+                json!({ "listen": listen, "caFile": api.ca_file, "certFile": api.cert_file, "keyFile": api.key_file }),
+            );
+            cluster.entry("advertise").or_insert_with(|| json!([listen]));
+        }
         std::fs::write(dir.path().join(format!("node-{i}.json")), config.to_string()).unwrap();
         started.push(start_node(&config, dir.path(), fake, &shutdown).await);
     }
@@ -526,13 +556,40 @@ pub async fn start_nodes(nodes: Vec<(Value, FakeDevices)>) -> Nodes {
     Nodes { _dir: dir, nodes: started, config_path, db, shutdown }
 }
 
+/// Signs a certificate for `node` (naming `hosts`) with `ca`'s enrollment CA and writes its key
+/// and chain into `dir`. The node trusts `root` (a root CA certificate file). Returns its node API
+/// files (listening on port 0) and the certificate's serial.
+pub fn node_cert(
+    ca: &seiji::ca::CaFiles,
+    root: &Path,
+    dir: &Path,
+    node: &str,
+    hosts: &[&str],
+) -> (seiji::config::NodeApi, String) {
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+    let req = seiji::ca::node_request(node).unwrap();
+    let hosts: Vec<String> = hosts.iter().map(|h| h.to_string()).collect();
+    let cert = seiji::ca::sign_node(&read(&ca.enrollment_cert), &read(&ca.enrollment_key), &req.csr_pem, node, &hosts)
+        .unwrap();
+    let (cert_file, key_file) = (dir.join(format!("{node}.pem")), dir.join(format!("{node}-key.pem")));
+    std::fs::write(&cert_file, cert.chain_pem).unwrap();
+    std::fs::write(&key_file, req.key_pem).unwrap();
+    let api = seiji::config::NodeApi { listen: "127.0.0.1:0".into(), ca_file: root.to_path_buf(), cert_file, key_file };
+    (api, cert.serial)
+}
+
 pub async fn add_user(env: &Env, name: &str, quota: Quota) -> String {
     env.pool.store.add_user(name, None, quota, env.pool.config.seats).await.unwrap().1
 }
 
 pub async fn client(env: &Env, token: &str) -> RunningService<RoleClient, ClientConfig> {
+    client_at(&env.url, token).await
+}
+
+/// An MCP client of the server at `url`.
+pub async fn client_at(url: &str, token: &str) -> RunningService<RoleClient, ClientConfig> {
     let transport = StreamableHttpClientTransport::from_config(
-        StreamableHttpClientTransportConfig::with_uri(format!("{}/mcp", env.url)).auth_header(token),
+        StreamableHttpClientTransportConfig::with_uri(format!("{url}/mcp")).auth_header(token),
     );
     ClientConfig::new(ClientCapabilities::default(), Implementation::new("test", "0")).serve(transport).await.unwrap()
 }

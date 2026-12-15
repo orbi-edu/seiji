@@ -59,7 +59,7 @@
 | C5 | done | | Schema 5: `revoked_certs`. `src/ca.rs` (`init`, `node_request`, `sign_node`, `peer_identity`), `src/node_api.rs` (`start`, `Client`, `Peer`, `/node/v1/ping`), config `cluster.nodeApi` (`listen`, `caFile`, `certFile`, `keyFile`); see [C5 notes](#c5-cluster-ca-and-the-node-api) |
 | C6a | done | | Control-node side of joining: join tokens, the enrollment endpoint on its own server-only TLS listener, renewal on the node API with hot reload, `cluster token\|approve\|remove`, and `join::enroll` for C6b. Schema 6. See [C6a notes](#c6a-join-tokens-enrollment-renewal-approve-remove) |
 | C6b | not started | | The host side: `cluster init`, `node join`, `node leave`, `doctor --cluster`; builds on `join::enroll` |
-| C7 | not started | | |
+| C7 | done | | `src/routing.rs`: placement (`Pool::acquire`), `home_of`/`on_peer`; node API `POST /node/v1/leases/{id}/boot` and `…/call` (`LeaseOp`, `LeaseTool`, `Answer`); the home node runs the admission; forward `307`; `dial_order`; see [C7 notes](#c7-placement-and-routing) |
 | C8 | not started | | |
 | C9 | not started | | |
 | C10 | not started | | waits for the bucket (I5) for a real host; testable without it |
@@ -517,13 +517,14 @@ milestone graph, C6 is done when both are.
     set `cluster.enrollment`. Consider `--token -` (stdin) so the token leaves the command line.
     Make the store's rqlite client and rqlited take a renewed certificate (reload, or restart the
     daemon after `renew_now`), or the node's store access ends when the old certificate expires.
-  - **C7:** `node_api.rs` changed in `start` (the `ServerIdentity` resolver and its reload in the
-    refresh loop), `server_config`, `router` (one `/node/v1/renew` route), `check_version`
-    (`pub(crate)`), `read_certs` (`pub(crate)`) and a `Client::renew` method. Keep both sides on a
-    merge. A `pending` node has a valid certificate: the node API does not check node states, so
-    routing must not send a lease to a node that is not `active`, and should decide whether it
-    accepts calls from a `pending` one. A `node_api::Client` built once keeps the old certificate
-    after a renewal; rebuild it after `join::renew_now` (or per call) before the old one expires.
+  - **With C7 (merged):** both sides of `node_api.rs` are kept (`/node/v1/renew` next to the
+    lease routes). Placement (`Pool::live_nodes`) takes only `active` nodes, and a node's own
+    admission asserts `node_active`, so a `pending` or `removed` node gets no lease
+    (`tests/cluster.rs` `a_pending_node_gets_no_lease_until_approved`). The node API does not check
+    node states: a `pending` node with its certificate can still call `/node/v1/leases/…`; C8/C9
+    can refuse calls from a node that is not `active`. A `node_api::Client` built once keeps the
+    old certificate after a renewal; rebuild it after `join::renew_now` (or per call) before the
+    old one expires.
 
 #### C6b. Starting and joining a host
 
@@ -555,6 +556,84 @@ milestone graph, C6 is done when both are.
   drives it, opens its viewer through B's URL and releases it; the ledger shows one lease on B; a
   full B with a free A for the same model places on A.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - Placement (`src/routing.rs`): candidates are `nodes` rows with `state = 'active'`, a
+    `heartbeat_age` below the receiving node's `workerLostSeconds`, the model in
+    `capabilities.platforms[p].models` and every asked label; most free slots (capacity minus
+    `active_leases()` on that node) first, then id. A full node stays in the list (its own refusal
+    is the message when it is the only one). A single host (no `cluster` section) skips all this
+    and admits on itself; its messages are unchanged.
+  - Changed from the design: **the home node runs the admission**, not the receiving node. The
+    receiving node picks the lease id and posts `BootRequest {user_id, platform, model}` to
+    `/node/v1/leases/{id}/boot`; the home node runs today's `admit_here` (ports under its
+    admission lock, runtime and op lock before `Store::admit`, its own tenant account). So the C4
+    race fix holds as is (no window where a lease is visible without its runtime, so a remote
+    release always finds it), ports stay unique per node without a schema change, and
+    `Pool.admission` keeps guarding port selection up to the insert (AGENTS 4.4). The admission
+    request is unchanged: `admit(lease, capacity)` with the home node's id and capacity.
+  - Refusals: `store::NodeRefused` (shown as its message) marks a refusal by the node:
+    `node_active`, `capacity_left`, `console_port_found`, a catalog model the host does not run,
+    a missing tenant account, and a peer that took no connection on any address. Placement goes
+    on to the next candidate after one; anything else ends the call. Over the node API it is
+    `Answer::Err { message, node_refused }`.
+  - Lost answers (review of #60): when a boot request went out but no answer came back
+    (`PeerError { sent: true }`), the receiving node calls `Store::end_unanswered_boot`: it ends
+    the lease unbilled, or, when the home node's admission has not reached the store yet,
+    inserts the ended row first (an `INSERT … ON CONFLICT DO UPDATE`), so that admission fails on
+    the primary key and nothing boots. The tombstone is a ledger row with `billable = 0`, so it
+    bills nothing; it closes the race without the home node having to see the reset. The home
+    node's side: the `boot` handler holds the boot task in `UnansweredBoot`; when axum drops the
+    handler (the asking node closed the connection: a crash, a restart), the guard waits for the
+    boot and ends a lease it made unbilled with `Pool::end_unanswered`, deleting the device.
+    `admit_here` deletes the device it made whenever it finds its lease ended by someone else,
+    after a good boot and after a failed one (AGENTS 4.4 names this exception). Still open for
+    **C9**: an answer the home node wrote into a connection whose loss it did not notice stays
+    `ready` and billed until idle.
+  - Routing: every lease tool is a `mcp::LeaseTool` (`#[serde(tag = "tool", content = "args")]`
+    over the tool's own argument struct); `SeijiMcp::on_lease` resolves with `Pool::resolve` and
+    either runs `run_here` or sends `LeaseOp::Tool` with the resolved `lease_id`. The viewer
+    links, the admin viewer link and `screenshot.jpg` are `LeaseOp::Viewer`, `AdminViewer`,
+    `Screenshot`. The home node (`Pool::call_for_peer`) refuses a removed or disabled user and a
+    lease whose `node_id` is not its own, then runs today's code. Boot and call handlers run on a
+    spawned task, so a dropped connection does not cut a run. Timeouts: a boot waits the home
+    node's published `boot_timeout_seconds` (new in `capabilities.platforms[p]`) plus 5 min, a call
+    `maxLeaseMinutes` + 60 s; no client-wide timeout any more (`ping` sets 30 s).
+  - `GET /v1/leases/{id}/forward` answers `307` to `<home publicUrl>/v1/leases/{id}/forward`
+    with `Seiji-Home-Node: <node id>` (`forward::HOME_NODE_HEADER`) after the owner check;
+    `forward::connect` follows only a `307`/`308` with that header, at most 3, never `wss`→`ws`,
+    and to another host only over https; any other redirect is the usual refusal. Viewer
+    links and the `Secure` cookie use `Config::node_public_url()` (`cluster.publicUrl`, else
+    `listen.publicUrl`). A home node without its own `publicUrl` gets a clear 404 on forward.
+  - Addresses (`node_api::Peers`): the last address that answered first, then `dial_order`: with a
+    `site` label on both nodes, site-local addresses (private/link-local IPs, `.local`, `.lan`)
+    first for the same site and last for another; next address only on a connect error (a TLS
+    name mismatch counts: tested with `localhost` against a `127.0.0.1` certificate).
+  - `list_device_models` sums live nodes (`free_slots` per model, new field). `LeaseView` gains
+    `node` (and `status` is a `String`). The default model is the receiving node's
+    `defaultModel`, else the first published `capabilities.platforms[p].default_model` (new, in
+    the JSON only); moving it into the catalog is still open.
+  - Builds and run files stay where they are (documented in mcp.md): `install_app`/`run_xctest`
+    with an `app_id` received by another node fail on the home node (file missing); run lookups
+    on a node that did not run the run fail. The test harness shares one `dataDir`, so it does
+    not see this. **C10** removes it; until then retention of builds and runs on several nodes
+    also deletes rows whose files sit on another node's disk.
+  - Harness: `start_nodes` gives every `cluster` node without a `nodeApi` key a certificate of one
+    test CA (`node_cert`), a free port, that address as `advertise` (unless set) and its HTTP URL as
+    `publicUrl`; `"nodeApi": null` opts out. `client_at(url, token)` is an MCP client of one node.
+    CI's rqlite pass now runs `--test node_api` too.
+  - **C8:** activity still writes `touch_lease` on the home node around every operation (now also
+    for forwarded calls); the reaper (`active_leases_on`) and the idle check already run only on
+    the home node, and the op lock it reads is local there. The receiving node keeps no state for
+    a remote lease. Placement counts free slots from `active_leases()` (weak read); fine since the
+    home node's admission is the real check.
+  - **C9:** a lost node: placement skips it once its heartbeat is older than `workerLostSeconds`,
+    but its leases stay active, and every call on them fails with `node <id> answers on none of
+    its addresses`; `release_device` too, so the agent cannot free its slot or stop billing until
+    `worker_lost` ends them. Orphans C9 must sweep on a returning node: runtimes and devices of
+    leases another node ended (the lost-answer case above, and leases ended as `worker_lost`).
+    `node_refused` covers an unreachable candidate, so placement already routes around a dead node.
+  - **C6:** the node API now has routes that act for users; enrollment must stay off this
+    listener. `cluster.publicUrl` per device node is needed for viewer and forward links.
 
 ### C8. Activity on the home node, split reaper
 
