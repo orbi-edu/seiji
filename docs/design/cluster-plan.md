@@ -52,7 +52,7 @@
 |---|---|---|---|
 | Design | done | #44 | [cluster.md](cluster.md) |
 | C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
-| C2 | not started | | |
+| C2 | done | | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
 | C3 | not started | | |
 | C4 | not started | | |
 | C5 | not started | | |
@@ -168,11 +168,13 @@ which check failed and both backends behave the same:
 
 ```sql
 CREATE TEMP TABLE _assert (ok INTEGER NOT NULL, CONSTRAINT budget_left CHECK (ok));
-INSERT INTO _assert SELECT …;
+INSERT INTO _assert (ok) VALUES (COALESCE((SELECT …), 0));
 DROP TABLE _assert;
 ```
 
-The store maps a failed named constraint to the user-facing error Seiji shows today.
+The `COALESCE` makes a `SELECT` without a row fail the check instead of passing it. The store
+(`assertion` and `failed_check` in `src/store.rs`, since C2) maps a failed named constraint to
+the user-facing error Seiji shows today.
 
 ### Node identity
 

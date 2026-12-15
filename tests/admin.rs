@@ -415,7 +415,7 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
 
     // Set alice to unlimited + concurrency 3 + 7 builds via the store (simulating admin PUT).
     {
-        let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).unwrap();
+        let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).await.unwrap();
         let alice = store.user_by_name("alice").await.unwrap().unwrap();
         assert_eq!(alice.quota.max_builds, None, "a new user follows maxBuildsPerUser");
         store.set_admin_limits(alice.id, 9600, true, 3, Some(7)).await.unwrap();
@@ -431,7 +431,7 @@ async fn cli_partial_set_preserves_budget_and_unlimited() {
     assert!(String::from_utf8_lossy(&set.stdout).contains("updated alice"));
 
     // Verify the database: budget, unlimited, concurrency, builds preserved; time limits updated.
-    let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).unwrap();
+    let store = seiji::store::Store::open(&dir.path().join("data").join("seiji.db")).await.unwrap();
     let alice = store.user_by_name("alice").await.unwrap().unwrap();
     assert_eq!(alice.quota.monthly_minutes, 9600, "monthly_minutes not preserved");
     assert!(alice.quota.monthly_unlimited, "monthly_unlimited not preserved");
@@ -546,7 +546,7 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
     }
 
     // Open with Store, which runs the migration.
-    let store = Store::open(&db_path).unwrap();
+    let store = Store::open(&db_path).await.unwrap();
 
     // Token authentication survives: lookup by the real token finds the user.
     let authed = store.user_by_token(real_token).await.unwrap();
@@ -571,7 +571,7 @@ async fn migration_preserves_tokens_history_and_survives_reopen() {
 
     // Close and reopen: the column and updated unlimited state persist.
     drop(store);
-    let store2 = Store::open(&db_path).unwrap();
+    let store2 = Store::open(&db_path).await.unwrap();
     let reopened = store2.user_by_name("legacy").await.unwrap().unwrap();
     assert!(reopened.quota.monthly_unlimited, "unlimited must persist across reopen");
     assert_eq!(reopened.quota.monthly_minutes, 9600);

@@ -1720,7 +1720,7 @@ Updates a user's admin-editable limits. Authenticated admin only. The request bo
 {"monthly_minutes": 9600, "monthly_unlimited": true, "max_concurrent": 2, "max_builds": 50}
 ```
 
-Unknown fields are rejected. `monthly_minutes` must be ≥ 0, `max_concurrent` must be ≥ 1, `max_builds` must be ≥ 1 or `null`. A `max_builds` that is `null` or left out removes the user's own build limit, so the user follows `maxBuildsPerUser` again. The update is serialized with admission, so a concurrent `acquire_device` sees the new limits.
+Unknown fields are rejected. `monthly_minutes` must be ≥ 0, `max_concurrent` must be ≥ 1, `max_builds` must be ≥ 1 or `null`. A `max_builds` that is `null` or left out removes the user's own build limit, so the user follows `maxBuildsPerUser` again. Admission reads the limits in its own store request, so an `acquire_device` that starts after the update sees the new limits.
 
 | Status | Body | Cause |
 |---|---|---|

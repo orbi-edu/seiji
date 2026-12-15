@@ -135,7 +135,7 @@ async fn monthly_budget_blocks_new_devices_and_reaper_reclaims() {
         ended_at: None,
         end_reason: None,
     };
-    env.pool.store.insert_lease(&past).await.unwrap();
+    env.pool.store.admit(&past, 2).await.unwrap();
     env.pool.store.end_lease("l_past", "released", t - 5, true).await.unwrap();
 
     let status = ok_json(&call(&c, "budget_status", json!({})).await);
