@@ -622,7 +622,8 @@ What changes against [security.md](../security.md):
 
 ## Configuration
 
-A new `cluster` section. Without it, `seiji serve` runs as today: one node, a local SQLite file.
+A new `cluster` section, and the `store` section that points at the local `rqlited`. Without
+them, `seiji serve` runs as today: one node, a local SQLite file.
 
 ```json
 {
@@ -632,16 +633,17 @@ A new `cluster` section. Without it, `seiji serve` runs as today: one node, a lo
     "advertise": ["<tailnet ip>:4781", "<lan ip>:4781"],
     "publicUrl": "https://seiji-mac-a.example.com",
     "labels": { "site": "aws" },
-    "store": {
-      "url": "https://127.0.0.1:4001",
-      "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
-      "certFile": "/usr/local/etc/seiji/cluster/node.pem",
-      "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
-    },
     "nodeApi": { "listen": "0.0.0.0:4781" },
     "heartbeatSeconds": 5,
     "workerLostSeconds": 60,
     "blobs": { "s3Bucket": "…", "region": "…", "prefix": "seiji/" }
+  },
+  "store": {
+    "kind": "rqlite",
+    "url": "https://127.0.0.1:4001",
+    "caFile": "/usr/local/etc/seiji/cluster/ca.pem",
+    "certFile": "/usr/local/etc/seiji/cluster/node.pem",
+    "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
   }
 }
 ```

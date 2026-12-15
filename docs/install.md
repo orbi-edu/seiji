@@ -293,17 +293,17 @@ The manifest's `host` lists the oldest macOS, Xcode and AXe the release supports
 
 ### Container image
 
-The image is for the control node of a cluster ([cluster.md](design/cluster.md)), not for a host that runs devices. It holds two binaries: `seiji` and `rqlited` 10.10.2, the replicated store. The command picks which one runs, so a control node runs two containers of the same image. Until the cluster steps land, `seiji serve` keeps its state in SQLite under its `dataDir` and does not use `rqlited`.
+The image is for the control node of a cluster ([cluster.md](design/cluster.md)), not for a host that runs devices. It holds two binaries: `seiji` and `rqlited` 10.10.2, the replicated store. The command picks which one runs, so a control node runs two containers of the same image. `seiji serve` keeps its state in `rqlited` when its config's [`store`](configuration.md#store) section points there; without that section it uses SQLite under its `dataDir`.
 
 - **Tags:** `ghcr.io/wiljafor1/seiji:<tag>` for each release, for example `:v0.6.0`, and `:latest` for the newest release. Each is built for `linux/amd64` and `linux/arm64`.
 - **User:** uid and gid `10001`, never root.
 - **Files:** the root filesystem may be read-only. State goes to the `/data` volume, temporary files to `/tmp`; mount a tmpfs there.
 
-1. Start `rqlited`, with its data in the volume. Replace `rqlite.example.com` with the name other nodes reach this host by:
+1. Start `rqlited`, with its data in the volume. Replace `rqlite.example.com` with the name other nodes reach this host by. `-fk` is required: Seiji refuses an rqlite without foreign keys.
    ```sh
-   docker run -d --name seiji-rqlited --read-only --tmpfs /tmp -v seiji-rqlite:/data -p 4001:4001 -p 4002:4002 ghcr.io/wiljafor1/seiji:v0.6.0 rqlited -node-id 1 -http-addr 0.0.0.0:4001 -http-adv-addr rqlite.example.com:4001 -raft-addr 0.0.0.0:4002 -raft-adv-addr rqlite.example.com:4002 /data/rqlite
+   docker run -d --name seiji-rqlited --read-only --tmpfs /tmp -v seiji-rqlite:/data -p 4001:4001 -p 4002:4002 ghcr.io/wiljafor1/seiji:v0.6.0 rqlited -node-id 1 -fk -http-addr 0.0.0.0:4001 -http-adv-addr rqlite.example.com:4001 -raft-addr 0.0.0.0:4002 -raft-adv-addr rqlite.example.com:4002 /data/rqlite
    ```
-2. Start `seiji serve` with a config mounted read-only. In it, set `"dataDir": "/data/state"`, `"listen": { "host": "0.0.0.0" }` and `"isolation": { "mode": "shared" }`:
+2. Start `seiji serve` with a config mounted read-only. In it, set `"dataDir": "/data/state"`, `"listen": { "host": "0.0.0.0" }`, `"isolation": { "mode": "shared" }` and `"store": { "kind": "rqlite", "url": "http://rqlite.example.com:4001" }`:
    ```sh
    docker run -d --name seiji --read-only --tmpfs /tmp -v seiji-data:/data -v "$PWD/seiji.json:/config/seiji.json:ro" -p 4780:4780 ghcr.io/wiljafor1/seiji:v0.6.0 seiji serve -c /config/seiji.json
    ```

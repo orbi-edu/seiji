@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod db;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +27,8 @@ use seiji::devices::{
 use seiji::exec::{Account, Runner};
 use seiji::pool::Pool;
 use seiji::store::Store;
+
+pub use db::TestDb;
 
 /// A valid 1x1 PNG, so image previews work in tests.
 pub const PNG: &[u8] = &[
@@ -335,6 +339,8 @@ pub struct Env {
     pub pool: Arc<Pool>,
     pub fake: Arc<FakeDevices>,
     pub url: String,
+    /// The store behind `pool`, for statements the tests run behind its back.
+    pub db: TestDb,
     shutdown: CancellationToken,
 }
 
@@ -381,8 +387,12 @@ pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     for (k, v) in extra.as_object().unwrap() {
         config[k] = v.clone();
     }
+    let db = TestDb::from_env(dir.path().join("data").join("seiji.db")).await;
+    if let Some(store) = db.store_config() {
+        config["store"] = store;
+    }
     let config = Arc::new(Config::parse(&config.to_string(), dir.path()).unwrap());
-    let store = Arc::new(Store::open(&config.db_path()).await.unwrap());
+    let store = Arc::new(Store::open(&config).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
     let fake = Arc::new(FakeDevices::default());
     let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));
@@ -394,7 +404,7 @@ pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     tokio::spawn(async move {
         axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await.unwrap();
     });
-    Env { _dir: dir, pool, fake, url, shutdown }
+    Env { _dir: dir, pool, fake, url, db, shutdown }
 }
 
 pub async fn add_user(env: &Env, name: &str, quota: Quota) -> String {

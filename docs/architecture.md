@@ -32,7 +32,7 @@ flowchart LR
   subgraph mac["One Mac"]
     proxy["TLS proxy"]
     serve["seiji serve"]
-    db[("SQLite<br/>seiji.db")]
+    db[("SQLite seiji.db<br/>(or rqlite)")]
     evidence[("dataDir/runs<br/>evidence")]
     tools["simctl, xcodebuild, axe,<br/>emulator, adb, maestro"]
   end
@@ -64,12 +64,12 @@ flowchart LR
 | iOS commands | Pure builders of `simctl` and AXe command lines, `parse_axe` (the AXe JSON envelope), and the shell scripts `INSTALL_SCRIPT`, `XCTEST_SCRIPT` and `CRASHES_SCRIPT`. `valid_test_id` checks XCTest filters. | `src/ios.rs` |
 | Simulator preferences table | `share` creates the POSIX shared memory object `apple.sim.cfprefs.user.daemonv` with mode `0666`, or reports who can write it. `seiji serve` calls it at startup when iOS is configured, before any simulator; `seiji doctor` checks it for the user's account. | `src/simprefs.rs` |
 | Evidence | The run dir layout, `copy_out` (tenant files into the daemon dir), the `Manifest` (schema `seiji.run.v1`), SHA-256s, `markdown`, the `maestro_steps` and `xctest_steps` parsers, `preview_jpeg` and `zip`. | `src/evidence.rs` |
-| `Store` | SQLite in WAL mode: users, leases (the usage ledger), builds and runs. Async methods that send every statement through two internal calls, `query` and `execute` (optionally one IMMEDIATE transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. One connection behind a mutex, used only on a blocking thread (`spawn_blocking`). A 5 s busy timeout lets the CLI write while `seiji serve` runs. | `src/store.rs` |
+| `Store` | Users, leases (the usage ledger), builds and runs, on one of two backends that run the same statements ([Store backends](#store-backends)). Async methods that send every statement through two internal calls, `query` and `execute` (optionally one transaction). Each logical change is one `execute` request; conditions are named `CHECK` assertions that abort it, and the store maps a failed one to the user-facing error. | `src/store.rs` |
 | `Runner` | Runs every host command as the right account: directly (`shared`) or through `sudo -n seiji exec-as` (`os_user`). Each command leads its own process group. Enforces timeouts and cancellation, and caps captured output at 32 MiB for each stream. `run_to_file` streams a command's stdout into a daemon file up to a byte cap. `interrupt` stops a group with SIGINT (for `recordVideo`). | `src/exec.rs` |
 | `HostDevices` | The `Devices` trait on the host: `simctl` for iOS, `emulator` and `adb` for Android, screenshots (JPEG through `src/jpeg.rs`), app install (returns `InstalledApp`), orphan cleanup. For iOS also `ui` and `describe_ui` (AXe), `save_screenshot`, `start_capture` and `stop_capture` (video and log), `device_op`, `run_xctest` and `collect_crashes`; on Android these fail with "... supports iOS simulators only for now". Keeps the emulator and capture processes. | `src/devices.rs` |
 | `Maestro` | Builds `maestro --device <id> --driver-host-port <port> test` and `hierarchy` calls. Optional: only with `maestro` in the config. | `src/maestro.rs` |
 | Root helpers | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as`: hidden subcommands that run as root through sudo and never read the config. `seiji tenant provision` creates tenant accounts; an admin runs it with sudo. | `src/tenant.rs`, `src/main.rs` |
-| CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, `release`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
+| CLI | `serve`, `user`, `usage`, `tenant provision`, `doctor`, `cluster import`, `release`, and the client commands `login`, `logout`, `token print`, `update` and `forward`. See [cli.md](cli.md). | `src/main.rs` |
 | Client | `seiji login`, `seiji logout`, `seiji token print`, `seiji update` and `seiji forward` on a developer's Mac: checks a token with `GET /v1/me`, keeps it in the macOS login keychain, and hands it to the Tern plugin. `seiji update` brings the CLI and the plugin to the commit `GET /v1/me` reports. `seiji forward` picks the lease with `budget_status`, opens the tunnel, and points the app at it with `open_url`, or `configure_device` and `launch_app`. | `src/client.rs` |
 | Release manifest | `release-manifest.json` of a release and its minisign signature: `verify` checks the signature against a pinned public key, then the version, commit and SHA-256 fields. `seiji release verify` runs it ([security.md](security.md#release-signing)). | `src/release.rs` |
 | Tern plugin | A Tern panel with your budget, devices and runs. It opens a device's viewer in Tern's browser beside the panel, boots and releases devices, reads the credential with `seiji token print --json`, and runs `seiji update` when it opens and hourly. See [tern.md](tern.md). | `tern-plugin/` |
@@ -430,7 +430,23 @@ The sudo process cannot be the handle in `os_user` mode: `exec-drop` calls `sets
 
 ## Data model
 
-`Store` keeps one SQLite file, `<dataDir>/seiji.db`, in WAL mode with foreign keys on. All times are Unix seconds. Every logical change is one store request: a condition is part of the SQL (`WHERE`, `RETURNING`, or a named `CHECK` assertion on a temporary table that aborts the request), never a read in Rust followed by a write.
+`Store` keeps its tables in the SQLite file `<dataDir>/seiji.db`, or in rqlite with `store.kind` `"rqlite"` ([Store backends](#store-backends)); foreign keys are on in both. All times are Unix seconds. Every logical change is one store request: a condition is part of the SQL (`WHERE`, `RETURNING`, or a named `CHECK` assertion on a temporary table that aborts the request), never a read in Rust followed by a write.
+
+### Store backends
+
+Both backends take the same two calls, `query` (one statement) and `execute` (statements in order, in one transaction or not), and give back rows by column index, rows affected and `RETURNING` rows. A failed named `CHECK` comes back as the same `CheckFailed` from both; any other error keeps SQLite's text (`UNIQUE constraint failed: …`).
+
+| | SQLite (default) | rqlite |
+|---|---|---|
+| Where | `<dataDir>/seiji.db`, WAL mode | the HTTP API of one `rqlited` at `store.url`, usually on the same host; it hands each request to the Raft leader |
+| Connection | one connection behind a mutex, used only on a blocking thread (`spawn_blocking`); a 5 s busy timeout lets the CLI write while `seiji serve` runs | `reqwest`, optional mutual TLS (`store.caFile`, `certFile`, `keyFile`) |
+| A transactional request | one `IMMEDIATE` SQLite transaction | `POST /db/execute?transaction`: one Raft entry, all statements apply or none |
+| Reads | the same connection | `POST /db/query?level=weak`: the leader answers once it has checked that it still leads. A read can miss a write only while the leadership moves, which is enough because every decision runs inside a write |
+| Values | SQLite's own types | JSON with `blob_array`: a BLOB is an array of bytes; a number is an INTEGER unless the column's declared type has REAL affinity, or it has a fraction |
+| Retries | none needed | a read again after a connection error or a `503`, for up to 5 s. A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. Any other failed write is an error |
+| Without a transaction | stops at the first failed statement | runs the statements after a failed one too, so the store sends one statement per request without a transaction |
+
+`Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)).
 
 ### `users`
 
@@ -508,7 +524,7 @@ Index: `runs_user (user_id, started_at)`. The files of a run are in `<dataDir>/r
 | `key` | TEXT PRIMARY KEY | `schema_version`. |
 | `value` | INTEGER NOT NULL | The number of migrations applied. |
 
-`Store::open` creates the first release's tables when they are missing, then applies the numbered migrations that the database lacks (`MIGRATIONS` in `src/store.rs`). Each migration is one request that asserts the version it starts from and raises it, so two processes that open the database at once apply it once. A database from before `meta` gets the version that matches its columns.
+`Store::open` creates the first release's tables when they are missing, then applies the numbered migrations that the database lacks (`MIGRATIONS` in `src/store.rs`). Each migration is one request that asserts the version it starts from and raises it, so two processes or two nodes that open the database at once apply it once. A database from before `meta` gets the version that matches its columns.
 
 ### Files
 

@@ -155,7 +155,7 @@ So a compromise of the daemon account is a compromise of every tenant account an
 | `/etc/sudoers.d/seiji` | root | `440` | From `deploy/sudoers.seiji`. Check it with `visudo -cf`. |
 | `/usr/local/etc/seiji/seiji.json` | admin's choice | admin's choice | Read by `seiji serve`, the CLI and `seiji tenant provision`. Not by the root helpers. |
 | `<dataDir>` | `seiji` | `0711`, set at every start | Others cannot list it. Tenant accounts can pass through it to reach `run/pids`. |
-| `<dataDir>/seiji.db` | `seiji` | private (umask `077`) | Users, token hashes, leases, builds, runs. |
+| `<dataDir>/seiji.db` | `seiji` | private (umask `077`) | Users, token hashes, leases, builds, runs. With `store.kind` `"rqlite"` the same rows live in rqlite instead: whoever reaches its HTTP API (`store.url`) can read and change them. Tenant processes (flows, XCTest) reach loopback too, so on a host that runs devices make `rqlited` ask for client certificates (`-http-verify-client`) and keep `store.keyFile` readable only by `seiji`. |
 | `<dataDir>/apps/` | `seiji` | private (umask `077`) | All users' builds. Only the daemon account reads them. |
 | `<dataDir>/runs/` | `seiji` | private (umask `077`) | All users' evidence, in `<user id>/<run id>/`. Only the daemon account reads it. |
 | `<dataDir>/run/` | `seiji` | `0711`, set at every start | Files in transit, all private (umask `077`): flow YAML, typed text, push payloads, `evidence.zip` builds, JPEG previews, capture and emulator logs. Others cannot list it. |
