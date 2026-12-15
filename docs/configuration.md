@@ -1,6 +1,6 @@
 # Configuration
 
-Seiji reads one JSON file, `seiji.json`. This document is the reference for every key in it, the rules Seiji checks when it loads the file, the environment variables, and the files Seiji keeps in the data directory. [install.md](install.md) shows where the file goes on a real host. [concepts.md](concepts.md) explains the quotas, capacity and isolation that the keys control.
+Seiji reads one JSON file, `seiji.json`. This document is the reference for every key in it, the rules Seiji checks when it loads the file, the environment variables, and the files Seiji keeps in the data directory. The root updater has its own file, [`updater.json`](#the-updater-config). [install.md](install.md) shows where the file goes on a real host. [concepts.md](concepts.md) explains the quotas, capacity and isolation that the keys control.
 
 ## Contents
 
@@ -31,13 +31,14 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 - [Environment variables](#environment-variables)
 - [Environment of host commands](#environment-of-host-commands)
 - [The data directory](#the-data-directory)
+- [The updater config](#the-updater-config)
 
 ## The file
 
 - The default path is `/usr/local/etc/seiji/seiji.json`. Every command that reads the config takes `--config PATH` (`-c PATH`) or the environment variable `SEIJI_CONFIG`. See [cli.md](cli.md).
 - Keys are camelCase. Unknown keys are errors in every section, so a typo fails the load instead of being ignored.
 - Each command reads the file once, when it starts. `seiji serve` does not reload it: restart the daemon after a change. The other commands (`seiji user add`, `seiji usage`, …) read the current file each time, so a new `seats` value applies to the next `seiji user add` at once.
-- The root helpers (`seiji exec-as`, `seiji exec-drop`, `seiji kill-as`) never read the file. `seiji tenant provision` reads it only for `isolation.userPrefix`.
+- The root helpers (`seiji exec-as`, `seiji exec-drop`, `seiji kill-as`) never read the file, and neither does the root updater (`seiji updater`). `seiji tenant provision` reads it only for `isolation.userPrefix`.
 - The file holds no secrets. Tokens live in the database as SHA-256 hashes. Keep the file owned by root and readable by the daemon account; Seiji never writes it.
 
 ## Validation
@@ -527,7 +528,7 @@ The smallest valid file, for a laptop in shared mode with iOS only:
 | Variable | Read by | Effect |
 |---|---|---|
 | `SEIJI_CONFIG` | every command that takes `--config` | Path of the config file. `--config` wins over it. `sudo` drops it (`env_reset`), so pass `-c` to commands you run with `sudo`. |
-| `RUST_LOG` | `seiji serve`, `seiji doctor` | Log filter ([`tracing` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax). Default `seiji=info`. Use `seiji=debug` for more detail, or `seiji=info,rmcp=warn` to also see the MCP library's warnings, such as rejected `Host` headers. The launchd plist sets `seiji=info`. |
+| `RUST_LOG` | `seiji serve`, `seiji doctor`, `seiji updater` | Log filter ([`tracing` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax). Default `seiji=info`. Use `seiji=debug` for more detail, or `seiji=info,rmcp=warn` to also see the MCP library's warnings, such as rejected `Host` headers. The launchd plists set `seiji=info`. |
 
 ## Environment of host commands
 
@@ -557,6 +558,7 @@ Seiji controls the environment of every command it runs for a user:
 | `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. |
 | `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
 | `run/pids/` | `1733`, set at each start | Under `os_user`, `exec-drop` writes the process-group id of each command here as the tenant account (`<uuid>.pid`, mode `0644`), so the daemon can signal the group through `kill-as`. The daemon deletes the file when the command ends. The mode lets tenant accounts create files but not list or remove other files. |
+| `run/update.sock` | `0600`, made at each start of `serve` | The question socket of the [root updater](#the-updater-config): at each connection the daemon writes one JSON line, `{"active_leases":0,"draining":false,"may_restart":true}`, and closes it. Only the daemon account and root can connect. It is not on the HTTP listener. |
 | `tenants/<user>/` | `0700` | Only under `shared`: the user's workspace. Lease dirs are `tenants/<user>/leases/<lease id>/`. |
 | `recordings/<id>/` | `0700` directories, `0600` files | [Session recordings](mcp.md#session-recordings): `video-N.mp4`, `events.jsonl`, `spans.jsonl`, `app.log`, `meta.json`. The reaper deletes each one `viewer.recording.retentionHours` after it ended. |
 | `viewer-trace.jsonl`, `viewer-diag.jsonl` | `0600` | The last [viewer trace](mcp.md#the-viewer-trace) and the [viewer diagnosis](mcp.md#the-viewer-diagnosis) reports. |
@@ -591,3 +593,35 @@ sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seij
 ```
 
 [security.md](security.md) and [install.md](install.md#5-create-the-data-and-config-directories) cover the ownership and modes of these paths.
+
+## The updater config
+
+`seiji updater`, the root updater, reads only `/usr/local/etc/seiji/updater.json` ([cli.md](cli.md#seiji-updater), [install.md](install.md#automatic-updates-with-the-root-updater)). It refuses to run unless root owns the file and its directory and neither is writable by its group or others: `<path> is owned by uid <uid>; it must be owned by uid 0`, or `<path> is writable by its group or others (mode <mode>); only its owner may write it`. Keys are camelCase; an unknown key is an error. Every key has a default, so `{}` is a valid file once the build pins the release key.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `channel` | `"stable"` or `"canary"` | `"stable"` | `stable` takes full releases only; `canary` takes prereleases and full releases. |
+| `publicKey` | string | the key the binary pins | The release public key: the base64 line of a minisign `.pub` file (`RW…`). The default is `release/signing.pub` of the commit the binary is built from. While that file is the placeholder, the config must set this key, or it fails with `publicKey: set publicKey to the release key`. |
+| `manifestUrl` | `https://` URL | `https://github.com/wiljafor1/seiji/releases/latest/download/release-manifest.json` | The release manifest. The signature is at the same URL with `.minisig` appended. `latest` is the newest full release; a `canary` host points this at a prerelease's download URL. The updater fetches only over HTTPS, redirects included. |
+| `installDir` | absolute path | `"/usr/local/libexec/seiji"` | Each installed version in `<installDir>/<version>/`, mode `755`, and the release that failed its health check in `<installDir>/failed/<version>`. The updater creates it, and refuses it, or its parent, when another account than root may write it. |
+| `bin` | absolute path | `"/usr/local/bin/seiji"` | Where `seiji` is installed. Its directory must be writable only by root. |
+| `simBin` | absolute path or `null` | `"/usr/local/bin/seiji-sim"` on macOS, `null` on Linux | Where `seiji-sim` is installed; `null` installs no `seiji-sim`. It must match `viewer.simBin` of `seiji.json`. |
+| `keepVersions` | integer, at least 2 | `3` | How many versions stay in `installDir`, the installed one included. The updater removes the older ones after an install. |
+| `healthTimeoutSeconds` | integer > 0 | `300` | How long a new release has to pass the health check after the restart. |
+| `windowHours` | list of integers, 0 to 23 | every hour | The UTC hours in which the updater may restart the daemon, for example `[2, 3, 4]`. |
+| `allowDowngrade` | boolean | `false` | Take a signed release older than the running version. A rollback never needs it. |
+| `questionSocket` | absolute path | `"/usr/local/var/seiji/run/update.sock"` | The daemon's question socket, `<dataDir>/run/update.sock` of `seiji.json`. |
+| `healthUrl` | `http://` URL on loopback | `"http://127.0.0.1:4780/healthz"` | The daemon's `/healthz`, on `127.0.0.1`, `[::1]` or `localhost`. Match `listen.port`. |
+| `restartCommand` | list of strings | `["/bin/launchctl", "kickstart", "-k", "system/dev.seiji.daemon"]` on macOS, `["/usr/bin/systemctl", "restart", "seiji"]` on Linux | Restarts the daemon: the program, by absolute path, and its arguments. No shell runs it. |
+| `axeBin` | absolute path | `"/opt/homebrew/bin/axe"` | AXe, for the `axe` host requirement on macOS. Match `axe.bin` of `seiji.json`. |
+
+Other validation errors: `manifestUrl must be an https:// URL`, `healthUrl must be an http:// URL on loopback (127.0.0.1, [::1] or localhost)`, `<key> must be an absolute path`, `keepVersions must be at least 2: the installed version and the one a rollback puts back`, `healthTimeoutSeconds must be > 0`, `windowHours must list UTC hours, 0 to 23`, `restartCommand must start with the absolute path of a program`.
+
+An example for a Mac that takes stable releases between 02:00 and 05:00 UTC:
+
+```json
+{
+  "publicKey": "RWQ…",
+  "windowHours": [2, 3, 4]
+}
+```

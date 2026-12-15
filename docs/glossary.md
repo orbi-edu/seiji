@@ -44,6 +44,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Release key** | The ed25519 key pair in minisign format that signs release manifests. The public key is `release/signing.pub`, pinned in the binary; the secret key is only in the GitHub environment `release`. |
 | **Release manifest** | `release-manifest.json` of a release, signed with the release key: version, commit, channel, schema range, `updates_from`, host requirements, and every file with its URL, size and SHA-256. Not the run manifest. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |
+| **Root updater** | `seiji updater`, a root job of launchd or systemd (not sudo) that installs a newer signed release and rolls it back when it is not healthy. It reads only its root-owned `updater.json`; the daemon only tells it when it may restart. |
 | **Run** | One recorded test on a lease's device, with the id `r_<12 hex>`, the kind `actions`, `flow` or `xctest`, and the status `running`, then `passed`, `failed`, `error` or `cancelled`. |
 | **Seat** | One place for a user; `seats` in the config is the maximum number of users, disabled ones included. |
 | **Selector** | The fields (`id`, `label`, `value`, `contains`, `element_type`) that name an element in the accessibility tree for `tap`, `wait_for`, the assertions and `scroll` `until`. |

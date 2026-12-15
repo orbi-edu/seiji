@@ -48,6 +48,9 @@ uuid = { version = "1.29.2", features = ["v4"] }
 security-framework = "3.7.0"
 
 [dev-dependencies]
+# Test release signatures (tests/updater.rs): minisign signs the BLAKE2b-512 of a file with ed25519.
+aws-lc-rs = "1.19.0"
+blake2 = "0.11.0"
 bytes = "1.12.1"
 hex = "0.4.3"
 rmcp = { version = "3.10.0", features = ["client", "transport-streamable-http-client-reqwest"] }

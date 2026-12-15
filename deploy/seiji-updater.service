@@ -1,0 +1,21 @@
+# /etc/systemd/system/seiji-updater.service: the root updater on Linux, the counterpart of
+# deploy/dev.seiji.updater.plist on macOS. seiji-updater.timer starts it every 15 minutes; it
+# runs one check and exits (docs/install.md#automatic-updates-with-the-root-updater).
+#   sudo install -m 644 deploy/seiji-updater.service deploy/seiji-updater.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now seiji-updater.timer
+#
+# It runs as root: it replaces /usr/local/bin/seiji and restarts seiji.service. It reads only
+# /usr/local/etc/seiji/updater.json, which root must own.
+[Unit]
+Description=Seiji root updater: installs a newer signed release
+Documentation=https://github.com/wiljafor1/seiji/blob/main/docs/install.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/seiji updater --config /usr/local/etc/seiji/updater.json
+Environment=RUST_LOG=seiji=info
+# It needs no new privileges, no home and no shared /tmp.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes

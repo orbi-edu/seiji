@@ -69,7 +69,7 @@
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
-| R3 | not started | | |
+| R3 | done | | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
 | R4 | not started | | |
 | I1–I5 | not started | | each needs approval before it runs |
 
@@ -612,12 +612,55 @@ Behaviour does not change.
 
 ### R3. Root updater
 
-- **Build:** `seiji updater` as root (launchd, systemd): its root-owned config, the loopback
-  question to the daemon, download, verify, atomic install, version check, rollback, the window.
-  The [security.md](../security.md) review.
+- **Build:** `seiji updater` as root (launchd, systemd): its root-owned config, the question to
+  the daemon on a unix socket, download, verify, atomic install, version check, rollback, the
+  window. The [security.md](../security.md) review.
 - **Tests:** against a local release server in a test: an approved release installs; an unsigned,
   older or wrong-checksum one is refused; a daemon that fails its health check is rolled back.
 - **Done:** the suite passes, plus the new tests.
+- **Notes:**
+  - `src/updater.rs`. Root side: `UpdaterConfig` (`updater.json`, `deny_unknown_fields`;
+    `parse` validates, `load(path)` also refuses a file or directory that root does not own or
+    that its group or others may write, via `check_trusted(path, uid, mode, owner)`),
+    `run(&config, &current, &reqwest::Client, &dyn Host) -> Result<Outcome>` with
+    `Outcome::{Current, Deferred, Skipped, Installed}`, the `Host` trait (`restart`,
+    `tool_version`) and `System`, its real side (`restartCommand`; `sw_vers`, `xcodebuild`, `axe`
+    run as `nobody`). `release_client()` is HTTPS only. `main` is the CLI: root check, `load`,
+    `run`, one log line per decision on stderr, exit 1 on an error. `current` is the running
+    binary's `CARGO_PKG_VERSION`; `TARGET` comes from `build.rs` (`SEIJI_TARGET`).
+  - Order of a run: manifest and `.minisig` (`<manifestUrl>.minisig`), `release::verify` with
+    `Some(current)` unless `allowDowngrade`, channel (`stable` takes stable; `canary` takes both),
+    same version, `updates_from`, the lock (`<installDir>/.lock`, `flock`), a failed marker
+    (`<installDir>/failed/<version>`, mode 600: only root reads it), host requirements (an
+    unknown key is not checked), `windowHours`, the daemon's answer, the downloads into
+    `<installDir>/.staging-<version>`, the daemon's answer again, the running version kept in
+    `<installDir>/<current>/`, the install (`<bin>.new`, rename), restart, health
+    (`seiji --version` of `bin` equals `seiji <version> (<commit 10>)`, and `healthUrl` answers
+    2xx, polled every second), rollback or prune.
+  - Daemon side: `updater::listen(pool, shutdown)`, called in `serve` after `cluster::start`,
+    binds the socket (mode 600) and writes one JSON line per connection, `Answer { active_leases,
+    draining, may_restart }`, from `updater::answer(&pool)`; the updater sends nothing.
+    `may_restart` is `active_leases == 0` on this node. The test harness (`start_node`) does not
+    start it; tests call `updater::listen`.
+  - **R4:** put the turn logic into `updater::answer` (`may_restart` only when the node holds the
+    turn and has drained); `draining` already reads `nodes.state`. The updater ignores unknown
+    answer fields, so a `version` field can be added; if the turn is for one version, make the
+    updater defer unless it equals the verified manifest's version (timing only, never what).
+    Today a lease admitted between the second answer and the restart ends with `server_shutdown`;
+    draining before answering yes closes that gap. The updater cannot see whether the restarted
+    daemon runs the new commit (`/healthz` says only `ok`): an answer field with the daemon's
+    commit would let it check. A rollback exits 1 and leaves the daemon on the old version with
+    nothing that tells the cluster: R4 pauses the row when the node is back on the old commit
+    after its turn (or the updater writes the marker readable). The services run every 15
+    minutes (`StartInterval` 900, `seiji-updater.timer`); the design's 30 s question needs a
+    shorter interval or a loop that asks the socket before fetching the manifest.
+  - `tests/updater.rs`: `World` (`setup` with the socket, a release server of `Files`, a `Key`
+    that signs in minisign's prehashed format with `aws-lc-rs` and `blake2`, dev-dependencies
+    only), `FakeHost`. R4's fake updaters can reuse `Key` and `publish`.
+  - Not verified on a real host: root-owned files, `/usr/bin/tar` and `chown` as root,
+    `launchctl kickstart -k`, `systemctl restart`, the probes as `nobody` (`xcodebuild -version`
+    with an empty environment), a real GitHub release with redirects. Run `sudo seiji updater`
+    on the Mac and the Linux host before turning the services on.
 
 ### R4. Cluster rollout
 

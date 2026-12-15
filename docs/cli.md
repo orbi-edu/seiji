@@ -1,6 +1,6 @@
 # `seiji` (command line)
 
-`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, verifies a release manifest, and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
+`seiji` is one binary. It runs the MCP server, manages users, prints usage, creates tenant accounts, checks the host, copies a host's database into rqlite, verifies a release manifest, installs signed releases as root (`seiji updater`), and holds the root helpers that the daemon reaches through sudo. On a developer's Mac, the same binary is the client that signs in to a server for the Tern plugin (`seiji login`, `seiji logout`, `seiji token print`), keeps itself and the plugin at the server's commit (`seiji update`) and opens a tunnel to your dev server (`seiji forward`). This document lists every command and flag, the account that must run each one, and what each prints. [install.md](install.md) shows the commands in order on a new host. [configuration.md](configuration.md) is the reference of the config file they read.
 
 ## Contents
 
@@ -19,13 +19,14 @@
 - [`seiji update`](#seiji-update)
 - [`seiji forward`](#seiji-forward)
 - [`seiji release`](#seiji-release)
+- [`seiji updater`](#seiji-updater)
 - [Exit codes and errors](#exit-codes-and-errors)
 - [Root helpers (internal)](#root-helpers-internal)
 
 ## Conventions
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
-- The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either.
+- The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either. `seiji updater` reads only its own [`updater.json`](configuration.md#the-updater-config); its `--config` names that file and has no `-c` and no `SEIJI_CONFIG`.
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -38,6 +39,7 @@
 | `seiji cluster import` | daemon account: `sudo -u seiji seiji cluster import …` | It reads the host's `seiji.db` and talks to rqlite with the daemon's TLS files. |
 | `seiji doctor` | daemon account: `sudo -u seiji seiji doctor …` | It uses the same data directory, runner and sudo chain as the daemon. |
 | `seiji tenant provision` | root: `sudo seiji tenant provision …` | It creates tenant accounts and the tenant group, on macOS and Linux. |
+| `seiji updater` | root, started by launchd (`dev.seiji.updater`) or systemd (`seiji-updater.timer`); not in sudoers | It replaces `/usr/local/bin/seiji`, which only root may write. See [`seiji updater`](#seiji-updater). |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
 | `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
@@ -478,6 +480,45 @@ The second and later lines come only with `--target`. On a refusal it exits 1:
 | `this build pins no release key; pass --key` | The build's `release/signing.pub` is still the placeholder. |
 
 `seiji release schema` prints the database schema range of this build, for the release workflow: `{"expands_to":3,"requires_at_least":0}`. `expands_to` is the schema version this build migrates a database to; `requires_at_least` is the oldest one it migrates from.
+
+## `seiji updater`
+
+The root updater: it installs a newer signed release on this host and restarts the daemon. One run is one check. launchd runs it every 15 minutes on macOS ([`deploy/dev.seiji.updater.plist`](../deploy/dev.seiji.updater.plist)), and a systemd timer on Linux ([`deploy/seiji-updater.timer`](../deploy/seiji-updater.timer)); [install.md](install.md#automatic-updates-with-the-root-updater) turns them on. It is not in sudoers: the daemon account cannot start it.
+
+```sh
+sudo seiji updater [--config FILE]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config` | The updater's config. Default `/usr/local/etc/seiji/updater.json` ([configuration.md](configuration.md#the-updater-config)). Root must own it and its directory, and neither may be writable by its group or others. |
+
+A run takes these steps, and stops at the first that says no. The running version is the version of the binary that runs the updater, so the services run `/usr/local/bin/seiji updater`.
+
+1. Fetch `release-manifest.json` and its `.minisig` from `manifestUrl`, over HTTPS.
+2. Check the signature with `publicKey` (default: the key the binary pins), and the fields, as [`seiji release verify`](#seiji-release) does. A release older than the running version is refused, unless `allowDowngrade` is `true`.
+3. Skip a release of another channel, the version it runs (`up to date`), a release whose `updates_from` is newer than the running version, and a release that failed its health check on this host before.
+4. Check the host requirements of the manifest's `host`, each a `>=X.Y` string: `macos` (`sw_vers -productVersion`), `xcode` (`xcodebuild -version`) and `axe` (`axe --version`), run as `nobody`. Linux checks none of them, and a requirement the updater does not know is not checked.
+5. Defer outside `windowHours` (UTC).
+6. Ask the daemon on `questionSocket` whether it may restart now. It may when it has no active lease. No answer defers too.
+7. Download the target's files (`seiji`, and `seiji-sim` when `simBin` is set), check each size and SHA-256 against the manifest, and unpack them into a staging directory in `installDir`. Ask the daemon again, since the download takes a while.
+8. Keep the running version's files in `<installDir>/<running version>/` for a rollback, move the new ones to `<installDir>/<version>/`, then install each file: a copy to `<bin>.new`, then a rename over `<bin>`.
+9. Restart the daemon with `restartCommand`. Within `healthTimeoutSeconds`, the installed `seiji --version` must print `seiji <version> (<first 10 of the commit>)` and `healthUrl` must answer `2xx`. Otherwise, or when the install or the restart fails, it puts the previous version back, restarts the daemon, writes the reason to `<installDir>/failed/<version>`, and exits 1.
+10. Remove all but the newest `keepVersions` versions from `installDir`.
+
+It logs each decision on stderr, one line each, and ends with one of:
+
+| Line | Exit | Meaning |
+|---|---|---|
+| `installed <version>` | 0 | The release is installed and healthy. |
+| `up to date: this host runs <version>` | 0 | Nothing newer. |
+| `deferred: <reason>` | 0 | Outside the window, the daemon has active leases or does not answer, or another run holds the lock. A later run tries again. |
+| `skipped: <reason>` | 0 | Another channel, a host requirement not met, `updates_from`, or a release that failed before. Delete `<installDir>/failed/<version>` to try that release again. |
+| `refusing the release: <reason>` | 1 | A bad signature, another key, an older version. Nothing changed. |
+| `release <version> failed (<reason>); <previous> is back` | 1 | Rolled back. The reason is `not healthy within <n> s: …`, or the install or restart error. |
+| `seiji updater runs as root: …` | 1 | Run without root. |
+
+A failed download or checksum (`the SHA-256 of <url> is <sum>, not the manifest's <sum>`, `<url> has <n> bytes, not the manifest's <m>`) also exits 1 and changes nothing.
 
 ## Exit codes and errors
 
