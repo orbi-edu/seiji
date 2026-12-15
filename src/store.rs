@@ -121,6 +121,14 @@ pub struct UsageRow {
     pub leases: i64,
 }
 
+/// A row of the deny list `revoked_certs`.
+#[derive(Debug, Clone)]
+pub struct RevokedCert {
+    pub serial: String,
+    pub node_id: String,
+    pub revoked_at: i64,
+}
+
 pub struct Store {
     db: Backend,
 }
@@ -898,7 +906,12 @@ const MIGRATIONS: &[&[&str]] = &[
 )",
         "CREATE TABLE models (name TEXT PRIMARY KEY, platform TEXT NOT NULL, spec TEXT NOT NULL)",
     ],
+    // The deny list: node certificates no node accepts any more, by serial.
+    &["CREATE TABLE revoked_certs (serial TEXT PRIMARY KEY, node_id TEXT NOT NULL, revoked_at INTEGER NOT NULL)"],
 ];
+
+/// The schema version this build migrates a database to: the number of [`MIGRATIONS`].
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The statement that adds `lease` to the ledger.
 fn insert_lease(lease: &Lease) -> Stmt {
@@ -1532,6 +1545,27 @@ impl Store {
     pub async fn schema_version(&self) -> Result<i64> {
         let rows = self.query("SELECT value FROM meta WHERE key = 'schema_version'", vec![]).await?;
         first(rows, |r| i64_at(r, 0))?.context("schema_version missing")
+    }
+
+    // ---- the deny list ----
+
+    /// Puts a node certificate's serial (lowercase hex, as `ca::peer_identity` reads it) on the
+    /// deny list. Returns false when it was there already.
+    pub async fn revoke_cert(&self, serial: &str, node_id: &str, at: i64) -> Result<bool> {
+        let out = self
+            .execute_one(
+                "INSERT INTO revoked_certs (serial, node_id, revoked_at) VALUES (?1, ?2, ?3) ON CONFLICT (serial) DO NOTHING",
+                vec![serial.into(), node_id.into(), at.into()],
+            )
+            .await?;
+        Ok(out.rows_affected > 0)
+    }
+
+    pub async fn revoked_certs(&self) -> Result<Vec<RevokedCert>> {
+        let rows = self.query("SELECT serial, node_id, revoked_at FROM revoked_certs ORDER BY revoked_at", vec![]);
+        decode(rows.await?, |r| {
+            Ok(RevokedCert { serial: text_at(r, 0)?, node_id: text_at(r, 1)?, revoked_at: i64_at(r, 2)? })
+        })
     }
 
     /// The rqlite cluster's nodes, leader and voters; `None` on the SQLite file.

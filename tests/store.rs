@@ -245,14 +245,14 @@ async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Ba
             let legacy = store.user_by_name("legacy").await.unwrap().unwrap();
             assert_eq!((legacy.quota.monthly_minutes, legacy.quota.monthly_unlimited), (1200, false));
             assert_eq!(legacy.quota.max_builds, None);
-            assert_eq!(schema_version(&db).await, 4);
+            assert_eq!(schema_version(&db).await, 5);
         }
     }
 
     // Two processes that create a database at once both open it.
     let (_dir, db) = fresh(backend).await;
     tokio::join!(db.open(), db.open());
-    assert_eq!(schema_version(&db).await, 4);
+    assert_eq!(schema_version(&db).await, 5);
 }
 
 /// The schema C2 left: version 3, with ports unique across all active leases.
@@ -273,7 +273,7 @@ async fn a_database_from_before_nodes_gets_nodes_models_and_lease_homes(backend:
     )
     .await;
     let store = db.open().await;
-    assert_eq!(schema_version(&db).await, 4);
+    assert_eq!(schema_version(&db).await, 5);
     // The lease from before nodes belongs to the single host.
     assert_eq!(store.lease("l_old").await.unwrap().unwrap().node_id, "local");
     assert!(store.nodes().await.unwrap().is_empty());

@@ -72,8 +72,10 @@ CI (`.github/workflows/ci.yml`) runs with `RUSTFLAGS=-D warnings` on `macos-15` 
 | `tests/runs.rs` | Recorded runs (`run_actions`, `run_xctest`), evidence files and hashes, the HTTP downloads, the evidence quota and retention, and the native device tools |
 | `tests/store.rs` | The store's single-request writes, straight against `Store` with no `Pool` lock, on SQLite and on rqlite: admission races and refusals, the port guard, `end_lease`, `remove_user` and the schema migrations. The `store` config section. On rqlite only: a three-node cluster that loses voters, mutual TLS, and `seiji cluster import` |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain: several nodes in one process on one store, the `seiji cluster` CLI, and the `cluster` config checks |
+| `tests/node_api.rs` | The node API: mutual TLS with a cluster CA made in the test, the deny list and the version header, on a node of `start_nodes` |
 | `tests/viewer.rs` | The viewer: viewer links (the owner's, an admin's, `share_screen`) and tickets, the session cookie, the page's CSP, the shared stream, input |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end over a real WebSocket, its refusals, and the real CLI pointing the app at the tunnel |
+| `tests/release.rs` | `seiji release verify` and `seiji::release::verify` against a manifest signed with the `minisign` CLI, and `seiji release schema` |
 | `tests/tern.rs` | The Tern plugin in a headless Tern (`tern serve`), with the real `seiji` CLI. Skips when `tern` is not on `PATH` |
 | `src/actions.rs` | Unit tests of selectors, `render_tree` and action validation |
 | `src/ios.rs` | Unit tests of the AXe command builders, the AXe error parser and the log predicate |
@@ -135,7 +137,7 @@ Each test opens a `Store` with no server and no `Pool` lock. The first five run 
 | `admission_refusals_say_why` | `Store::admit` refuses with today's messages: the budget (`monthly budget exhausted: 2.0 of 1 device-minutes used in 2026-11`, and a zero budget), concurrency across platforms, a disabled user, a user that no longer exists, capacity per platform, and an Android lease without a console port. An unlimited budget admits. A second active lease on a used driver port fails on the unique index. No refused lease is in the ledger |
 | `a_lease_ends_once` | Two concurrent `end_lease` calls on one lease: exactly one returns `true`. Later calls, and calls for an unknown lease, return `false` |
 | `a_user_with_an_active_lease_is_not_removed` | `remove_user` refuses with `"alice" holds 1 device(s); ...` and keeps the user. After the lease ends it removes the user and the user's leases and returns the id; a second call fails with `no user "alice"` |
-| `databases_from_before_schema_versions_open_and_migrate_once` | A database with the first release's `users` table and one with the last columns, both without `meta`, open three times each. The user survives and `schema_version` is 4. Two stores that create one database at the same time both open it |
+| `databases_from_before_schema_versions_open_and_migrate_once` | A database with the first release's `users` table and one with the last columns, both without `meta`, open three times each. The user survives and `schema_version` is 5. Two stores that create one database at the same time both open it |
 | `config_checks_the_store_section` | Without `store` the store is `<dataDir>/seiji.db`. Relative TLS paths resolve against the config's directory. Each `store` validation error of [configuration.md](configuration.md#validation), and an unknown key |
 | `rqlite_keeps_writing_with_one_voter_down_and_stops_with_two` | Three `rqlited` on one machine; the store talks to the second. After the leader is killed, a write goes through within 30 s and five more go through in a row. After a second node is killed, a write fails |
 | `rqlite_over_mutual_tls_needs_the_client_certificate` | An `rqlited` with HTTPS and `-http-verify-client`, and certificates from `openssl`: the store with `caFile`, `certFile` and `keyFile` adds a user. Without the client certificate, `Store::open_rqlite` fails |
@@ -143,7 +145,7 @@ Each test opens a `Store` with no server and no `Pool` lock. The first five run 
 | `rqlite_reads_wait_out_a_follower_that_cannot_reach_its_leader` | Behind a fake follower that answers three reads with the forwarding error, `user_by_name` still finds the user |
 | `rqlite_writes_whose_answer_is_lost_settle` | Behind a fake follower that applies the write and answers with the forwarding error: `add_user` and `rotate_token` return a token that finds the user, `insert_run` and `finish_run` succeed and the run is `passed`. A user insert that never reaches `rqlited` fails with the forwarding error, and no user exists |
 | `rqlite_without_foreign_keys_on_the_local_node_is_refused` | Two `rqlited`: the leader with `-fk`, a follower without. `Store::open_rqlite` opens the leader and refuses the follower with `runs without foreign keys` |
-| `a_database_from_before_nodes_gets_nodes_models_and_lease_homes` | A version-3 database (ports unique across all active leases) with an active lease migrates to 4: the lease's `node_id` is `local`, `nodes` and `models` exist and are empty. Another node may then admit a lease on the same driver port; the same node may not (unique index) |
+| `a_database_from_before_nodes_gets_nodes_models_and_lease_homes` | A version-3 database (ports unique across all active leases) with an active lease migrates to 5: the lease's `node_id` is `local`, `nodes` and `models` exist and are empty. Another node may then admit a lease on the same driver port; the same node may not (unique index) |
 
 ### `tests/cluster.rs`
 
@@ -151,13 +153,21 @@ The tests start nodes with [`start_nodes`](#start_nodes) or `setup`, on SQLite o
 
 | Test | What it checks |
 |---|---|
-| `two_nodes_list_each_other_with_models_and_capacity` | Nodes `mac-a` (2 iOS slots) and `mac-b` (1, with a label) each read both rows: capacity, offered models, labels, `advertise`, state `active`, a fresh heartbeat. A lease on `mac-b` has `node_id` `mac-b`, shows as `1/1` in `seiji cluster nodes`, fills `mac-b` (`host is full: 1/1 ...`) and leaves room on `mac-a`. `seiji cluster status` shows schema version 4, two active nodes and the catalog; on SQLite the `sqlite` store and no Raft lines, on rqlite the `rqlite` store, the leader `n1`, the voter `n1` with its address and no replicas |
+| `two_nodes_list_each_other_with_models_and_capacity` | Nodes `mac-a` (2 iOS slots) and `mac-b` (1, with a label) each read both rows: capacity, offered models, labels, `advertise`, state `active`, a fresh heartbeat. A lease on `mac-b` has `node_id` `mac-b`, shows as `1/1` in `seiji cluster nodes`, fills `mac-b` (`host is full: 1/1 ...`) and leaves room on `mac-a`. `seiji cluster status` shows schema version 5, two active nodes and the catalog; on SQLite the `sqlite` store and no Raft lines, on rqlite the `rqlite` store, the leader `n1`, the voter `n1` with its address and no replicas |
 | `a_single_hosts_config_models_win_at_every_start_and_a_clusters_only_fill_it` | `cluster::fill_catalog` without a `cluster` section writes the config's model; after a model is added to the catalog and the config changes one model and adds another, the next fill gives the added model unchanged and the config's two models as the config says. With a `cluster` section the same fill leaves a full catalog alone and fills an empty one |
 | `a_node_without_a_models_runtime_does_not_offer_it` | With two catalog models and `mac-b`'s host lacking runtime `iOS-17`, `mac-b` publishes and lists only `iphone-16`. Acquiring `iphone-15` on `mac-b` fails with `ios model "iphone-15" is not available on this host; available: ["iphone-16"]` and creates no device; an unknown name keeps `unknown ios model ...`; `mac-a` boots `iphone-15`. After `seiji cluster models set` and `remove`, each node's next catalog read offers the new catalog ∩ its host |
 | `drain_shows_in_nodes_and_refuses_new_leases_on_that_node` | `seiji cluster drain mac-b` shows `draining` in `seiji cluster nodes`; `mac-b` refuses `acquire` with `this host (node "mac-b") is draining ...` while `mac-a` admits. Two heartbeats later `mac-b` is still draining and its heartbeat is fresh. `undrain` lets `mac-b` admit again; draining an unknown node fails with `no node "mac-z"` |
 | `the_single_host_is_node_local` | `setup` (no `cluster` section) writes one row `local`: role `device`, `active`, iOS capacity 2 with `iphone-16`, the fake host facts, `shared` isolation, a commit. The catalog is the config's model, and a lease has `node_id` `local` |
 | `a_control_node_runs_no_devices` | A node with `role: "control"` and no `ios` section shows as `control` with no platforms and no models |
-| `the_cluster_section_is_checked` | `Config::parse` refuses a section without `nodeId`, a bad `nodeId`, an `advertise` entry without a port, `workerLostSeconds` below twice `heartbeatSeconds`, a control node with `ios`, and an unknown key |
+| `the_cluster_section_is_checked` | `Config::parse` refuses a section without `nodeId`, a bad `nodeId`, an `advertise` entry without a port, `workerLostSeconds` below twice `heartbeatSeconds`, a control node with `ios`, and an unknown key. A `nodeApi` with its three files passes; one with a `listen` that is not `host:port`, one without `caFile`, and one with an unknown key fail |
+
+### `tests/node_api.rs`
+
+The test makes a cluster CA and a second, unrelated one with `ca::init` in a temp dir, signs node certificates with `ca::node_request` and `ca::sign_node`, and starts two nodes with [`start_nodes`](#start_nodes): `mac-a` with `cluster.nodeApi` on `127.0.0.1:0` and `mac-b` without. Each test node reads the deny list every 200 ms (`DENY_LIST_REFRESH` of the harness).
+
+| Test | What it checks |
+|---|---|
+| `only_nodes_of_the_cluster_ca_that_are_not_revoked_get_through` | `mac-b` has no node API. `node_api::Client` with `linux-a`'s certificate pings `mac-a`: `{node: "mac-a", version, peer: "linux-a"}`. A client without a certificate is refused, and so is one with a certificate from the other CA for the same node id. A certificate that got through is refused within 4 s of `Store::revoke_cert` (a second revoke returns false) and stays refused, while `linux-a` still gets through. A request without `Seiji-Node-Api` or with `2` gets `400` with the reason, and the response carries `Seiji-Node-Api: 1`; with `1` it gets `200` |
 
 ### `tests/runs.rs`
 
@@ -226,6 +236,22 @@ Each test acquires an iOS device for a new user. A local echo server on `127.0.0
 | `each_app_gets_its_own_tunnel_to_its_own_metro` | Two tunnels on one lease, to two local servers that answer with their own names, get two device addresses, and each address reaches only its own server. Two `seiji forward --react-native` runs at once, for two bundle ids, set each app's bundler to a different port |
 | `the_cli_finds_the_lease_and_points_the_app_at_the_tunnel` | The real `seiji forward` CLI with `SEIJI_URL` and `SEIJI_TOKEN`, and no `--lease`, finds the one lease. `--expo-go` opens `exp://127.0.0.1:<port>` and prints `opened exp://127.0.0.1:`. `--dev-client myapp` opens `myapp://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A<port>`. `--react-native com.example.demo` sets `react_native_bundler` for `com.example.demo` before `launch_app`, and prints `set RCT_jsLocation to 127.0.0.1:`. Each run exits 0 after `SIGINT` |
 
+### `tests/release.rs`
+
+`tests/fixtures/release/` holds a manifest, its signature from the `minisign` CLI, its public key (`key.pub`) and a second public key (`other.pub`). The keys are throwaway test keys; their secret halves were deleted after signing. To change the manifest, make a new pair with `minisign -G -W` and sign again.
+
+| Test | What it checks |
+|---|---|
+| `accepts_the_signed_manifest` | The manifest verifies with the `.pub` file and with its base64 line alone; the version, channel, commit, schema, host and artifacts read back |
+| `refuses_a_changed_manifest` | One changed byte count fails with `does not match the manifest` |
+| `refuses_a_wrong_key` | `other.pub` fails with `signed with another key` |
+| `refuses_an_older_version_than_the_current_one` | `--current 0.6.1` refuses release 0.6.0; `0.6.0-rc.1` lets it pass |
+| `refuses_a_missing_target` | `release 0.6.0 has no seiji for aarch64-unknown-linux-gnu` |
+| `refuses_the_placeholder_key` | The placeholder of `release/signing.pub` is not a key |
+| `the_cli_prints_the_verified_release` | The real CLI with `--key`, `--current` and `--target` prints the version line and the target's two artifacts |
+| `the_cli_refuses_a_changed_manifest_and_an_older_release` | The real CLI exits non-zero with the reason for a changed manifest and for `--current 1.0.0` |
+| `the_cli_prints_the_schema_range` | `seiji release schema` prints the build's `expands_to` (`store::SCHEMA_VERSION`) and `requires_at_least` |
+
 ### `tests/tern.rs`
 
 The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. The plugin runs the real `seiji` CLI (`SEIJI_BIN`), with `SEIJI_URL` and `SEIJI_TOKEN` in place of the keychain, against a Seiji server with `FakeDevices`. The test drives Tern through its control socket (`tern ctl`). It skips when `tern` is not on `PATH`.
@@ -264,8 +290,11 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/tenant.rs` | `a_tenant_passes`, `system_accounts_and_root_are_refused`, `accounts_outside_the_tenant_group_are_refused`, `admins_are_refused` | `check_tenant`, the rules of the root helpers: uid at least the platform's minimum (so not root), in `seiji-tenants`, in no admin group |
 | `src/tenant.rs` | `the_platform_minimum_uid`, `the_platform_admin_groups_include_the_known_ones` | The minimum uid is 501 on macOS and 1000 on Linux; the admin groups are gid 80 on macOS, and on Linux the root group plus `sudo`, `wheel` and `adm` where they exist |
 | `src/tenant.rs` | `account_names_cannot_be_options_or_paths`, `helpers_refuse_without_root`, `validate_tenant_refuses_root_and_unknown_accounts` | `provision` refuses empty names, a leading `-`, `/`, spaces and non-ASCII; `exec-as`, `exec-drop` and `kill-as` refuse without root; `validate_tenant` refuses `root` and an account that does not exist |
+| `src/ca.rs` | `init_writes_private_keys_and_refuses_to_overwrite` | `ca::init` creates the dir with mode `700`, the keys with `600` and the certificates with `644`. A second `init` fails with `root-ca.pem exists` and leaves the files alone; one leftover `enrollment-ca-key.pem` in another dir is enough to refuse, and nothing new is written there |
+| `src/ca.rs` | `ca_certificates_have_the_right_constraints` | The root is a CA with path length 1 for 10 years; the enrollment CA is a CA with path length 0 for 2 years, issued by the root |
+| `src/ca.rs` | `node_certificates_name_the_node_and_its_hosts` | A node certificate's chain is the node's certificate then the enrollment CA's. `peer_identity` reads the node id and the serial `sign_node` returned. The names are the node id, an IPv4 address, a DNS name and `::1` (from `[::1]`); not a CA; server and client authentication; 30 days; a 16-byte serial that differs at the next signing. A bad node id is refused |
 
-The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with `env.db.exec`, a direct `UPDATE` on the store's database (the SQLite file or rqlite), then call `Pool::reap()` once. The one exception is the drain test of `tests/cluster.rs`, which waits 2.2 s for two heartbeats of 1 s.
+The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at` or `ended_at` into the past with `env.db.exec`, a direct `UPDATE` on the store's database (the SQLite file or rqlite), then call `Pool::reap()` once. The exceptions are the drain test of `tests/cluster.rs`, which waits 2.2 s for two heartbeats of 1 s, and the revocation in `tests/node_api.rs`, which waits for the next deny list read (200 ms).
 
 ## The harness
 
@@ -302,7 +331,7 @@ The helpers:
 
 ### `start_nodes`
 
-`start_nodes(vec![(extra, fake), …])` starts one node per entry in one process, in order. Each node gets the test config above with 2 iOS slots and `extra` over its top-level keys (for example `{"cluster": {"nodeId": "mac-b"}}`), its own `FakeDevices`, its own `Pool` and HTTP server. All share one store: one `dataDir`, so one `seiji.db`, or with `SEIJI_TEST_STORE=rqlite` one `rqlited` (`Nodes::db`). The first node fills the catalog. `Nodes::nodes[i]` holds each node's `pool`, `fake` and `url`; `Nodes::cli(args)` runs the real `seiji` binary with the first node's config file and returns its stdout, or its stderr on failure.
+`start_nodes(vec![(extra, fake), …])` starts one node per entry in one process, in order. Each node gets the test config above with 2 iOS slots and `extra` over its top-level keys (for example `{"cluster": {"nodeId": "mac-b"}}`), its own `FakeDevices`, its own `Pool` and HTTP server, and with `cluster.nodeApi` its node API (deny list read every 200 ms). All share one store: one `dataDir`, so one `seiji.db`, or with `SEIJI_TEST_STORE=rqlite` one `rqlited` (`Nodes::db`). The first node fills the catalog. `Nodes::nodes[i]` holds each node's `pool`, `fake`, `url` and `node_api` (the node API's address, or `None`); `Nodes::cli(args)` runs the real `seiji` binary with the first node's config file and returns its stdout, or its stderr on failure.
 
 ### `FakeDevices`
 

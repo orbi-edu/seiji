@@ -1,6 +1,6 @@
 # Security model
 
-This document describes the trust boundaries of Seiji, the path of each credential, the invariants of the root helpers, the file and network exposure, the risks of Maestro flows, XCTest bundles and builds, the handling of recorded evidence, the viewer, the tunnels of `seiji forward`, and the known limits. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
+This document describes the trust boundaries of Seiji, the path of each credential, the invariants of the root helpers, the file and network exposure, the risks of Maestro flows, XCTest bundles and builds, the handling of recorded evidence, the viewer, the tunnels of `seiji forward`, the cluster CA and the node API, release signing, and the known limits. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
 ## Contents
 
@@ -17,6 +17,8 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Uploads and downloads](#uploads-and-downloads)
 - [The viewer](#the-viewer)
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
+- [The cluster CA and the node API](#the-cluster-ca-and-the-node-api)
+- [Release signing](#release-signing)
 - [Known limits](#known-limits)
 - [Operator checklist](#operator-checklist)
 
@@ -162,6 +164,9 @@ So a compromise of the daemon account is a compromise of every tenant account an
 | `/Users/<tenant account>` (`/home/<tenant account>` on Linux) | tenant account | `700`, set by `seiji tenant provision` | Other tenant accounts and `seiji` cannot read it. |
 | `~<tenant account>/seiji/leases/<lease id>` | tenant account | private (umask `077` of `exec-drop`) | The lease dir, with the tenant run dirs (`runs/<run id>/`) of runs in progress. Deleted at release. |
 | `<dataDir>/tenants/<user>` | `seiji` | private (umask `077`) | The workspace under `shared`. |
+| `cluster.nodeApi.keyFile` | `seiji` | `600` | The node's private key. Whoever reads it can act as the node on the node API until its certificate is revoked or expires. |
+| `root-ca-key.pem` of `seiji cluster ca init` | the operator | `600` | The cluster root's key. Offline: on no node. |
+| `enrollment-ca-key.pem` | `seiji` on the control node | `600` | Signs node certificates. As sensitive as root on a node: see [The cluster CA and the node API](#the-cluster-ca-and-the-node-api). |
 
 Every `seiji` command except the root helpers sets the umask to `077`. `Runner::new` then opens up only `<dataDir>` and `<dataDir>/run` (`0711`) and `run/pids` (`1733`). The umask does not change files that already exist; step 5 of the [operator checklist](#operator-checklist) checks them.
 
@@ -177,6 +182,7 @@ Builds are copied in through stdin. Under `os_user` the daemon cannot write into
 - Outbound connections: build downloads (`install_app` with `url`), and `https://api.copilot.mobile.dev/v2/bot/maestro-cheat-sheet` at the first `cheat_sheet` call of the process.
 - Driver ports, emulator console ports, the adb server and open tunnels are TCP ports on the host. Seiji does not authenticate them. Any local process can connect to them.
 - With `viewer.webrtc.enabled`, each viewer page that asks gets one UDP port from `viewer.webrtc.ports`, bound on `viewer.webrtc.bind`. See [WebRTC](#webrtc).
+- With `cluster.nodeApi`, the node API listens on `cluster.nodeApi.listen` (default `0.0.0.0:4781`) with TLS 1.3 and a required client certificate from the cluster CA. Allow the port only from the other nodes' addresses. See [The cluster CA and the node API](#the-cluster-ca-and-the-node-api).
 
 ## Maestro flows
 
@@ -399,6 +405,54 @@ Mitigations:
 
 An open tunnel restarts its lease's idle timer every 60 s, so the lease is not released for idling while the tunnel is open. `maxLeaseMinutes` and the budget still apply, and the reaper ends the lease, and with it the tunnel, as usual.
 
+## The cluster CA and the node API
+
+A cluster's nodes talk to each other over the node API (`/node/v1/…`, [cluster.md](design/cluster.md)). The network is not the boundary: every node-to-node connection needs mutual TLS with the cluster CA. A host that gets onto the node network (a stolen overlay credential, a guest on the LAN) still cannot talk to a node.
+
+| Part | Where it lives | What it does |
+|---|---|---|
+| Root CA (`root-ca.pem`, `root-ca-key.pem`) | The certificate on every node (`cluster.nodeApi.caFile`); the key offline, with the operator | The only issuer a node trusts. Path length 1: it signs only CAs that sign node certificates. Valid 10 years. Its key signs a new enrollment CA and nothing else. |
+| Enrollment CA (`enrollment-ca.pem`, `enrollment-ca-key.pem`) | The control node | Signs node certificates. Path length 0: it cannot make another CA. Valid 2 years; it can be replaced without touching the nodes, because they trust the root. |
+| Node certificate (`cluster.nodeApi.certFile`, `keyFile`) | Each node; the key never leaves it | CN and a DNS name are the node id; the other names are the node's hosts. Client and server authentication. Valid 30 days, with a random 128-bit serial. |
+| Deny list (`revoked_certs`) | The replicated store | Serials of revoked node certificates. |
+
+`seiji cluster ca init` makes the root and the enrollment CA ([cli.md](cli.md#seiji-cluster-ca-init)). It writes the keys with mode `600` and never overwrites a file.
+
+What the node API checks:
+
+1. **At every TLS handshake** (TLS 1.3 only): the peer's certificate chain must lead to the root, for client authentication, at the current time (`rustls`' `WebPkiClientVerifier`). A peer without a certificate gets the `certificate_required` alert; a certificate from another CA fails the chain check.
+2. **Then the deny list:** a certificate whose serial is in `revoked_certs` gets the `certificate_revoked` alert. Each node reads the list at start and again every 5 s, so a revocation reaches every node within 5 s plus the store's replication. The check runs at the handshake only: a connection that is already open stays open until it closes.
+3. **The version header:** every request needs `Seiji-Node-Api: 1`. Without it, or with another version, the node answers `400` and handles nothing. Every response carries the header too.
+4. **The peer's node id** comes from the CN of its verified certificate. Handlers see it; nothing in a request can claim another node id.
+
+The client end trusts only the root: it checks the peer node's certificate against it and the address it dialed, and shows the node's own certificate.
+
+What a compromised node can do: every node is trusted with every user. A node checks a user's bearer token and then asks other nodes to act for that user, so whoever controls a node (its daemon account, or its `keyFile`) can act as any user on any node, as a compromised daemon can on one host today. It cannot make certificates for other nodes: that takes the enrollment CA's key. Revoke its certificate (put its serial on the deny list) and the other nodes refuse its next handshakes. The root helpers do not change: they never read the config, the store or the node's key.
+
+Whoever holds the enrollment CA's key can add nodes, so its file, and the account or secret that can read it, are as sensitive as root on a node. Whoever holds the root CA's key can make a new enrollment CA; keep it offline.
+
+## Release signing
+
+A release's `release-manifest.json` lists every file of the release with its size and SHA-256 ([cluster.md](design/cluster.md#releases)). It is the one file that `seiji release verify`, and later the root updater, trust: the release page, its `.sha256` files and the download URLs are not trusted on their own. The release workflow signs the manifest with an ed25519 key in [minisign](https://jedisct1.github.io/minisign/) format; the signature is `release-manifest.json.minisig`.
+
+- **The public key** is `release/signing.pub` in the repository. `seiji` pins the file of the commit it is built from: `seiji release verify` uses it when `--key` is not given. Until the operator commits the real key, the file is a placeholder, and a release that is not a dry run fails in its first job.
+- **The secret key** exists only as the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`, plus an offline copy that the operator keeps. It is never in the repository, never a repository or organization secret, and never on a node.
+- **The environment** `release` has required reviewers, so no release is signed without a second person, and only `v*` tags (and `main`, for a run by hand) may use it. Only the `sign` job of `.github/workflows/release.yml` names it. A dry run uses no environment: it signs with a key made for that run, so it never reaches the release key.
+- **No password on the key.** It is made with `minisign -G -W`. A password would be a second secret in the same environment, behind the same reviewers, so it would add nothing there. Encrypt the offline copy instead.
+- **What the signature proves.** That the manifest came from the `sign` job, which a reviewer approved, of the tag's workflow. It does not prove that the code is safe: the reviewer approves the release.
+- **Rotation.** Make a new key pair, replace the secret and `release/signing.pub` together, and release. A binary built before the change pins the old key, so it checks a later release only with `--key`.
+
+Setting it up, once, as the operator:
+
+1. On a trusted machine, in a clone, make the key pair. `-f` replaces the placeholder. Keep the secret key offline, encrypted, and delete the plain file after step 3:
+   ```sh
+   minisign -G -W -f -p release/signing.pub -s seiji-release.key
+   ```
+2. In the repository's settings, create the environment `release`: add the required reviewers, turn on "Prevent self-review", and limit its deployment branches and tags to the tag pattern `v*` and the branch `main`.
+3. Add the environment secret `RELEASE_SIGNING_KEY`: the whole content of `seiji-release.key`, both lines.
+4. Commit the new `release/signing.pub` through a pull request.
+5. Check the path with a dry run; it needs neither the key nor a reviewer: `gh workflow run release.yml -f tag=<an existing tag>`. The next published release waits for a reviewer at its `sign` job.
+
 ## Known limits
 
 - **`os_user` is not tested on a real host.** On macOS it runs `simctl` for a tenant account that never logged in to the GUI, through `launchctl asuser`. On Linux, CI runs the root helpers as root, but no emulator has run as a tenant account yet. Run `seiji doctor <user>` for each user. The fallback is `isolation.mode: "shared"`, where separation between users is enforced only by Seiji.
@@ -419,6 +473,7 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 - **Simulators share one preferences table.** Every account can write it. See [Simulators share one preferences table](#simulators-share-one-preferences-table).
 - **Tunnels use the shared loopback.** Any local process can connect to an open tunnel's port on the host while it is open, and so reach the developer's dev server. See [Tunnels (`seiji forward`)](#tunnels-seiji-forward).
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
+- **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes. A node certificate is valid 30 days.
 
 ## Operator checklist
 
@@ -464,5 +519,6 @@ An open tunnel restarts its lease's idle timer every 60 s, so the lease is not r
 14. Set `forward.enabled` to `false` if tenants must not share the host's loopback: an open tunnel's port is open to every local account ([Tunnels](#tunnels-seiji-forward)).
 15. When a token leaks, run `seiji user rotate-token`. To stop a user at once, run `seiji user disable`.
 16. Back up `<dataDir>/seiji.db`. It holds the users, the token hashes, the usage ledger and the run index. The evidence itself is in `<dataDir>/runs`.
+17. Set up release signing before the first signed release, and keep the secret key only in the `release` environment and an offline copy ([Release signing](#release-signing)).
 
 [install.md](install.md) gives the full setup. [troubleshooting.md](troubleshooting.md) covers `seiji doctor` failures.

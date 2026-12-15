@@ -22,8 +22,10 @@ Read these documents before you change a component:
 | `src/tenant.rs`, `src/exec.rs`, sudoers, permissions | [docs/security.md](docs/security.md) |
 | MCP tools or HTTP routes | [docs/mcp.md](docs/mcp.md) |
 | `src/viewer.rs`, `src/viewer/`, `sim/`, `/view/…` routes | [docs/security.md](docs/security.md#the-viewer), [docs/mcp.md](docs/mcp.md#viewer-routes) |
+| `src/ca.rs`, `src/node_api.rs`, `/node/v1/…` routes | [docs/security.md](docs/security.md#the-cluster-ca-and-the-node-api), [docs/design/cluster.md](docs/design/cluster.md) |
 | `tern-plugin/`, `src/client.rs` | [docs/tern.md](docs/tern.md), [docs/cli.md](docs/cli.md) |
 | `src/forward.rs`, `seiji forward`, `/v1/leases/{lease_id}/forward` | [docs/apps.md](docs/apps.md), [docs/security.md](docs/security.md#tunnels-seiji-forward), [docs/mcp.md](docs/mcp.md#get-v1leaseslease_idforward) |
+| `src/release.rs`, `release/`, `.github/workflows/release.yml` | [docs/security.md](docs/security.md#release-signing), [docs/design/cluster.md](docs/design/cluster.md#releases) |
 | Config keys | [docs/configuration.md](docs/configuration.md) |
 | CLI commands or flags | [docs/cli.md](docs/cli.md) |
 | Install steps, `deploy/`, `Dockerfile` | [docs/install.md](docs/install.md) |
@@ -37,10 +39,12 @@ document in the same commit.
 | Path | Contents |
 |---|---|
 | `build.rs` | Records the git commit the binary is built from (`SEIJI_COMMIT`, `seiji --version`). |
-| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`), the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
+| `src/main.rs` | The `seiji` CLI: `serve`, `user`, `usage`, `tenant`, `doctor`, `cluster` (`import`, `nodes`, `status`, `drain`, `undrain`, `models`, `ca init`), `release`, the client commands `login`, `logout`, `token print`, `update` and `forward`, and the hidden root helpers. |
 | `src/config.rs` | `seiji.json`: types, defaults, validation. |
-| `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes and the model catalog, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
+| `src/store.rs` | The store: users, leases (the usage ledger), builds, runs, nodes, the model catalog and the deny list of node certificates, on SQLite or rqlite (one request API, two backends), and the import of a SQLite file into rqlite. Month windows and token hashing. |
 | `src/cluster.rs` | This host as a cluster node: the model catalog and the models the host offers, the node's capabilities, the heartbeat. |
+| `src/ca.rs` | The cluster CA: `seiji cluster ca init` (offline root, enrollment CA), node key pairs and certificate requests, node certificates, the node id and serial of a peer certificate. Security-critical. |
+| `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header), `/node/v1/ping`, and the client. Security-critical. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
 | `src/actions.rs` | The `run_actions` step model: `Action`, `Selector`, validation, execution, `render_tree`, redaction. |
@@ -59,18 +63,22 @@ document in the same commit.
 | `sim/` | `seiji-sim`, the Swift screen helper of the viewer: framebuffer capture, H.264 encoding, persistent HID input. Built with `swiftc` on the host ([sim/README.md](sim/README.md)). |
 | `src/forward.rs` | `seiji forward`: the tunnel protocol (hello, OPEN, DATA and CLOSE frames), tunnel admission and the server loop on a loopback port, and the client end that dials one local port. |
 | `src/client.rs` | The client commands on a developer's Mac: `login` (token into the keychain), `logout`, `token print`, `update` (brings the CLI and the Tern plugin to the server's commit), and `forward` (picks the lease, runs the tunnel, points the app at it). |
+| `src/release.rs` | Release manifests: the `release-manifest.json` type, its minisign signature check against a pinned public key, and the version checks. |
+| `release/` | `signing.pub`, the release public key the binary pins (a placeholder until the operator commits the real one), and `requirements.json`, the `updates_from` and host minimums of the next release. |
 | `tern-plugin/` | The Tern plugin: `plugin.toml`, `host.luau`, `window.luau`, `styles.css`, `lib/*.luau`. |
 | `tests/common/mod.rs`, `tests/common/db.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`. |
 | `tests/e2e.rs`, `tests/runs.rs` | End-to-end tests: leases and billing; recorded runs and evidence. |
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
+| `tests/release.rs`, `tests/fixtures/release/` | `seiji release verify` against a manifest signed with throwaway test keys. |
 | `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`, answers a follower lost, the foreign-key check. |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, with several nodes in one process. |
+| `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
 | `deploy/` | Example config, sudoers rule, launchd plist, systemd unit. |
-| `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). |
+| `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). `release-manifest.sh`: writes a release's `release-manifest.json` (the release workflow runs it). |
 | `Dockerfile`, `.dockerignore` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)). |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, and the image on GHCR). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, the release manifest signed in the `release` environment, and the image on GHCR). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands

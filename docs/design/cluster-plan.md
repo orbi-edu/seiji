@@ -56,7 +56,7 @@
 | C3 | done | #52 | `store` section (`kind`, `url`, TLS files); `Store::open(&Config)`; reads `level=weak`; writes retried only when provably not run; tests pick the backend with `SEIJI_TEST_STORE`; see [C3 notes](#c3-rqlite-backend) |
 | C3b | done | | Review fixes of the rqlite backend: a write rqlite may have applied is an `OutcomeUnknown`; `admit` ends such a lease unbilled, `end_lease` settles with a strong read; idempotent writes go again; reads wait out a forwarding error; the foreign-key check asks the local node; see [C3b notes](#c3-rqlite-backend) |
 | C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
-| C5 | not started | | |
+| C5 | done | | Schema 5: `revoked_certs`. `src/ca.rs` (`init`, `node_request`, `sign_node`, `peer_identity`), `src/node_api.rs` (`start`, `Client`, `Peer`, `/node/v1/ping`), config `cluster.nodeApi` (`listen`, `caFile`, `certFile`, `keyFile`); see [C5 notes](#c5-cluster-ca-and-the-node-api) |
 | C6 | not started | | |
 | C7 | not started | | |
 | C8 | not started | | |
@@ -69,7 +69,7 @@
 | K2 | not started | | |
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
-| R2 | not started | | needs the signing key and a GitHub Environment |
+| R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | not started | | |
 | R4 | not started | | |
 | I1–I5 | not started | | each needs approval before it runs |
@@ -383,6 +383,55 @@ Behaviour does not change.
 - **Tests:** a client without a certificate, with one from another CA, with a revoked one, or with
   an unknown version header is refused; a valid one gets through.
 - **Done:** the suite passes, plus the new tests; [security.md](../security.md) has the CA.
+- **Notes:**
+  - Crates: `rcgen` (features `aws_lc_rs`, `pem`, `x509-parser`; adds only `pem` to the lock),
+    `rustls` and `tokio-rustls` (already in the tree through `reqwest`), `x509-parser` (already in
+    the tree through `str0m`). No `axum-server` or `hyper-util`: `node_api::NodeListener`
+    implements `axum::serve::Listener` over `tokio-rustls`, so the node API keeps `axum::serve`
+    with its graceful shutdown. Each handshake runs on its own task (10 s limit); verified
+    connections reach axum through a channel. The listener's address type is `Peer` (node id,
+    serial, socket address), so a handler takes `ConnectInfo<Peer>`; `local_addr` is an error, and
+    `start` returns the bound address instead.
+  - TLS: 1.3 only, the `aws_lc_rs` provider given explicitly (no process default).
+    `DenyListVerifier` wraps `WebPkiClientVerifier` and refuses a serial on the deny list with
+    `CertificateError::Revoked` at the handshake; an open connection is not cut.
+    `node_api::start(pool, refresh, shutdown)` reads the list before it binds, then every
+    `refresh` (`DENY_LIST_REFRESH`, 5 s, in `seiji serve`; 200 ms in the harness). A client
+    without a certificate gets `certificate_required`; a chain from another CA with the same
+    subject names gets `decrypt_error` (the signature check fails).
+  - Certificates: ECDSA P-256. Root: CN `Seiji cluster root CA`, path length 1, 10 years.
+    Enrollment: CN `Seiji cluster enrollment CA`, path length 0, 2 years. Node: CN and a DNS name
+    are the node id, then one name per host (IP or DNS, brackets stripped, no port), EKU server
+    and client, digital signature, `NODE_DAYS` (30), not before 5 minutes ago, a random 16-byte
+    serial. The serial is lowercase hex without leading zero bytes, the same in
+    `NodeCert::serial`, `peer_identity` and `revoked_certs.serial`. The node id comes from the CN
+    (checked with `config::valid_node_id`).
+  - Files of `ca init`: `root-ca.pem`, `root-ca-key.pem`, `enrollment-ca.pem`,
+    `enrollment-ca-key.pem` (`ca::ROOT_CERT` …). The node config's `cluster.nodeApi.caFile` is
+    the root; `certFile` is `NodeCert::chain_pem` (node, then enrollment CA).
+  - Version header: `node_api::HEADER` (`seiji-node-api`), `VERSION` (`"1"`). Missing or another
+    version: `400` with the reason; every response carries it, and `Client` refuses an answer
+    without it. `/node/v1/ping` answers `{node, version, peer}`: `peer` is the caller as the
+    server read it from the certificate, which `doctor --cluster` can show.
+  - Store: `revoke_cert(serial, node_id, at) -> bool` (false when already there) and
+    `revoked_certs()`.
+  - **C6:** reuse `ca::init` for `cluster init` (the root key is for the operator to take
+    offline; the K-steps give the root certificate and the enrollment CA as secrets instead).
+    `node join` calls `ca::node_request(node_id)` on the host and keeps `key_pem` there (mode
+    `600`); the enrollment endpoint calls `ca::sign_node(enrollment cert, enrollment key, csr,
+    node_id, hosts of --advertise)` and returns `chain_pem` plus the root. Renewal reuses
+    `node_request` and `sign_node`; `NodeCert::not_after` tells when. `cluster remove` puts the
+    serial on the deny list with `Store::revoke_cert` (the node's serials need a table or a
+    column in `nodes` if every issued serial must be revocable: today only the caller knows them).
+    The enrollment endpoint is server-TLS with token auth, not the node API (a joining host has
+    no certificate yet). `doctor --cluster` can ping each peer on each address with
+    `node_api::Client::ping`. A `cluster.nodeApi` without a matching `cluster.advertise` host in
+    the certificate fails the peer's server-name check.
+  - **C7:** add routes to `node_api::router`; handlers take `State<Arc<Pool>>` and
+    `ConnectInfo<Peer>`. `node_api::Client` sends the header; add methods next to `ping`. A
+    request on behalf of a user carries the user id, and the receiving node re-reads the user
+    from the store. Peers dial `NodeRow.advertise` in order; their certificate must name the
+    dialed host.
 
 ### C6. Starting and joining
 
@@ -537,8 +586,9 @@ Behaviour does not change.
     `seiji --help`: every container names its command.
   - The build stages run on the build platform and cross-compile (`--target`, Debian cross gcc),
     and the last stage has no `RUN`, so arm64 builds on an amd64 runner without QEMU.
-  - The context is `Cargo.toml`, `Cargo.lock`, `build.rs` and `src/` only; a new file the build
-    reads outside `src/` must go into `.dockerignore`'s allow list. No `.git`: `build.rs` falls
+  - The context is `Cargo.toml`, `Cargo.lock`, `build.rs`, `src/` and `release/signing.pub` (the
+    release key the binary pins, since R2) only; a new file the build reads outside `src/` must go
+    into `.dockerignore`'s allow list. No `.git`: `build.rs` falls
     back to the `SEIJI_COMMIT` environment variable (the `SEIJI_COMMIT` build argument) when
     `git` does not know the commit.
   - The Rust image is `rust:1.89-bookworm` (the `rust-version`); bump `RUST_VERSION` with it.
@@ -605,6 +655,39 @@ Behaviour does not change.
   older version.
 - **Done:** a dry run makes and verifies a manifest. Needs the Environment and the key, created
   by the operator or with the operator's approval.
+- **Notes:**
+  - `src/release.rs`: `Manifest` (`version`, `commit`, `channel` `Channel::Stable | Canary`,
+    `schema` `Schema { expands_to, requires_at_least }`, `updates_from`, `host` map,
+    `artifacts` `[Artifact { name, target, url, bytes, sha256 }]`; unknown fields are allowed).
+    `verify(manifest_bytes, signature_text, &key, current: Option<&semver::Version>) ->
+    Result<Verified>` checks the minisign signature first (prehashed ed25519 only, no legacy),
+    then: semantic `version` and `updates_from`, `updates_from <= version`, 40-hex `commit`,
+    64-hex `sha256`s, and `version >= current`. `Verified::artifact(name, target)` fails with
+    `release <v> has no <name> for <target>`. `parse_key(text)` takes a `.pub` file's text or the
+    base64 line and refuses the placeholder; `pinned_key()` is `release/signing.pub` embedded
+    with `include_str!`. Crates: `minisign-verify` (no dependencies) and `semver`.
+  - Schema range: `store::SCHEMA_VERSION` (the number of migrations) is `expands_to`;
+    `release::SCHEMA_REQUIRES_AT_LEAST` (0: every migration is kept) is `requires_at_least`.
+    `seiji release schema` prints both; the workflow reads them from the tag's x86_64 Linux build.
+    A contract migration must raise `SCHEMA_REQUIRES_AT_LEAST`.
+  - `release/requirements.json` holds `updates_from` and `host` (macOS, Xcode, AXe minimums, as
+    `>=X.Y` strings). Bump it in the release that needs it. The `rqlite` entry of
+    [cluster.md](cluster.md#releases) is not there yet: add it when hosts run `rqlited` (C3, C6).
+  - `release.yml`: `manifest` (after the three builds; `scripts/release-manifest.sh <tag>
+    <channel> <dist> <seiji>`; channel `canary` for a prerelease) and `sign` (environment
+    `release` unless a dry run; minisign from apt; `RELEASE_SIGNING_KEY` is the whole unencrypted
+    secret key file; signs with trusted comment `seiji <tag>`; then the tag's seiji verifies the
+    three `seiji` targets, with the pinned key, or `--key` the run's key in a dry run). `upload`
+    now also needs `sign` and attaches `release-manifest.json` and
+    `release-manifest.json.minisig`. `check` fails a non-dry run while `release/signing.pub` is
+    the placeholder. The empty-string `environment` of a dry run follows GitHub's rule that an
+    empty name means no environment; the first dry run on GitHub confirms it.
+  - For R3: the updater reads the key from `updater.json` and calls `release::parse_key` on it,
+    then `release::verify(&manifest, &sig, &key, Some(&running_version))` (or `None` with
+    `allowDowngrade`), then `verified.artifact("seiji", TARGET)` (and `seiji-sim` on macOS), and
+    checks each download's size and SHA-256 against it before the install. `manifest.host` holds
+    the strings; R3 parses the `>=` ranges. Equal versions pass `verify`; the updater skips a
+    release it already runs. R3 also checks `manifest.channel` against its own channel.
 
 ### R3. Root updater
 

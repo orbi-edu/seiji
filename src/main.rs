@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use seiji::devices::{Capture, DeviceCtx, Devices, HostDevices};
 use seiji::exec::{CmdSpec, Runner};
 use seiji::pool::{self, Pool, account_for, free_console_port};
 use seiji::store::{Store, month_label, month_window, now, parse_month};
-use seiji::{http, tenant};
+use seiji::{http, node_api, tenant};
 
 #[derive(Parser)]
 #[command(
@@ -100,6 +100,11 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         tern_plugin: Option<PathBuf>,
     },
+    /// Release manifests: check one, or print this build's schema range.
+    Release {
+        #[command(subcommand)]
+        cmd: ReleaseCmd,
+    },
     /// [root helper] Run a command as a tenant account inside its launchd domain.
     #[command(hide = true)]
     ExecAs(ExecArgsCli),
@@ -117,6 +122,29 @@ enum TokenCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Check a release manifest against its minisign signature and a public key.
+    Verify {
+        /// The manifest, release-manifest.json.
+        manifest: PathBuf,
+        /// Its signature, release-manifest.json.minisig.
+        signature: PathBuf,
+        /// The public key: a minisign .pub file, or its base64 key line. Default: the key this
+        /// build pins.
+        #[arg(long, value_name = "FILE|BASE64")]
+        key: Option<String>,
+        /// Refuse a release older than this version.
+        #[arg(long, value_name = "VERSION")]
+        current: Option<semver::Version>,
+        /// Require a `seiji` artifact for this target, and print the target's artifacts.
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Print the database schema range of this build as JSON.
+    Schema,
 }
 
 #[derive(Args)]
@@ -268,6 +296,21 @@ enum ClusterCmd {
         #[command(subcommand)]
         cmd: Option<ModelsCmd>,
     },
+    /// The cluster CA.
+    Ca {
+        #[command(subcommand)]
+        cmd: CaCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaCmd {
+    /// Make a new cluster CA: an offline root and the enrollment CA under it. Never overwrites.
+    Init {
+        /// The directory for the four PEM files; created with mode 700 when missing.
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -336,6 +379,7 @@ fn main() -> Result<()> {
         Cmd::Doctor { config, user, platform } => {
             runtime()?.block_on(doctor(Config::load(&config.config)?, &user, Platform::parse(&platform)?))
         }
+        Cmd::Cluster { cmd: ClusterCmd::Ca { cmd: CaCmd::Init { dir } }, .. } => ca_init(&dir),
         Cmd::Cluster { config, cmd } => runtime()?.block_on(cluster_cmd(&Config::load(&config.config)?, cmd)),
         Cmd::Login { url } => runtime()?.block_on(seiji::client::login(&url)),
         Cmd::Logout => seiji::client::logout(),
@@ -354,11 +398,49 @@ fn main() -> Result<()> {
             };
             runtime()?.block_on(seiji::client::forward(f.port, f.lease, point))
         }
+        Cmd::Release { cmd: ReleaseCmd::Verify { manifest, signature, key, current, target } } => {
+            release_verify(&manifest, &signature, key.as_deref(), current.as_ref(), target.as_deref())
+        }
+        Cmd::Release { cmd: ReleaseCmd::Schema } => {
+            println!("{}", serde_json::to_string(&seiji::release::Schema::current())?);
+            Ok(())
+        }
     }
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+fn release_verify(
+    manifest: &std::path::Path,
+    signature: &std::path::Path,
+    key: Option<&str>,
+    current: Option<&semver::Version>,
+    target: Option<&str>,
+) -> Result<()> {
+    use seiji::release;
+    let key = match key {
+        None => release::pinned_key()?,
+        Some(k) if std::path::Path::new(k).is_file() => {
+            release::parse_key(&std::fs::read_to_string(k).with_context(|| format!("reading {k}"))?)
+                .with_context(|| format!("reading the key {k}"))?
+        }
+        Some(k) => release::parse_key(k).context("--key is neither a file nor a base64 key")?,
+    };
+    let bytes = std::fs::read(manifest).with_context(|| format!("reading {}", manifest.display()))?;
+    let sig = std::fs::read_to_string(signature).with_context(|| format!("reading {}", signature.display()))?;
+    let verified = release::verify(&bytes, &sig, &key, current)
+        .with_context(|| format!("{} is not a valid release", manifest.display()))?;
+    let m = &verified.manifest;
+    println!("verified seiji {} ({}, commit {})", verified.version, m.channel, m.commit);
+    if let Some(target) = target {
+        verified.artifact("seiji", target)?;
+        for a in m.artifacts.iter().filter(|a| a.target == target) {
+            println!("{} {} {} bytes sha256 {}", a.name, a.url, a.bytes, a.sha256);
+        }
+    }
+    Ok(())
 }
 
 async fn user_cmd(config: &Config, cmd: UserCmd) -> Result<()> {
@@ -498,7 +580,20 @@ async fn cluster_cmd(config: &Config, cmd: ClusterCmd) -> Result<()> {
         ClusterCmd::Drain { node } => cluster_set_state(config, &node, DRAINING).await,
         ClusterCmd::Undrain { node } => cluster_set_state(config, &node, ACTIVE).await,
         ClusterCmd::Models { cmd } => cluster_models(config, cmd).await,
+        ClusterCmd::Ca { .. } => unreachable!("seiji cluster ca needs no config"),
     }
+}
+
+fn ca_init(dir: &Path) -> Result<()> {
+    let files = seiji::ca::init(dir)?;
+    println!("root CA        {}", files.root_cert.display());
+    println!("root CA key    {}", files.root_key.display());
+    println!("enrollment CA  {}", files.enrollment_cert.display());
+    println!("enrollment key {}", files.enrollment_key.display());
+    println!();
+    println!("Move the root CA key off this host and keep it offline: it signs only a new enrollment CA.");
+    println!("Every node trusts {}; the enrollment CA signs node certificates.", files.root_cert.display());
+    Ok(())
 }
 
 async fn cluster_nodes(config: &Config) -> Result<()> {
@@ -647,6 +742,9 @@ async fn serve(config: Config) -> Result<()> {
     pool.recover().await?;
     let shutdown = CancellationToken::new();
     cluster::start(&pool, shutdown.clone()).await?;
+    if let Some(addr) = node_api::start(&pool, node_api::DENY_LIST_REFRESH, shutdown.clone()).await? {
+        tracing::info!("node API listening on https://{addr}/node/v1/");
+    }
     pool.spawn_reaper(shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;

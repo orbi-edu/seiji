@@ -10,6 +10,7 @@ on:
       - Dockerfile
       - .dockerignore
       - build.rs
+      - release/signing.pub
       - Cargo.toml
       - Cargo.lock
       - .github/image-smoke.sh

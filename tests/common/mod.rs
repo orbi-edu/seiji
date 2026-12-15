@@ -422,15 +422,21 @@ fn test_config(dir: &Path, ios_capacity: i64, extra: &Value, db: &TestDb) -> Val
     config
 }
 
-/// One Seiji node in this process: its pool, its fake host and its HTTP URL.
+/// One Seiji node in this process: its pool, its fake host, its HTTP URL and, with
+/// `cluster.nodeApi`, the node API's address.
 pub struct Node {
     pub pool: Arc<Pool>,
     pub fake: Arc<FakeDevices>,
     pub url: String,
+    pub node_api: Option<std::net::SocketAddr>,
 }
 
-/// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the HTTP
-/// server. It stops with `shutdown`.
+/// How often a test node reads the deny list again.
+pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
+
+/// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the node
+/// API (reading the deny list every [`DENY_LIST_REFRESH`]), the HTTP server. It stops with
+/// `shutdown`.
 async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &CancellationToken) -> Node {
     let config = Arc::new(Config::parse(&config.to_string(), base).unwrap());
     let store = Arc::new(Store::open(&config).await.unwrap());
@@ -438,6 +444,7 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
     let fake = Arc::new(fake);
     let pool = Arc::new(Pool::new(config, store, runner, fake.clone()));
     seiji::cluster::start(&pool, shutdown.child_token()).await.unwrap();
+    let node_api = seiji::node_api::start(&pool, DENY_LIST_REFRESH, shutdown.child_token()).await.unwrap();
     let app = seiji::http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -445,7 +452,7 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
     tokio::spawn(async move {
         axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await.unwrap();
     });
-    Node { pool, fake, url }
+    Node { pool, fake, url, node_api }
 }
 
 /// `extra` overrides top-level config keys.
@@ -463,7 +470,7 @@ pub async fn setup_on(db: TestDb, ios_capacity: i64) -> Env {
 async fn setup_in(dir: tempfile::TempDir, db: TestDb, ios_capacity: i64, extra: &Value) -> Env {
     let config = test_config(dir.path(), ios_capacity, extra, &db);
     let shutdown = CancellationToken::new();
-    let Node { pool, fake, url } = start_node(&config, dir.path(), FakeDevices::default(), &shutdown).await;
+    let Node { pool, fake, url, .. } = start_node(&config, dir.path(), FakeDevices::default(), &shutdown).await;
     Env { _dir: dir, pool, fake, url, db, shutdown }
 }
 

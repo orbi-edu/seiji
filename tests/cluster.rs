@@ -83,7 +83,7 @@ async fn two_nodes_list_each_other_with_models_and_capacity() {
     a.pool.acquire(&alice, Platform::Ios, None).await.unwrap();
 
     let status = nodes.cli(&["cluster", "status"]).unwrap();
-    assert!(status.contains("schema version  4"), "{status}");
+    assert!(status.contains("schema version  5"), "{status}");
     assert!(status.contains("nodes           2: 2 active, 0 draining"), "{status}");
     assert!(status.contains("models          1: 1 ios, 0 android"), "{status}");
     match &nodes.db {
@@ -303,4 +303,13 @@ fn the_cluster_section_is_checked() {
     assert!(parse(json!({ "nodeId": "a", "heartbeatSeconds": 31 })).unwrap_err().contains("workerLostSeconds"));
     assert!(parse(json!({ "nodeId": "a", "role": "control" })).unwrap_err().contains("runs no devices"));
     assert!(parse(json!({ "nodeId": "a", "colour": "red" })).unwrap_err().contains("unknown field"));
+    let files = json!({ "caFile": "ca.pem", "certFile": "node.pem", "keyFile": "node-key.pem" });
+    assert_eq!(parse(json!({ "nodeId": "a", "nodeApi": files })), Ok(()));
+    let mut api = files.clone();
+    api["listen"] = json!("4781");
+    assert!(parse(json!({ "nodeId": "a", "nodeApi": api })).unwrap_err().contains("cluster.nodeApi.listen"));
+    assert!(parse(json!({ "nodeId": "a", "nodeApi": { "listen": "0.0.0.0:4781" } })).unwrap_err().contains("caFile"));
+    let mut api = files.clone();
+    api["port"] = json!(4781);
+    assert!(parse(json!({ "nodeId": "a", "nodeApi": api })).unwrap_err().contains("unknown field"));
 }
