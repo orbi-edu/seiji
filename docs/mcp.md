@@ -1842,10 +1842,10 @@ Makes a join token, as [`seiji cluster token create`](cli.md#seiji-cluster-token
 `role` is `device` or `control`; `voter: false` makes the node a read-only Raft replica; `ttl_seconds` is 60 to 2592000 (30 days); `uses` is 1 to 100. An empty body takes the defaults above. The answer, with `Cache-Control: no-store`, is the token's row, the token and the join command:
 
 ```json
-{"id": "3f9c0a1b2c4d", "role": "device", "voter": true, "labels": {"site": "lab"}, "uses_left": 1, "expires_at": 1797000000, "expired": false, "approval_required": false, "created_by": "alice", "created_at": 1796996400, "token": "sjn_3f9c0a1b2c4d_…", "command": "sudo seiji node join https://control-1.example.internal:4782 --token sjn_3f9c0a1b2c4d_… --ca sha256:…"}
+{"id": "3f9c0a1b2c4d", "role": "device", "voter": true, "labels": {"site": "lab"}, "uses_left": 1, "expires_at": 1797000000, "expired": false, "approval_required": false, "created_by": "alice", "created_at": 1796996400, "token": "sjn_3f9c0a1b2c4d_…", "command": "sudo seiji node join https://control-1.example.internal:4782 --control control-1 --ca sha256:… --token -"}
 ```
 
-This is the only time the token is shown: the store keeps only the SHA-256 of its secret. A node without `cluster.enrollment` answers `409`.
+This is the only time the token is shown: the store keeps only the SHA-256 of its secret. The command does not hold it: `seiji node join --token -` reads it from stdin. A node without `cluster.enrollment` answers `409`.
 
 #### `GET /v1/admin/join-tokens` and `DELETE /v1/admin/join-tokens/{id}`
 

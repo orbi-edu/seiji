@@ -205,7 +205,7 @@ seiji cluster token list [-c PATH | --remote]
 seiji cluster token revoke [-c PATH | --remote] <id | token>
 ```
 
-A join token lets a new host join the cluster with `seiji node join` ([security.md](security.md#joining-a-cluster)). `create` makes one and prints it once, inside the join command to run on the new host. The store keeps only the SHA-256 of its secret.
+A join token lets a new host join the cluster with `seiji node join` ([security.md](security.md#joining-a-cluster)). `create` makes one and prints it once, after the join command to run on the new host. The command reads the token from stdin (`--token -`), so it is never on a command line: paste it when the command asks. The store keeps only the SHA-256 of its secret.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -218,11 +218,12 @@ A join token lets a new host join the cluster with `seiji node join` ([security.
 
 ```text
 join token 3f9c0a1b2c4d: role device, voter, labels site=lab, 1 use(s), expires 2026-12-15 11:00 UTC
-run this on the new host (the token is shown once):
-  sudo seiji node join https://control-1.example.internal:4782 --token sjn_3f9c0a1b2c4d_… --ca sha256:9d1e…
+run this on the new host, and paste the token when it asks:
+  sudo seiji node join https://control-1.example.internal:4782 --control control-1 --ca sha256:9d1e… --token -
+token (shown once): sjn_3f9c0a1b2c4d_…
 ```
 
-The URL is the [enrollment endpoint](configuration.md#cluster) of the node that makes the token (`cluster.enrollment.url`, or the first `cluster.advertise` host with the port of `cluster.enrollment.listen`). `--ca` is the SHA-256 of the cluster's root CA certificate (`cluster.nodeApi.caFile`), which the new host pins. A node without `cluster.enrollment` refuses with `this node does not enroll nodes: run it on a control node with cluster.enrollment`.
+The URL is the [enrollment endpoint](configuration.md#cluster) of the node that makes the token (`cluster.enrollment.url`, or the first `cluster.advertise` host with the port of `cluster.enrollment.listen`). `--control` is that node's id, which the server's certificate must name, and `--ca` is the SHA-256 of the cluster's root CA certificate (`cluster.nodeApi.caFile`): the new host pins both before it sends the token. A node without `cluster.enrollment` refuses with `this node does not enroll nodes: run it on a control node with cluster.enrollment`.
 
 `list` shows every token, used up and expired ones too, without secrets: id, role, voter or replica, uses left, whether approval is needed, expiry (`expired` once past), who made it (the admin's user name with `--remote`, `local` otherwise) and labels. `revoke` deletes a token by its id or by the whole token; nodes that joined with it stay.
 

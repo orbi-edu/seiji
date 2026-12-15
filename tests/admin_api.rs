@@ -314,7 +314,8 @@ async fn the_remote_cli_makes_join_tokens_and_approves_and_removes_nodes() {
     assert_eq!(res.headers()["cache-control"], "no-store");
     let made: Value = res.json().await.unwrap();
     let token = made["token"].as_str().unwrap();
-    assert!(token.starts_with("sjn_") && made["command"].as_str().unwrap().contains(token), "{made}");
+    let command = made["command"].as_str().unwrap();
+    assert!(token.starts_with("sjn_") && command.ends_with(" --token -") && !command.contains(token), "{made}");
     assert_eq!((made["uses_left"].as_i64(), made["created_by"].as_str()), (Some(2), Some("alice")));
     let (status, listed) = api(&env, &alice, Method::GET, "/v1/admin/join-tokens", None).await;
     assert_eq!(status, 200);
@@ -323,18 +324,17 @@ async fn the_remote_cli_makes_join_tokens_and_approves_and_removes_nodes() {
     assert_eq!((status, refused["error"].as_str()), (400, Some("a join token has 1 to 100 uses")));
 
     let out = remote(&env, &alice, &["cluster", "token", "create", "--approve", "--ttl", "10m"]).await.unwrap();
-    assert!(
-        out.contains("needs approval") && out.contains("sudo seiji node join https://127.0.0.1:0 --token sjn_"),
-        "{out}"
-    );
-    let pending = out.lines().nth(2).unwrap().split(' ').rev().nth(2).unwrap().to_string();
+    let command = "sudo seiji node join https://127.0.0.1:0 --control control-a --ca sha256:";
+    assert!(out.contains("needs approval") && out.contains(command) && out.contains(" --token -\n"), "{out}");
+    let pending = out.lines().nth(3).unwrap().strip_prefix("token (shown once): ").unwrap().to_string();
+    assert!(!out.lines().nth(2).unwrap().contains(&pending), "{out}");
     let list = remote(&env, &alice, &["cluster", "token", "list"]).await.unwrap();
     assert_eq!(list.lines().count(), 3, "{list}");
     let out = remote(&env, &alice, &["cluster", "token", "revoke", token]).await.unwrap();
     assert!(out.starts_with(&format!("join token {} revoked", seiji::store::join_token_id_of(token))), "{out}");
 
     // A host that joined with the approval token waits until an admin approves it.
-    let (advertise, host) = (vec!["127.0.0.1:4781".to_string()], seiji::cluster::HostFacts::default());
+    let (advertise, host) = (vec!["10.9.0.5:4781".to_string()], seiji::cluster::HostFacts::default());
     let e = seiji::store::Enroll {
         token: &pending,
         node_id: "mac-p",

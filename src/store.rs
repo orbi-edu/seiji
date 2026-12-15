@@ -1013,6 +1013,9 @@ const MIGRATIONS: &[&[&str]] = &[
 )",
         "CREATE TABLE node_certs (serial TEXT PRIMARY KEY, node_id TEXT NOT NULL, not_after INTEGER NOT NULL, issued_at INTEGER NOT NULL)",
         "CREATE INDEX node_certs_node ON node_certs(node_id)",
+        // Whether an enrolled node joins Raft as a voter, from its join token; NULL for a node
+        // that never enrolled with one.
+        "ALTER TABLE nodes ADD COLUMN voter INTEGER",
     ],
 ];
 
@@ -1046,6 +1049,27 @@ fn insert_node_cert(node_id: &str, serial: &str, not_after: i64, at: i64) -> Stm
         "INSERT INTO node_certs (serial, node_id, not_after, issued_at) VALUES (?1, ?2, ?3, ?4)",
         vec![serial.into(), node_id.into(), not_after.into(), at.into()],
     )
+}
+
+/// Statements that refuse (assertion `hosts_free`) node `node_id` with the hosts of `advertise`
+/// when another node that is not `removed` is named like one of those hosts or like `node_id`,
+/// or advertises such a host: its certificate would then name another node's host. Hosts
+/// compare without case, as in `advertise` (an IPv6 address in brackets).
+fn hosts_free(node_id: &str, advertise: &[String]) -> Result<Vec<Stmt>> {
+    let hosts = advertise.iter().filter_map(|a| a.rsplit_once(':')).map(|(h, _)| h.to_ascii_lowercase());
+    let hosts: Vec<String> = hosts.chain([node_id.to_ascii_lowercase()]).collect();
+    Ok(assertion(
+        "hosts_free",
+        "SELECT NOT EXISTS (
+           SELECT 1 FROM nodes n, json_each(?2) h
+           WHERE n.id != ?1 AND n.state != 'removed' AND (
+             lower(n.id) = h.value
+             OR EXISTS (SELECT 1 FROM json_each(n.advertise) a
+                        WHERE lower(substr(a.value, 1, length(h.value))) = h.value
+                          AND substr(a.value, length(h.value) + 1, 1) = ':'
+                          AND instr(substr(a.value, length(h.value) + 2), ':') = 0)))",
+        vec![node_id.into(), serde_json::to_string(&hosts)?.into()],
+    ))
 }
 
 fn role_of(s: &str) -> Result<Role> {
@@ -1697,6 +1721,13 @@ impl Store {
         first(self.query("SELECT state FROM nodes WHERE id = ?1", vec![id.into()]).await?, |r| text_at(r, 0))
     }
 
+    /// The state of node `id` and whether it joins Raft as a voter (`None` when it never enrolled
+    /// with a join token); `None` without a row.
+    pub async fn node_admission(&self, id: &str) -> Result<Option<(String, Option<bool>)>> {
+        let rows = self.query("SELECT state, voter FROM nodes WHERE id = ?1", vec![id.into()]).await?;
+        first(rows, |r| Ok((text_at(r, 0)?, opt_i64_at(r, 1)?.map(|v| v != 0))))
+    }
+
     /// Drains a node or undrains it: sets the state of an `active` or `draining` node. Returns
     /// false when there is no such node, or when it is `pending` or `removed`.
     pub async fn set_node_state(&self, id: &str, state: &str) -> Result<bool> {
@@ -1793,10 +1824,23 @@ impl Store {
         Ok(out.rows_affected > 0)
     }
 
+    /// Whether `token` exists, matches, is not expired and has a use left at `at`: the cheap
+    /// check before an enrollment does any work. It takes nothing; [`Store::enroll`] checks again
+    /// as it takes the use.
+    pub async fn join_token_usable(&self, token: &str, at: i64) -> Result<bool> {
+        let (id, secret) = token.strip_prefix(JOIN_TOKEN_PREFIX).and_then(|t| t.split_once('_')).unwrap_or_default();
+        let rows = self.query(
+            "SELECT EXISTS (SELECT 1 FROM join_tokens WHERE id = ?1 AND secret_hash = ?2 AND uses_left > 0 AND expires_at > ?3)",
+            vec![id.into(), hash_token(secret).into(), at.into()],
+        );
+        Ok(first(rows.await?, |r| i64_at(r, 0))? == Some(1))
+    }
+
     /// Enrolls a node, in one request: takes one use of the join token (it must exist, match,
     /// not be expired and have a use left: assertion `join_token_valid`), checks that no node
-    /// that is not `removed` has the id (`node_id_free`), writes the node's row (`pending` when
-    /// the token asks for approval, else `active`) and records its certificate's serial.
+    /// that is not `removed` has the id (`node_id_free`) or the hosts ([`hosts_free`]), writes
+    /// the node's row (`pending` when the token asks for approval, else `active`, with the
+    /// token's voter flag) and records its certificate's serial.
     pub async fn enroll(&self, e: &Enroll<'_>) -> Result<Joined> {
         let (id, secret) = e.token.strip_prefix(JOIN_TOKEN_PREFIX).and_then(|t| t.split_once('_')).unwrap_or_default();
         let mut stmts = assertion(
@@ -1809,18 +1853,20 @@ impl Store {
             "SELECT NOT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND state != 'removed')",
             vec![e.node_id.into()],
         ));
+        stmts.extend(hosts_free(e.node_id, e.advertise)?);
+        let take = stmts.len();
         stmts.push(Stmt::new(
             "UPDATE join_tokens SET uses_left = uses_left - 1 WHERE id = ?1 RETURNING role, voter, labels, approval_required",
             vec![id.into()],
         ));
         stmts.push(Stmt::new(
-            "INSERT INTO nodes (id, advertise, public_url, capabilities, commit_sha, state, heartbeat_at, started_at)
+            "INSERT INTO nodes (id, advertise, public_url, capabilities, commit_sha, state, heartbeat_at, started_at, voter)
              SELECT ?1, ?2, '', json_object('role', role, 'labels', json(labels), 'host', json(?3)), '',
-               CASE WHEN approval_required THEN 'pending' ELSE 'active' END, unixepoch(), 0
+               CASE WHEN approval_required THEN 'pending' ELSE 'active' END, unixepoch(), 0, voter
              FROM join_tokens WHERE id = ?4
              ON CONFLICT (id) DO UPDATE SET advertise = excluded.advertise, public_url = excluded.public_url,
                capabilities = excluded.capabilities, commit_sha = excluded.commit_sha, state = excluded.state,
-               heartbeat_at = excluded.heartbeat_at, started_at = excluded.started_at",
+               heartbeat_at = excluded.heartbeat_at, started_at = excluded.started_at, voter = excluded.voter",
             vec![
                 e.node_id.into(),
                 serde_json::to_string(e.advertise)?.into(),
@@ -1838,7 +1884,7 @@ impl Store {
             })
         };
         match self.db.execute(stmts, true).await {
-            Ok(out) => first(out.into_iter().nth(6).context("no answer for the join token")?.returning, joined)?
+            Ok(out) => first(out.into_iter().nth(take).context("no answer for the join token")?.returning, joined)?
                 .context("the join token is gone"),
             // When rqlite cannot say whether the request applied, the certificate's row tells.
             Err(err) => {
@@ -1849,9 +1895,10 @@ impl Store {
         }
     }
 
-    /// Records a renewed certificate of `node_id`, in one request: the node must be enrolled and
-    /// not `removed` (assertion `node_enrolled`), and the certificate it renews with
-    /// (`presented`) must not be on the deny list (`cert_not_revoked`).
+    /// Records a renewed certificate of `node_id` for the hosts of `advertise`, in one request:
+    /// the node must be enrolled and not `removed` (assertion `node_enrolled`), the certificate
+    /// it renews with (`presented`) must not be on the deny list (`cert_not_revoked`), and no
+    /// other node may have those hosts ([`hosts_free`]).
     pub async fn renew_cert(
         &self,
         node_id: &str,
@@ -1859,6 +1906,7 @@ impl Store {
         serial: &str,
         not_after: i64,
         at: i64,
+        advertise: &[String],
     ) -> Result<()> {
         let mut stmts = assertion(
             "node_enrolled",
@@ -1870,6 +1918,7 @@ impl Store {
             "SELECT NOT EXISTS (SELECT 1 FROM revoked_certs WHERE serial = ?1)",
             vec![presented.into()],
         ));
+        stmts.extend(hosts_free(node_id, advertise)?);
         stmts.push(insert_node_cert(node_id, serial, not_after, at));
         match self.db.execute(stmts, true).await {
             Ok(_) => Ok(()),

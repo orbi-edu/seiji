@@ -457,40 +457,57 @@ milestone graph, C6 is done when both are.
   enrollment trust; [cli.md](../cli.md) and [mcp.md](../mcp.md) document the commands and routes.
 - **Notes:**
   - Schema 6 (`MIGRATIONS[5]`): `join_tokens` (`id`, `secret_hash`, `role`, `voter`, `labels`
-    JSON, `uses_left`, `expires_at`, `approval_required`, `created_by`, `created_at`) and
-    `node_certs` (`serial`, `node_id`, `not_after`, `issued_at`). Node states gained `pending` and
+    JSON, `uses_left`, `expires_at`, `approval_required`, `created_by`, `created_at`),
+    `node_certs` (`serial`, `node_id`, `not_after`, `issued_at`) and `nodes.voter` (the token's
+    flag; NULL for a node that did not enroll with one). Node states gained `pending` and
     `removed` (`cluster::PENDING`, `REMOVED`); `Store::set_node_state` (drain, undrain) now changes
     only `active` and `draining` rows, so undrain cannot approve. Admission's `node_active` already
     refuses both. A heartbeat keeps the state, so a `pending` or `removed` node stays so.
   - Token: `sjn_<12 hex id>_<43 base64url>` (`store::JOIN_TOKEN_PREFIX`, `join_token_id`,
     `join_token_id_of`). `Store::create_join_token(&JoinToken) -> token`; `join_tokens()`;
-    `revoke_join_token(id)` deletes the row. `Store::enroll(&Enroll)` is the one request that
-    consumes a use: assertions `join_token_valid` and `node_id_free` (a `removed` id is free), the
-    `UPDATE … RETURNING`, the node row (capabilities `{role, labels, host}` built in SQL,
-    `heartbeat_at = unixepoch()`, `started_at = 0`, `commit_sha = ''`, `public_url = ''`) and the
-    `node_certs` row. `renew_cert(node, presented_serial, serial, not_after, at)` asserts
-    `node_enrolled` and `cert_not_revoked`. `remove_node(id, at)` asserts `node_found` and
-    `node_idle`, sets `removed` and copies every `node_certs` serial of the node into
-    `revoked_certs`. `failed_check` is `pub(crate)` for `join.rs` and `admin.rs`.
+    `revoke_join_token(id)` deletes the row. `Store::join_token_usable(token, at)` is the cheap
+    read the enrollment endpoint makes before any other work. `Store::enroll(&Enroll)` is the one
+    request that consumes a use: assertions `join_token_valid`, `node_id_free` (a `removed` id is
+    free) and `hosts_free` (no other non-removed node is named like one of the new hosts or the
+    node id, or advertises one of them; hosts compared without case), the `UPDATE … RETURNING`,
+    the node row (capabilities `{role, labels, host}` built in SQL, `heartbeat_at = unixepoch()`,
+    `started_at = 0`, `commit_sha = ''`, `public_url = ''`, `voter`) and the `node_certs` row.
+    `renew_cert(node, presented_serial, serial, not_after, at, advertise)` asserts
+    `node_enrolled`, `cert_not_revoked` and `hosts_free`. `remove_node(id, at)` asserts
+    `node_found` and `node_idle`, sets `removed` and copies every `node_certs` serial of the node
+    into `revoked_certs`. `node_state(id)` and `node_admission(id)` read one row. `failed_check`
+    is `pub(crate)` for `join.rs` and `admin.rs`.
   - Config: `cluster.enrollment` (`listen` default `0.0.0.0:4782`, `caCertFile`, `caKeyFile`,
     optional `url`), only with `role: "control"` and `nodeApi`. `Config::enrollment_url()` is
     `url` or `https://<first advertise host>:<listen port>`; the URL's host must be a certificate
     name. The root pin is `ca::pin(caFile)` (`sha256:` + hex SHA-256 of the DER).
   - Listeners: the enrollment endpoint is a second listener with server-only TLS that serves
     only `POST /node/v1/enroll` (the version header applies), not optional client auth on the
-    node API ([security.md](../security.md#the-enrollment-endpoint)). It shows `certFile`'s chain
-    and then the root (`caFile`), so the client can check its pin. `/node/v1/renew` is on the
-    node API (`node_api::router`, handler `join::renew`); the node id is the verified peer's,
-    the hosts come from the node's row. `node_api::ServerIdentity` is the certificate resolver of
-    both listeners: it re-reads the files when their mtime or size changes, every refresh tick (5 s;
-    200 ms in the harness), and keeps the last good pair when they do not match.
+    node API ([security.md](../security.md#the-enrollment-endpoint)), with at most 16 requests at
+    once, 30 s each, 64 KiB bodies, and a generic `500` text (details in the log). It shows
+    `certFile`'s chain and then the root (`caFile`), so the client can check its pin. Hosts must
+    pass `ca::valid_host` (no wildcard; `ca::sign_node` checks it too) and differ from the
+    enrollment URL's host (`config::url_host`). `/node/v1/renew` and `/node/v1/admission` are on
+    the node API (`node_api::router`, handlers `join::renew` and `join::admission`); the node id
+    is the verified peer's, the hosts of a renewal come from the node's row.
+    `node_api::ServerIdentity` is the certificate resolver of both listeners: it re-reads the files
+    when their mtime or size changes, every refresh tick (5 s; 200 ms in the harness), and keeps
+    the last good pair when they do not match.
+  - Node API client: `node_api::Client` makes one `reqwest` client per peer node, with
+    `PeerVerifier` (webpki chain and host name, then the certificate's node id must be the peer
+    meant, then the deny list). `ping`, `renew` and `admission` take the peer's node id.
+    `Peers` (routing) holds the deny list that `node_api::start` refreshes and makes its `Client`
+    again when the node's certificate files change or the deny list grows. `admitted_peer` also
+    refuses a serial on the deny list, for connections opened before the revocation.
   - Renewal: `join::start_renewal` (in `serve`) checks every hour; under 10 days left
     (`RENEW_BEFORE`) it runs `join::renew_now`: a new key, signed locally on a node with
     `cluster.enrollment`, else by an active peer with `capabilities.enrollment` (new field,
-    `false` by default) over `node_api::Client::renew`, at its `advertise` addresses in order.
-    It writes `keyFile` (0600) then `certFile` (0644) through `.<name>.new` and a rename in the
-    same directory. Not reloaded: the store's rqlite client (it reads `store.certFile` at start)
-    and any long-lived `node_api::Client` (it holds the identity it was built with).
+    `false` by default) over `Peers::client`, at its `advertise` addresses in order. It writes
+    the key to `<keyFile>.next` (0600), then `certFile` (0644), each through `.<name>.new` and a
+    rename, then renames the key over `keyFile`; `join::finish_key_swap` (run by
+    `node_api::start` and by `renew_now`) finishes a swap a crash interrupted, or drops a `.next`
+    that does not match `certFile`. Not reloaded: the store's rqlite client (it reads
+    `store.certFile` at start).
   - Raft: `cluster remove` assumes the `rqlited` node id equals the Seiji node id, refuses the
     last voter (`Store::raft_nodes`), and calls `Store::remove_raft_node` (`DELETE /remove`
     `{"id"}`) after the store request; a failure is retried by running `remove` again. A node with
@@ -499,36 +516,41 @@ milestone graph, C6 is done when both are.
   - Admin API: `POST|GET /v1/admin/join-tokens`, `DELETE /v1/admin/join-tokens/{id}`,
     `POST /v1/admin/nodes/{node}/approve`, `DELETE /v1/admin/nodes/{node}`; `created_by` is the
     caller, or `local` for the CLI on the host.
-  - **C6b:** `join::enroll(url, token, ca_pin, node_id, advertise, host_facts) -> Enrollment`
-    (`node_id` empty: `join::node_id_from(hostname)`). It returns `node_id`, `role`, `voter`,
-    `labels`, `state` (`pending`/`active`), `cert_pem` (chain for `nodeApi.certFile`),
-    `not_after`, `root_ca_pem` (`nodeApi.caFile`, its hash already checked), `raft_join` (Raft
-    addresses of the voters, leader first; empty on SQLite), `peers` (`id`, `role`,
-    `advertise`), `models` (`admin::ModelEntry`), `users` (`name`, `os_user`) and `key_pem`
-    (only on the host, never sent). Still for `node join`: pick addresses (`--network`) and check
-    them before calling `enroll`; write the key (0600) and the files in a directory the daemon
-    account owns (renewal rewrites them); write `seiji.json` (`cluster` with the node id, role,
+  - **C6b:** `join::enroll(url, control, token, ca_pin, node_id, advertise, host_facts) ->
+    Enrollment` (`node_id` empty: `join::node_id_from(hostname)`; `control` is the control
+    node's id from `--control`, which the server's certificate must name). It returns `node_id`,
+    `role`, `labels`, `state` (`pending`/`active`), `cert_pem` (chain for `nodeApi.certFile`),
+    `not_after`, `root_ca_pem` (`nodeApi.caFile`, its hash already checked), `peers` (`id`,
+    `role`, `advertise`), `models` (`admin::ModelEntry`), `admission` and `key_pem` (only on the
+    host, never sent). `admission` (`voter`, `raft_join`: Raft addresses of the voters, leader
+    first, empty on SQLite; `users`: `name`, `os_user`) is `None` while the node is `pending`:
+    `node join` then writes the files, starts nothing that joins the store, and polls
+    `node_api::Client::admission(control, addr)` with the new certificate (`409` until approved)
+    before it starts `rqlited` and provisions tenants. Read the token with `join::read_token`
+    (`--token -` from stdin, or a file of mode 600; a token as the argument is refused). Still for
+    `node join`: pick addresses (`--network`) and check them before calling `enroll`; write the
+    key (0600) and the files in a directory the daemon account owns (renewal rewrites them, and
+    `<keyFile>.next` goes beside the key); write `seiji.json` (`cluster` with the node id, role,
     labels, `advertise`, `nodeApi`; `store` pointing at the local `rqlited`; the iOS or Android
     section); start `rqlited -join <raft_join>` (with `-raft-non-voter` when `voter` is false,
     and `-node-id` = the node id, which `cluster remove` relies on); install the services;
     provision the tenant accounts of `users` under `os_user`; wait for the first heartbeat and run
     `doctor --cluster`. `cluster init` must record the control node's own first certificate in
     `node_certs` (add a store method next to `renew_cert`) so `cluster remove` can revoke it, and
-    set `cluster.enrollment`. Consider `--token -` (stdin) so the token leaves the command line.
-    Make the store's rqlite client and rqlited take a renewed certificate (reload, or restart the
-    daemon after `renew_now`), or the node's store access ends when the old certificate expires.
+    set `cluster.enrollment`. Make the store's rqlite client and rqlited take a renewed
+    certificate (reload, or restart the daemon after `renew_now`), or the node's store access
+    ends when the old certificate expires.
   - **With C7 (merged):** both sides of `node_api.rs` are kept (`/node/v1/renew` next to the
     lease routes). Placement (`Pool::live_nodes`) takes only `active` nodes, and a node's own
     admission asserts `node_active`, so a `pending` or `removed` node gets no lease
     (`tests/cluster.rs` `a_pending_node_gets_no_lease_until_approved`). The lease routes of the
     node API (`/node/v1/leases/{id}/boot` and `…/call`) sit behind `admitted_peer`, a route layer
-    that reads the caller's row (`Store::node_state`) at each request and answers `403` unless it
-    is `active` or `draining`; `ping` and `renew` stay open to a `pending` node
-    (`tests/node_api.rs` `only_active_or_draining_nodes_act_on_leases`). A new lease route goes
-    into that sub-router. The node's store access (rqlite) is not gated by its state: C6b decides
-    whether a pending node may reach rqlite. A `node_api::Client` built once keeps the old
-    certificate after a renewal; rebuild it after `join::renew_now` (or per call) before the old
-    one expires.
+    that refuses a revoked serial, then reads the caller's row (`Store::node_state`) at each
+    request and answers `403` unless it is `active` or `draining`; `ping`, `renew` and
+    `admission` stay open to a `pending` node (`tests/node_api.rs`
+    `only_active_or_draining_nodes_act_on_leases`). A new lease route goes into that sub-router.
+    `Peers::post` dials through the per-node client, so a node of the cluster cannot answer for
+    another (`a_node_never_calls_a_peer_whose_certificate_is_revoked`).
 
 #### C6b. Starting and joining a host
 

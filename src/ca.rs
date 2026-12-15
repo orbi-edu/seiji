@@ -164,6 +164,9 @@ pub fn sign_node(
     params.subject_alt_names.push(SanType::DnsName(node_id.try_into()?));
     for host in hosts {
         let host = host.trim_start_matches('[').trim_end_matches(']');
+        if !valid_host(host) {
+            bail!("host {host:?} must be an IP address or a DNS name of [a-zA-Z0-9.-], without a wildcard");
+        }
         let san = match host.parse::<IpAddr>() {
             Ok(ip) => SanType::IpAddress(ip),
             Err(_) => SanType::DnsName(host.try_into().with_context(|| format!("host {host:?} as a DNS name"))?),
@@ -189,6 +192,17 @@ pub fn sign_node(
         chain_pem.push('\n');
     }
     Ok(NodeCert { chain_pem, serial, not_after: params.not_after.unix_timestamp() })
+}
+
+/// A host a node certificate may name: an IP address, or a DNS name of letters, digits, `-`
+/// and `.`, with no empty label and no wildcard.
+pub fn valid_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (!host.is_empty()
+            && host.len() <= 253
+            && host
+                .split('.')
+                .all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')))
 }
 
 /// Who a node certificate names.

@@ -262,11 +262,12 @@ Adding a host takes two commands: one on any admin machine, one on the new host.
 ```sh
 # admin, against the control node:
 seiji cluster token create --role device --labels site=office --ttl 1h
-# prints, once:
-#   sudo seiji node join https://seiji-control.example.com --token sjn_… --ca sha256:…
+# prints the join command and, once, the token:
+#   sudo seiji node join https://seiji-control.example.com --control control-1 --ca sha256:… --token -
+#   token (shown once): sjn_…
 
-# on the new host, as root:
-sudo seiji node join https://seiji-control.example.com --token sjn_… --ca sha256:… --network auto
+# on the new host, as root (the token is pasted at the prompt, never on the command line):
+sudo seiji node join https://seiji-control.example.com --control control-1 --ca sha256:… --token - --network auto
 ```
 
 ```mermaid

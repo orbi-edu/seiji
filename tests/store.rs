@@ -118,7 +118,7 @@ async fn join_token(store: &Store, uses: i64, expires_at: i64, approval_required
 
 /// Enrolls `node` with `token` and a certificate `serial`.
 async fn enroll(store: &Store, token: &str, node: &str, serial: &str) -> anyhow::Result<seiji::store::Joined> {
-    let (advertise, host) = (vec!["10.0.0.9:4781".to_string()], HostFacts::default());
+    let (advertise, host) = (vec![format!("{node}.example.internal:4781")], HostFacts::default());
     let e = Enroll {
         token,
         node_id: node,
@@ -205,7 +205,14 @@ async fn a_pending_node_takes_no_lease_and_a_removed_node_loses_its_certificates
     store.admit(&first, 2).await.unwrap();
 
     // Renewal records the new serial; removal waits for the lease, then revokes both.
-    store.renew_cert("n-p", "s1", "s2", t + 86400, t).await.unwrap();
+    let own = vec!["n-p.example.internal:4781".to_string()];
+    store.renew_cert("n-p", "s1", "s2", t + 86400, t, &own).await.unwrap();
+    // A renewal for a host of another node is refused.
+    let other = join_token(&store, 1, now() + 3600, false).await;
+    enroll(&store, &other, "n-q", "q1").await.unwrap();
+    let theirs = vec!["N-Q.example.internal:4781".to_string()];
+    let err = store.renew_cert("n-p", "s2", "s9", t + 86400, t, &theirs).await.unwrap_err();
+    assert!(format!("{err:#}").contains("assertion hosts_free failed"), "{err:#}");
     let err = store.remove_node("n-p", t).await.unwrap_err();
     assert!(format!("{err:#}").contains("assertion node_idle failed"), "{err:#}");
     assert!(store.end_lease("l_1", "released", t + 60, true).await.unwrap());
@@ -218,7 +225,7 @@ async fn a_pending_node_takes_no_lease_and_a_removed_node_loses_its_certificates
     assert!(format!("{err:#}").contains("assertion node_found failed"), "{err:#}");
 
     // A removed node renews nothing, takes no lease and its id is free again.
-    let err = store.renew_cert("n-p", "s2", "s3", t + 86400, t).await.unwrap_err();
+    let err = store.renew_cert("n-p", "s2", "s3", t + 86400, t, &own).await.unwrap_err();
     assert!(format!("{err:#}").contains("assertion node_enrolled failed"), "{err:#}");
     let mut second = lease("l_2", uid, Platform::Ios, 1, t);
     second.node_id = "n-p".into();

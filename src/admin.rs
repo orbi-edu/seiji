@@ -545,7 +545,8 @@ pub struct NewJoinToken {
     pub entry: JoinTokenEntry,
     /// `sjn_<id>_<secret>`.
     pub token: String,
-    /// `sudo seiji node join <enrollment URL> --token <token> --ca sha256:<root CA>`.
+    /// `sudo seiji node join <enrollment URL> --control <node id> --ca sha256:<root CA> --token -`:
+    /// the command reads the token from stdin, so it is never on a command line.
     pub command: String,
 }
 
@@ -587,7 +588,7 @@ pub async fn create_join_token(
         created_at: at,
     };
     let token = store.create_join_token(&row).await?;
-    let command = format!("sudo seiji node join {url} --token {token} --ca {pin}");
+    let command = format!("sudo seiji node join {url} --control {} --ca {pin} --token -", node.node_id);
     Ok(NewJoinToken { entry: JoinTokenEntry::new(row, at), token, command })
 }
 

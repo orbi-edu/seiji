@@ -870,8 +870,9 @@ async fn cluster_token(at: &Target, cmd: JoinTokenCmd) -> Result<()> {
                 if t.approval_required { ", needs approval" } else { "" },
                 utc(t.expires_at)
             );
-            println!("run this on the new host (the token is shown once):");
+            println!("run this on the new host, and paste the token when it asks:");
             println!("  {}", new.command);
+            println!("token (shown once): {}", new.token);
             return Ok(());
         }
         (at, JoinTokenCmd::List) => {

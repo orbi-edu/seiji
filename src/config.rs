@@ -180,6 +180,17 @@ pub fn address_host(addr: &str) -> Option<&str> {
     Some(host.trim_start_matches('[').trim_end_matches(']'))
 }
 
+/// The host of an `https://` URL, without the brackets of an IPv6 address; `None` for another
+/// scheme.
+pub fn url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    Some(match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Isolation {
@@ -790,11 +801,7 @@ impl Config {
                 }
                 match &e.url {
                     Some(url) => {
-                        let authority = url.strip_prefix("https://").map(|rest| rest.split('/').next().unwrap_or(rest));
-                        let host = authority.map(|a| match a.strip_prefix('[') {
-                            Some(v6) => v6.split(']').next().unwrap_or(v6),
-                            None => a.rsplit_once(':').map_or(a, |(h, _)| h),
-                        });
+                        let host = url_host(url);
                         let names = c.advertise.iter().filter_map(|a| address_host(a));
                         if !host.is_some_and(|h| h == c.node_id || names.clone().any(|n| n == h)) {
                             bail!(

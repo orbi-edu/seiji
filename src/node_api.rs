@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,10 +19,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve::{IncomingStream, Listener};
 use axum::{Json, Router};
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
@@ -133,15 +134,16 @@ impl<T> Answer<T> {
 }
 
 /// Starts the node API when the config has `cluster.nodeApi`; `None` without it. The deny list
-/// is read before the listener opens, then every `deny_list_refresh`. It stops with `shutdown`.
-/// Returns the bound address.
+/// (the one this node's [`Peers`] check servers against) is read before the listener opens,
+/// then every `deny_list_refresh`. It stops with `shutdown`. Returns the bound address.
 pub async fn start(
     pool: &Arc<Pool>,
     deny_list_refresh: Duration,
     shutdown: CancellationToken,
 ) -> Result<Option<SocketAddr>> {
     let Some(api) = pool.config.node().node_api.clone() else { return Ok(None) };
-    let deny = DenyList::default();
+    crate::join::finish_key_swap(&api)?;
+    let deny = pool.peers.deny.clone();
     deny.refresh(&pool.store).await.context("reading the deny list")?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let identity = ServerIdentity::load(&api.cert_file, &api.key_file, None, provider.clone())?;
@@ -190,6 +192,7 @@ fn router(pool: Arc<Pool>) -> Router {
     Router::new()
         .route("/node/v1/ping", get(ping))
         .route("/node/v1/renew", post(crate::join::renew))
+        .route("/node/v1/admission", get(crate::join::admission))
         .merge(leases)
         .layer(axum::middleware::from_fn(check_version))
         .with_state(pool)
@@ -202,13 +205,19 @@ async fn ping(State(pool): State<Arc<Pool>>, ConnectInfo(peer): ConnectInfo<Peer
 /// Lets only a peer whose node row is `active` or `draining` reach the lease routes: a node that
 /// waits for approval (`pending`), a `removed` node and a node without a row act for no user,
 /// whatever certificate they hold. Reads the row at each request, so an approval or a removal
-/// counts at once.
+/// counts at once. A connection whose certificate went on the deny list after its handshake is
+/// refused too, even when the node id is in use again (a node that joined anew).
 async fn admitted_peer(
     State(pool): State<Arc<Pool>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     req: Request,
     next: Next,
 ) -> Response {
+    if pool.peers.deny.contains(&peer.serial) {
+        tracing::info!(peer = %peer.node, serial = %peer.serial, "node API: refused a revoked certificate");
+        return (StatusCode::FORBIDDEN, format!("the certificate {} of node {:?} is revoked", peer.serial, peer.node))
+            .into_response();
+    }
     match pool.store.node_state(&peer.node).await {
         Ok(Some(state)) if state == ACTIVE || state == DRAINING => next.run(req).await,
         Ok(state) => {
@@ -379,6 +388,12 @@ impl DenyList {
         self.0.read().unwrap_or_else(|e| e.into_inner()).contains(serial)
     }
 
+    /// How many serials the list holds. The deny list only grows, so a new size means a new
+    /// revocation.
+    fn len(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     async fn refresh(&self, store: &Store) -> Result<()> {
         let serials = store.revoked_certs().await?.into_iter().map(|r| r.serial).collect();
         *self.0.write().unwrap_or_else(|e| e.into_inner()) = serials;
@@ -490,10 +505,19 @@ struct IdentityFiles {
 /// When and how large each file of a [`ServerIdentity`] was when it was read.
 type Stamp = Vec<Option<(SystemTime, u64)>>;
 
+fn stamp_of<'a>(files: impl IntoIterator<Item = &'a PathBuf>) -> Stamp {
+    files.into_iter().map(|f| std::fs::metadata(f).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
+}
+
+/// Whether the key in `key` belongs to the certificate in `cert`.
+pub(crate) fn pair_matches(cert: &Path, key: &Path) -> bool {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    IdentityFiles { cert: cert.to_path_buf(), key: key.to_path_buf(), extra: None, provider }.read().is_ok()
+}
+
 impl IdentityFiles {
     fn stamp(&self) -> Stamp {
-        let files = [&self.cert, &self.key].into_iter().chain(self.extra.as_ref());
-        files.map(|f| std::fs::metadata(f).ok().and_then(|m| Some((m.modified().ok()?, m.len())))).collect()
+        stamp_of([&self.cert, &self.key].into_iter().chain(self.extra.as_ref()))
     }
 
     fn read(&self) -> Result<Arc<CertifiedKey>> {
@@ -554,28 +578,66 @@ impl ResolvesServerCert for ServerIdentity {
 }
 
 /// A node API client: this node's certificate as its identity, only the cluster root trusted,
-/// the version header on every request.
+/// the version header on every request. Each connection is to one node, named by the caller:
+/// the peer's certificate must chain to the root, name the host dialed, name that node (its CN)
+/// and not be on the deny list, so another node of the cluster cannot answer for it.
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    tls: Arc<ClientTls>,
+    by_node: Arc<StdMutex<HashMap<String, reqwest::Client>>>,
+}
+
+struct ClientTls {
+    provider: Arc<CryptoProvider>,
+    roots: Arc<RootCertStore>,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    deny: DenyList,
 }
 
 impl Client {
+    /// A client with `api`'s identity and an empty deny list.
     pub fn new(api: &NodeApi) -> Result<Self> {
-        let read = |p: &Path| std::fs::read(p).with_context(|| format!("reading {}", p.display()));
-        let roots = reqwest::Certificate::from_pem_bundle(&read(&api.ca_file)?)
-            .with_context(|| format!("loading the CA certificates in {}", api.ca_file.display()))?;
-        let mut pem = read(&api.cert_file)?;
-        pem.push(b'\n');
-        pem.extend(read(&api.key_file)?);
-        let identity = reqwest::Identity::from_pem(&pem)
-            .context("loading cluster.nodeApi.certFile and cluster.nodeApi.keyFile")?;
+        Self::with_deny_list(api, DenyList::default())
+    }
+
+    fn with_deny_list(api: &NodeApi, deny: DenyList) -> Result<Self> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = RootCertStore::empty();
+        for cert in read_certs(&api.ca_file)? {
+            roots.add(cert).with_context(|| format!("reading {}", api.ca_file.display()))?;
+        }
+        let certs = read_certs(&api.cert_file)?;
+        let key = PrivateKeyDer::from_pem_file(&api.key_file)
+            .with_context(|| format!("reading {}", api.key_file.display()))?;
+        CertifiedKey::from_der(certs.clone(), key.clone_key(), &provider)
+            .context("cluster.nodeApi.certFile and cluster.nodeApi.keyFile do not match")?;
+        let tls = ClientTls { provider, roots: Arc::new(roots), certs, key, deny };
+        Ok(Self { tls: Arc::new(tls), by_node: Arc::default() })
+    }
+
+    /// The HTTP client for connections to node `node`, made at the first call.
+    fn http(&self, node: &str) -> Result<reqwest::Client> {
+        let mut by_node = self.by_node.lock().expect("client mutex");
+        if let Some(http) = by_node.get(node) {
+            return Ok(http.clone());
+        }
+        let t = &self.tls;
+        let chain = WebPkiServerVerifier::builder_with_provider(t.roots.clone(), t.provider.clone())
+            .build()
+            .context("the cluster root CA")?;
+        let verifier = PeerVerifier { node: node.to_string(), chain, deny: t.deny.clone() };
+        let tls = rustls::ClientConfig::builder_with_provider(t.provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_client_auth_cert(t.certs.clone(), t.key.clone_key())
+            .context("cluster.nodeApi.certFile and cluster.nodeApi.keyFile")?;
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(HEADER, HeaderValue::from_static(VERSION));
         // No overall timeout: a lease call lasts as long as its run. Each call sets its own.
         let http = reqwest::Client::builder()
-            .tls_certs_only(roots)
-            .identity(identity)
+            .tls_backend_preconfigured(tls)
             .https_only(true)
             .default_headers(headers)
             .user_agent(crate::USER_AGENT)
@@ -583,43 +645,107 @@ impl Client {
             .tcp_keepalive(Duration::from_secs(30))
             .build()
             .context("building the node API client")?;
-        Ok(Self { http })
+        by_node.insert(node.to_string(), http.clone());
+        Ok(http)
     }
 
-    /// `GET /node/v1/ping` on the node at `addr` (`host:port`, one of its `cluster.advertise`).
-    pub async fn ping(&self, addr: &str) -> Result<Ping> {
+    /// `GET /node/v1/ping` on `node` at `addr` (`host:port`, one of its `cluster.advertise`).
+    pub async fn ping(&self, node: &str, addr: &str) -> Result<Ping> {
         let res = self
-            .http
+            .http(node)?
             .get(format!("https://{addr}/node/v1/ping"))
             .timeout(Duration::from_secs(30))
             .send()
             .await
-            .with_context(|| format!("node API at {addr}"))?;
+            .with_context(|| format!("node API of {node} at {addr}"))?;
         let body = answer_body(res, addr).await?;
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the ping"))
     }
 
-    /// `POST /node/v1/renew` on the node at `addr`, a node that holds the enrollment CA: a new
+    /// `POST /node/v1/renew` on `node` at `addr`, a node that holds the enrollment CA: a new
     /// certificate for this node, for the key of `req`.
-    pub async fn renew(&self, addr: &str, req: &crate::join::RenewRequest) -> Result<crate::join::Renewed> {
-        let body = serde_json::to_vec(req)?;
+    pub async fn renew(&self, node: &str, addr: &str, req: &crate::join::RenewRequest) -> Result<crate::join::Renewed> {
         let res = self
-            .http
+            .http(node)?
             .post(format!("https://{addr}/node/v1/renew"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
+            .body(serde_json::to_vec(req)?)
+            .timeout(Duration::from_secs(30))
             .send()
             .await
-            .with_context(|| format!("node API at {addr}"))?;
-        if res.headers().get(HEADER).is_none_or(|v| v != VERSION) {
-            bail!("node API at {addr}: the answer does not speak node API version {VERSION}");
-        }
-        let status = res.status();
-        if !status.is_success() {
-            bail!("node API at {addr}: {status}: {}", res.text().await.unwrap_or_default());
-        }
-        let body = res.bytes().await.with_context(|| format!("node API at {addr}: reading the renewal"))?;
+            .with_context(|| format!("node API of {node} at {addr}"))?;
+        let body = answer_body(res, addr).await?;
         serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the renewal"))
+    }
+
+    /// `GET /node/v1/admission` on `node` at `addr`: what this node needs to join the store,
+    /// once it is approved.
+    pub async fn admission(&self, node: &str, addr: &str) -> Result<crate::join::Admission> {
+        let res = self
+            .http(node)?
+            .get(format!("https://{addr}/node/v1/admission"))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("node API of {node} at {addr}"))?;
+        let body = answer_body(res, addr).await?;
+        serde_json::from_slice(&body).with_context(|| format!("node API at {addr}: reading the admission"))
+    }
+}
+
+/// The server check of a [`Client`] connection to one node: the chain to the root and the host
+/// name (webpki), then the node id the certificate names, then the deny list.
+#[derive(Debug)]
+struct PeerVerifier {
+    node: String,
+    chain: Arc<WebPkiServerVerifier>,
+    deny: DenyList,
+}
+
+impl ServerCertVerifier for PeerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verified = self.chain.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)?;
+        let id = ca::peer_identity(end_entity)
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))?;
+        if id.node_id != self.node {
+            return Err(rustls::Error::General(format!(
+                "the certificate names node {:?}, not node {:?}",
+                id.node_id, self.node
+            )));
+        }
+        if self.deny.contains(&id.serial) {
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Revoked));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.chain.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.chain.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.chain.supported_verify_schemes()
     }
 }
 
@@ -643,22 +769,32 @@ pub struct PeerError {
     pub error: anyhow::Error,
 }
 
-/// This node's way to its peers: the node API client, made at the first call, and the address
-/// that answered last for each peer, tried first next time.
+/// This node's way to its peers: the node API client, the address that answered last for each
+/// peer, tried first next time, and the deny list that the node API reads ([`start`]). The
+/// client is made again when this node's certificate files change (a renewal) and when the
+/// deny list grows, so no open connection outlives the revocation of a peer's certificate.
 #[derive(Default)]
 pub struct Peers {
-    client: OnceLock<Client>,
+    client: StdMutex<Option<(Stamp, usize, Client)>>,
     last: StdMutex<HashMap<String, String>>,
+    deny: DenyList,
 }
 
 impl Peers {
-    fn client(&self, config: &Config) -> Result<&Client> {
-        if let Some(client) = self.client.get() {
-            return Ok(client);
-        }
+    /// The client with this node's current certificate.
+    pub(crate) fn client(&self, config: &Config) -> Result<Client> {
         let api = config.node().node_api.as_ref().context("this node has no cluster.nodeApi to reach other nodes")?;
-        let client = Client::new(api)?;
-        Ok(self.client.get_or_init(|| client))
+        let (stamp, revoked) = (stamp_of([&api.cert_file, &api.key_file]), self.deny.len());
+        let mut cached = self.client.lock().expect("peers mutex");
+        if let Some((made, seen, client)) = cached.as_ref()
+            && *made == stamp
+            && *seen == revoked
+        {
+            return Ok(client.clone());
+        }
+        let client = Client::with_deny_list(api, self.deny.clone())?;
+        *cached = Some((stamp, revoked, client.clone()));
+        Ok(client)
     }
 
     /// Posts `body` as JSON to `path` on `node` and reads its [`Answer`]. Dials the node's
@@ -674,7 +810,7 @@ impl Peers {
         timeout: Duration,
     ) -> Result<Answer<T>, PeerError> {
         let unsent = |error| PeerError { sent: false, error };
-        let client = self.client(config).map_err(unsent)?;
+        let http = self.client(config).and_then(|c| c.http(&node.id)).map_err(unsent)?;
         let body = serde_json::to_vec(body).map_err(|e| unsent(e.into()))?;
         let site = |labels: &std::collections::BTreeMap<String, String>| labels.get("site").cloned();
         let same_site = match (site(&config.node().labels), site(&node.capabilities.labels)) {
@@ -690,8 +826,7 @@ impl Peers {
         }
         let mut failures = Vec::new();
         for addr in addrs {
-            let sent = client
-                .http
+            let sent = http
                 .post(format!("https://{addr}{path}"))
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body.clone())
