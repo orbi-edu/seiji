@@ -382,25 +382,116 @@ impl Sqlite {
 /// Reads use `level=weak`: the leader answers from its own copy once it has checked that it
 /// still leads, so a read can miss a write only while the leadership moves. That is enough:
 /// Seiji decides inside writes (named assertions in the write's transaction), never on a read.
+/// After a write whose outcome is unknown ([`OutcomeUnknown`]), a `level=strong` read tells
+/// whether it applied.
 struct Rqlite {
     http: reqwest::Client,
     /// The base URL, without a trailing `/`.
     url: String,
 }
 
-/// Which failed requests [`Rqlite::post`] sends again, for up to [`RQLITE_RETRY_FOR`].
-#[derive(Clone, Copy, PartialEq)]
+/// What a request is, which decides how [`Rqlite::post`] takes a failed attempt. It sends a
+/// request again for up to [`RQLITE_RETRY_FOR`].
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Retry {
-    /// Reads: after any connection error and any `503` (no leader yet, node not ready).
+    /// A read: again after any failure but a final one.
     Read,
-    /// Writes: only when rqlite provably did not run the request, so that no write applies
-    /// twice. That is when the connection was never made, or when the node answered `503`
-    /// `leader not found`, which it does before it hands the request to Raft.
+    /// A write that must apply once: again only when rqlite provably did not run it. That is
+    /// when the connection was never made, or when the node answered `503` `leader not found`,
+    /// which it does before it hands the request to Raft. Any other failure but a final one may
+    /// come after the write applied: an [`OutcomeUnknown`].
     Write,
+    /// A write that has the same effect when it applies twice: again like a read. It is still an
+    /// [`OutcomeUnknown`] when time runs out after an attempt that may have applied it.
+    Idempotent,
 }
 
 /// Long enough for a Raft election.
 const RQLITE_RETRY_FOR: Duration = Duration::from_secs(5);
+
+/// How current a read must be: rqlite's read consistency level.
+#[derive(Clone, Copy)]
+enum Level {
+    /// The asked node's own copy.
+    None,
+    /// The leader's copy, once it has checked that it still leads.
+    Weak,
+    /// Through the Raft log, so it sees every write that applied.
+    Strong,
+}
+
+/// rqlite may have applied a write without confirming it: the leader committed it and died
+/// before it answered, or the answer was lost. A strong read tells whether it applied.
+#[derive(Debug)]
+struct OutcomeUnknown(String);
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (the write may have applied)", self.0)
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
+fn outcome_unknown(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<OutcomeUnknown>().is_some()
+}
+
+/// What one attempt of a request brought back.
+enum Attempt {
+    /// No connection was made, so rqlite never saw the request. Holds the message.
+    NotSent(String),
+    /// The request went out, but no whole answer came back (a timeout, a reset).
+    NoAnswer(String),
+    Answer(reqwest::StatusCode, bytes::Bytes),
+}
+
+/// Why an attempt failed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Failure {
+    /// rqlite did not run the request, or it is a read: it may go again.
+    Again,
+    /// rqlite may have run the write.
+    Unknown,
+    /// Another attempt would fail the same way: rqlite refused the request (`4xx`), or a read
+    /// failed with an error status other than `503`.
+    Final,
+}
+
+/// One attempt of a `retry` request to the rqlite at `url`: the statements' results, or why it
+/// failed and the message. An [`Retry::Idempotent`] attempt is taken as a write.
+fn take_attempt(
+    url: &str,
+    retry: Retry,
+    attempt: Attempt,
+) -> std::result::Result<Vec<RqliteResult>, (Failure, String)> {
+    let read = retry == Retry::Read;
+    // rqlite got the request: a read may go again, a write may have applied.
+    let doubt = if read { Failure::Again } else { Failure::Unknown };
+    let (status, body) = match attempt {
+        Attempt::NotSent(msg) => return Err((Failure::Again, msg)),
+        Attempt::NoAnswer(msg) => return Err((doubt, msg)),
+        Attempt::Answer(status, body) => (status, body),
+    };
+    if status.is_success() {
+        return match serde_json::from_slice::<RqliteAnswer>(&body) {
+            // The node failed the whole request, for example when it forwarded the request to a
+            // leader that committed it and died before it answered.
+            Ok(RqliteAnswer { error: Some(e), .. }) => Err((doubt, format!("rqlite at {url}: {e}"))),
+            Ok(answer) => Ok(answer.results),
+            Err(e) => Err((doubt, format!("reading rqlite's answer from {url}: {e}"))),
+        };
+    }
+    let text = String::from_utf8_lossy(&body);
+    let failure = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && (read || text.contains("leader not found")) {
+        Failure::Again
+    } else if read || status.is_client_error() {
+        Failure::Final
+    } else {
+        Failure::Unknown
+    };
+    Err((failure, format!("rqlite at {url} answered {status}: {}", text.trim())))
+}
 
 #[derive(serde::Deserialize)]
 struct RqliteAnswer {
@@ -503,9 +594,14 @@ impl Rqlite {
         })
     }
 
-    async fn query(&self, stmt: Stmt) -> Result<Rows> {
+    async fn query(&self, stmt: Stmt, level: Level) -> Result<Rows> {
+        let path = match level {
+            Level::None => "/db/query?level=none&blob_array",
+            Level::Weak => "/db/query?level=weak&blob_array",
+            Level::Strong => "/db/query?level=strong&blob_array",
+        };
         let body = serde_json::to_vec(&[&stmt])?;
-        let mut results = self.post("/db/query?level=weak&blob_array", "application/json", body, Retry::Read).await?;
+        let mut results = self.post(path, "application/json", body, Retry::Read).await?;
         let mut result = results.pop().filter(|_| results.is_empty()).context("rqlite returned no single result")?;
         result.check()?;
         result.rows()
@@ -513,10 +609,11 @@ impl Rqlite {
 
     /// Runs `stmts` in order and returns the first statement error. With `transaction` they are
     /// one Raft entry: all apply or none. Without it, rqlite still runs the statements after a
-    /// failed one, so the store sends one statement per request without a transaction.
-    async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
+    /// failed one, so the store sends one statement per request without a transaction. `retry`
+    /// is [`Retry::Write`] or [`Retry::Idempotent`].
+    async fn execute(&self, stmts: Vec<Stmt>, transaction: bool, retry: Retry) -> Result<Vec<Exec>> {
         let path = if transaction { "/db/execute?transaction&blob_array" } else { "/db/execute?blob_array" };
-        let results = self.post(path, "application/json", serde_json::to_vec(&stmts)?, Retry::Write).await?;
+        let results = self.post(path, "application/json", serde_json::to_vec(&stmts)?, retry).await?;
         let mut out = Vec::with_capacity(stmts.len());
         for mut result in results {
             result.check()?;
@@ -543,7 +640,8 @@ impl Rqlite {
     }
 
     /// Sends `body` to `path`, again after a failure that `retry` allows, and returns the
-    /// statements' results.
+    /// statements' results. A write whose failed attempts may have applied it fails with an
+    /// [`OutcomeUnknown`].
     async fn post(
         &self,
         path: &str,
@@ -555,40 +653,34 @@ impl Rqlite {
         let url = format!("{}{path}", self.url);
         let deadline = Instant::now() + RQLITE_RETRY_FOR;
         let mut pause = Duration::from_millis(50);
+        let mut in_doubt = false;
         loop {
             let sent =
                 self.http.post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
-            let err = match sent.await {
-                Ok(res) if res.status().is_success() => {
-                    let answer: RqliteAnswer = serde_json::from_slice(&res.bytes().await?)
-                        .with_context(|| format!("reading rqlite's answer from {url}"))?;
-                    if let Some(e) = answer.error {
-                        bail!("rqlite: {e}");
-                    }
-                    return Ok(answer.results);
-                }
+            let reaching = |e: reqwest::Error| format!("reaching rqlite at {}: {:#}", self.url, anyhow!(e));
+            let attempt = match sent.await {
                 Ok(res) => {
                     let status = res.status();
-                    let text = res.text().await.unwrap_or_default();
-                    let unavailable = status == reqwest::StatusCode::SERVICE_UNAVAILABLE;
-                    let again = unavailable && (retry == Retry::Read || text.contains("leader not found"));
-                    let err = anyhow!("rqlite at {} answered {status}: {}", self.url, text.trim());
-                    if !again {
-                        return Err(err);
+                    match res.bytes().await {
+                        Ok(answer) => Attempt::Answer(status, answer),
+                        Err(e) => Attempt::NoAnswer(reaching(e)),
                     }
-                    err
                 }
-                Err(e) => {
-                    let again = retry == Retry::Read || e.is_connect();
-                    let err = anyhow!(e).context(format!("reaching rqlite at {}", self.url));
-                    if !again {
-                        return Err(err);
-                    }
-                    err
-                }
+                Err(e) if e.is_connect() => Attempt::NotSent(reaching(e)),
+                Err(e) => Attempt::NoAnswer(reaching(e)),
             };
-            if Instant::now() + pause > deadline {
-                return Err(err);
+            let (failure, msg) = match take_attempt(&self.url, retry, attempt) {
+                Ok(results) => return Ok(results),
+                Err(failed) => failed,
+            };
+            in_doubt |= failure == Failure::Unknown;
+            let again = match failure {
+                Failure::Again => true,
+                Failure::Unknown => retry == Retry::Idempotent,
+                Failure::Final => false,
+            };
+            if !again || Instant::now() + pause > deadline {
+                return Err(if in_doubt { anyhow!(OutcomeUnknown(msg)) } else { anyhow!(msg) });
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_millis(500));
@@ -634,21 +726,38 @@ impl Backend {
     async fn query(&self, stmt: Stmt) -> Result<Rows> {
         match self {
             Backend::Sqlite(db) => db.query(stmt).await,
-            Backend::Rqlite(db) => db.query(stmt).await,
+            Backend::Rqlite(db) => db.query(stmt, Level::Weak).await,
+        }
+    }
+
+    /// A read that sees every write that applied.
+    async fn query_strong(&self, stmt: Stmt) -> Result<Rows> {
+        match self {
+            Backend::Sqlite(db) => db.query(stmt).await,
+            Backend::Rqlite(db) => db.query(stmt, Level::Strong).await,
         }
     }
 
     async fn execute(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
         match self {
             Backend::Sqlite(db) => db.execute(stmts, transaction).await,
-            Backend::Rqlite(db) => db.execute(stmts, transaction).await,
+            Backend::Rqlite(db) => db.execute(stmts, transaction, Retry::Write).await,
+        }
+    }
+
+    /// Like [`Backend::execute`], for statements that have the same effect when they apply twice.
+    async fn execute_idempotent(&self, stmts: Vec<Stmt>, transaction: bool) -> Result<Vec<Exec>> {
+        match self {
+            Backend::Sqlite(db) => db.execute(stmts, transaction).await,
+            Backend::Rqlite(db) => db.execute(stmts, transaction, Retry::Idempotent).await,
         }
     }
 }
 
 /// Refuses an rqlite that runs without foreign keys, which the SQLite backend always enforces.
+/// Asks the local node (`level=none`): foreign keys are a setting of each `rqlited`.
 async fn require_foreign_keys(db: &Rqlite) -> Result<()> {
-    let rows = db.query(Stmt::new("PRAGMA foreign_keys", vec![])).await;
+    let rows = db.query(Stmt::new("PRAGMA foreign_keys", vec![]), Level::None).await;
     let on = first(rows.with_context(|| format!("opening rqlite at {}", db.url))?, |r| i64_at(r, 0))?;
     if on != Some(1) {
         bail!("rqlite at {} runs without foreign keys; start rqlited with -fk", db.url);
@@ -678,12 +787,14 @@ fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
 }
 
 /// `seiji cluster import`: loads the SQLite database `file` into the empty rqlite that `cfg`
-/// names, then brings its schema up to date. Refuses when rqlite holds any table or index.
+/// names, then brings its schema up to date. Refuses when rqlite holds any table or index. When
+/// rqlite cannot say whether the load applied, this is an error; running it again tells, as it
+/// refuses an rqlite that is no longer empty.
 pub async fn import_sqlite(file: &Path, cfg: &config::Store) -> Result<Store> {
     let image = sqlite_image(file)?;
     let db = Rqlite::connect(cfg)?;
     require_foreign_keys(&db).await?;
-    let rows = db.query(Stmt::new("SELECT COUNT(*) FROM sqlite_master", vec![])).await?;
+    let rows = db.query(Stmt::new("SELECT COUNT(*) FROM sqlite_master", vec![]), Level::Weak).await?;
     let objects = first(rows, |r| i64_at(r, 0))?.unwrap_or(0);
     if objects > 0 {
         bail!(
@@ -936,9 +1047,10 @@ impl Store {
 
     /// Creates the first release's tables when they are missing, then applies the migrations the
     /// database lacks. Each migration is one request that asserts the version it starts from, so
-    /// two processes that open the database at once apply it once.
+    /// two processes that open the database at once apply it once, and a request sent again after
+    /// it applied changes nothing.
     async fn migrate(&self) -> Result<()> {
-        self.db.execute(SCHEMA.iter().map(|sql| Stmt::new(*sql, vec![])).collect(), true).await?;
+        self.db.execute_idempotent(SCHEMA.iter().map(|sql| Stmt::new(*sql, vec![])).collect(), true).await?;
         let rows = self.query("SELECT value FROM meta WHERE key = 'schema_version'", vec![]).await?;
         let version = first(rows, |r| i64_at(r, 0))?.context("schema_version missing")?;
         for (from, migration) in (0_i64..).zip(MIGRATIONS).skip(version.max(0) as usize) {
@@ -949,9 +1061,9 @@ impl Store {
             );
             stmts.extend(migration.iter().map(|sql| Stmt::new(*sql, vec![])));
             stmts.push(Stmt::new("UPDATE meta SET value = ?1 WHERE key = 'schema_version'", vec![(from + 1).into()]));
-            match self.db.execute(stmts, true).await {
+            match self.db.execute_idempotent(stmts, true).await {
                 Ok(_) => {}
-                // Another process applied this migration first.
+                // The migration applied already: another process ran it, or an earlier attempt.
                 Err(e) if failed_check(&e) == Some("schema_version") => {}
                 Err(e) => return Err(e.context(format!("migrating the schema to version {}", from + 1))),
             }
@@ -967,6 +1079,32 @@ impl Store {
     async fn execute_one(&self, sql: impl Into<String>, params: Vec<Value>) -> Result<Exec> {
         let mut out = self.db.execute(vec![Stmt::new(sql, params)], false).await?;
         Ok(out.pop().expect("one result per statement"))
+    }
+
+    /// Runs one write statement on its own that has the same effect when it applies twice, so
+    /// rqlite sends it again even after a failure that may have applied it.
+    async fn execute_idempotent(&self, sql: impl Into<String>, params: Vec<Value>) -> Result<Exec> {
+        let mut out = self.db.execute_idempotent(vec![Stmt::new(sql, params)], false).await?;
+        Ok(out.pop().expect("one result per statement"))
+    }
+
+    /// After `err` left a write in doubt ([`OutcomeUnknown`]): the first row of the strong read
+    /// `sql`, which finds a row only when the write applied. Any other error, no row, and a
+    /// failed read are errors.
+    async fn applied<T>(
+        &self,
+        err: anyhow::Error,
+        sql: impl Into<String>,
+        params: Vec<Value>,
+        row: fn(&Row) -> Result<T>,
+    ) -> Result<T> {
+        let Some(OutcomeUnknown(detail)) = err.downcast_ref::<OutcomeUnknown>() else { return Err(err) };
+        let detail = detail.clone();
+        match self.db.query_strong(Stmt::new(sql, params)).await.and_then(|rows| first(rows, row)) {
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => Err(anyhow!("{detail}; the write did not apply")),
+            Err(read) => Err(err.context(format!("reading whether the write applied failed: {read:#}"))),
+        }
     }
 
     // ---- users ----
@@ -1004,7 +1142,12 @@ impl Store {
             Err(e) if failed_check(&e) == Some("seats_left") => {
                 bail!("all {seats} seats are taken; raise `seats` in the config or remove a user")
             }
-            Err(e) => return Err(e.context(format!("adding user {name:?}"))),
+            Err(e) => {
+                // The token is new: its hash finds a user only when this request added it.
+                let sql = format!("SELECT {USER_COLS} FROM users WHERE token_hash = ?1");
+                let user = self.applied(e, sql, vec![hash_token(&token).into()], user_row).await;
+                return user.map(|user| (user, token)).with_context(|| format!("adding user {name:?}"));
+            }
         };
         let user = first(out.pop().expect("one result").returning, user_row)?.context("inserted user missing")?;
         Ok((user, token))
@@ -1030,7 +1173,7 @@ impl Store {
 
     pub async fn set_quota(&self, name: &str, quota: Quota) -> Result<()> {
         let n = self
-            .execute_one(
+            .execute_idempotent(
                 "UPDATE users SET monthly_minutes = ?2, monthly_unlimited = ?3, max_concurrent = ?4, max_lease_minutes = ?5, idle_minutes = ?6, max_builds = ?7 WHERE name = ?1",
                 vec![
                     name.into(),
@@ -1060,7 +1203,7 @@ impl Store {
         max_builds: Option<i64>,
     ) -> Result<bool> {
         let n = self
-            .execute_one(
+            .execute_idempotent(
                 "UPDATE users SET monthly_minutes = ?2, monthly_unlimited = ?3, max_concurrent = ?4, max_builds = ?5 WHERE id = ?1",
                 vec![id.into(), monthly_minutes.into(), monthly_unlimited.into(), max_concurrent.into(), max_builds.into()],
             )
@@ -1071,7 +1214,7 @@ impl Store {
 
     pub async fn set_disabled(&self, name: &str, disabled: bool) -> Result<()> {
         let n = self
-            .execute_one("UPDATE users SET disabled = ?2 WHERE name = ?1", vec![name.into(), disabled.into()])
+            .execute_idempotent("UPDATE users SET disabled = ?2 WHERE name = ?1", vec![name.into(), disabled.into()])
             .await?
             .rows_affected;
         if n == 0 {
@@ -1082,13 +1225,16 @@ impl Store {
 
     pub async fn rotate_token(&self, name: &str) -> Result<String> {
         let token = new_token();
-        let n = self
-            .execute_one(
-                "UPDATE users SET token_hash = ?2 WHERE name = ?1",
-                vec![name.into(), hash_token(&token).into()],
-            )
-            .await?
-            .rows_affected;
+        let params = || vec![name.into(), hash_token(&token).into()];
+        let n = match self.execute_one("UPDATE users SET token_hash = ?2 WHERE name = ?1", params()).await {
+            Ok(out) => out.rows_affected,
+            // The token is new: the user has its hash only when this update applied.
+            Err(e) => {
+                self.applied(e, "SELECT 1 FROM users WHERE name = ?1 AND token_hash = ?2", params(), |_| Ok(()))
+                    .await?;
+                1
+            }
+        };
         if n == 0 {
             bail!("no user {name:?}");
         }
@@ -1096,6 +1242,8 @@ impl Store {
     }
 
     /// Deletes a user and its history; returns its id. Refuses while the user holds devices.
+    /// When rqlite cannot say whether the request applied, this is an error; if it did apply, a
+    /// second call says `no user`, and the user's `apps` and `runs` dirs stay.
     pub async fn remove_user(&self, name: &str) -> Result<i64> {
         const ACTIVE: &str = "FROM leases WHERE user_id = (SELECT id FROM users WHERE name = ?1) AND status != 'ended'";
         let by_name = || vec![Value::from(name)];
@@ -1155,6 +1303,12 @@ impl Store {
     /// leases than `maxConcurrent`; the lease's node is not draining or lost; the platform has
     /// fewer active leases on that node than `capacity`; an Android lease has a console port.
     /// Then it inserts the lease. Returns the owner as it is after admission.
+    ///
+    /// On an error the lease is not active: when rqlite cannot say whether the request applied,
+    /// or reading the owner back fails, `admit` ends the lease unbilled as `boot_failed` (a no-op
+    /// when it was never stored) and asks the agent to try again. Going on with a lease whose
+    /// admission is in doubt would boot during a leader change, when the boot's own writes are
+    /// likely to fail too; ending it bills nothing and frees the slot.
     pub async fn admit(&self, lease: &Lease, capacity: i64) -> Result<User> {
         let (uid, t) = (lease.user_id, lease.started_at);
         let (from, to) = month_window(t);
@@ -1191,10 +1345,27 @@ impl Store {
             ));
         }
         stmts.push(insert_lease(lease));
-        if let Err(e) = self.db.execute(stmts, true).await {
-            return Err(self.admission_refused(e, lease, capacity).await);
+        match self.db.execute(stmts, true).await {
+            Ok(_) => {}
+            Err(e) if outcome_unknown(&e) => return Err(self.undo_admission(lease, e).await),
+            Err(e) => return Err(self.admission_refused(e, lease, capacity).await),
         }
-        self.user_by_id(uid).await?.context("user no longer exists")
+        match self.user_by_id(uid).await {
+            Ok(Some(user)) => Ok(user),
+            Ok(None) => Err(self.undo_admission(lease, anyhow!("user no longer exists")).await),
+            Err(e) => Err(self.undo_admission(lease, e).await),
+        }
+    }
+
+    /// Ends `lease`, whose admission `err` broke, unbilled as `boot_failed`: no device backs it.
+    async fn undo_admission(&self, lease: &Lease, err: anyhow::Error) -> anyhow::Error {
+        match self.end_lease(&lease.id, "boot_failed", now(), false).await {
+            Ok(_) => err.context("the store failed during admission (not billed); try again"),
+            Err(end) => {
+                tracing::warn!(lease = %lease.id, "ending a lease whose admission failed: {end:#}");
+                err.context(format!("the store failed during admission and lease {} may still be active", lease.id))
+            }
+        }
     }
 
     /// The message for an admission that `err` refused. Reads the store again only for the
@@ -1248,7 +1419,7 @@ impl Store {
 
     /// The idle clock starts when the device is usable, not at admission.
     pub async fn mark_ready(&self, id: &str, device_id: &str, at: i64) -> Result<()> {
-        self.execute_one(
+        self.execute_idempotent(
             "UPDATE leases SET status = 'ready', device_id = ?2, last_activity_at = ?3 WHERE id = ?1 AND status = 'booting'",
             vec![id.into(), device_id.into(), at.into()],
         )
@@ -1257,12 +1428,13 @@ impl Store {
     }
 
     pub async fn set_device_id(&self, id: &str, device_id: &str) -> Result<()> {
-        self.execute_one("UPDATE leases SET device_id = ?2 WHERE id = ?1", vec![id.into(), device_id.into()]).await?;
+        self.execute_idempotent("UPDATE leases SET device_id = ?2 WHERE id = ?1", vec![id.into(), device_id.into()])
+            .await?;
         Ok(())
     }
 
     pub async fn touch_lease(&self, id: &str, at: i64) -> Result<()> {
-        self.execute_one(
+        self.execute_idempotent(
             "UPDATE leases SET last_activity_at = ?2 WHERE id = ?1 AND status != 'ended'",
             vec![id.into(), at.into()],
         )
@@ -1271,14 +1443,36 @@ impl Store {
     }
 
     /// Ends a lease. Returns false if it had already ended. A lease that never booted is not billed.
+    ///
+    /// When rqlite cannot say whether the update applied, a strong read of the lease decides:
+    /// ended with this reason, time and billing is this call's end, so the caller deletes the
+    /// device; ended otherwise is another's. Still active means the update did not apply, and it
+    /// goes again (at most three times in all).
     pub async fn end_lease(&self, id: &str, reason: &str, at: i64, billable: bool) -> Result<bool> {
-        let out = self
-            .execute_one(
+        let params = || vec![id.into(), at.into(), reason.into(), billable.into()];
+        let mut tries = 3;
+        loop {
+            let update = self.execute_one(
                 "UPDATE leases SET status = 'ended', ended_at = ?2, end_reason = ?3, billable = ?4 WHERE id = ?1 AND status != 'ended' RETURNING id",
-                vec![id.into(), at.into(), reason.into(), billable.into()],
-            )
-            .await?;
-        Ok(!out.returning.rows.is_empty())
+                params(),
+            );
+            let err = match update.await {
+                Ok(out) => return Ok(!out.returning.rows.is_empty()),
+                Err(e) if outcome_unknown(&e) => e,
+                Err(e) => return Err(e),
+            };
+            let ended = self.db.query_strong(Stmt::new(
+                "SELECT status = 'ended', end_reason IS ?3 AND ended_at IS ?2 AND billable = ?4 FROM leases WHERE id = ?1",
+                params(),
+            ));
+            match ended.await.and_then(|rows| first(rows, |r| Ok((i64_at(r, 0)? != 0, i64_at(r, 1)? != 0)))) {
+                Ok(None) => return Ok(false),
+                Ok(Some((true, ours))) => return Ok(ours),
+                Ok(Some((false, _))) if tries > 1 => tries -= 1,
+                Ok(Some((false, _))) => return Err(err),
+                Err(read) => return Err(err.context(format!("reading whether the lease ended failed: {read:#}"))),
+            }
+        }
     }
 
     pub async fn lease(&self, id: &str) -> Result<Option<Lease>> {
@@ -1305,7 +1499,7 @@ impl Store {
     /// Writes the node's row. A new row starts `active`; an existing row keeps its state, so a
     /// drain outlives the node's heartbeats. `heartbeat_at` comes from the database clock.
     pub async fn heartbeat(&self, beat: &Beat) -> Result<()> {
-        self.execute_one(
+        self.execute_idempotent(
             "INSERT INTO nodes (id, advertise, public_url, capabilities, commit_sha, state, heartbeat_at, started_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 'active', unixepoch(), ?6)
              ON CONFLICT (id) DO UPDATE SET advertise = excluded.advertise, public_url = excluded.public_url,
@@ -1330,7 +1524,8 @@ impl Store {
 
     /// Sets a node's state (`active`, `draining`). Returns false when there is no such node.
     pub async fn set_node_state(&self, id: &str, state: &str) -> Result<bool> {
-        let out = self.execute_one("UPDATE nodes SET state = ?2 WHERE id = ?1", vec![id.into(), state.into()]).await?;
+        let out =
+            self.execute_idempotent("UPDATE nodes SET state = ?2 WHERE id = ?1", vec![id.into(), state.into()]).await?;
         Ok(out.rows_affected > 0)
     }
 
@@ -1354,6 +1549,8 @@ impl Store {
     }
 
     /// Fills the catalog with `models` when it is empty. Returns false when it was not empty.
+    /// When rqlite cannot say whether the request applied, this is an error; `seiji serve` then
+    /// stops, and the next start finds the catalog filled or empty.
     pub async fn seed_models(&self, models: &[CatalogModel]) -> Result<bool> {
         if models.is_empty() {
             return Ok(false);
@@ -1378,13 +1575,22 @@ impl Store {
             stmt.sql.push_str(" ON CONFLICT (name) DO UPDATE SET platform = excluded.platform, spec = excluded.spec");
             stmt
         };
-        self.db.execute(models.iter().map(upsert).collect(), true).await.context("writing the model catalog")?;
+        let stmts = models.iter().map(upsert).collect();
+        self.db.execute_idempotent(stmts, true).await.context("writing the model catalog")?;
         Ok(())
     }
 
     /// Removes a model from the catalog. Returns false when there is no such model.
     pub async fn remove_model(&self, name: &str) -> Result<bool> {
-        Ok(self.execute_one("DELETE FROM models WHERE name = ?1", vec![name.into()]).await?.rows_affected > 0)
+        match self.execute_one("DELETE FROM models WHERE name = ?1", vec![name.into()]).await {
+            Ok(out) => Ok(out.rows_affected > 0),
+            // When rqlite cannot say whether the delete applied, a model that is gone counts as
+            // removed.
+            Err(e) => {
+                let gone = "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM models WHERE name = ?1)";
+                self.applied(e, gone, vec![name.into()], |_| Ok(true)).await
+            }
+        }
     }
 
     // ---- apps ----
@@ -1395,7 +1601,7 @@ impl Store {
     }
 
     pub async fn insert_app(&self, app: &App) -> Result<()> {
-        self.execute_one(
+        let inserted = self.execute_one(
             "INSERT INTO apps (id, user_id, filename, path, size, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             vec![
                 app.id.clone().into(),
@@ -1405,8 +1611,11 @@ impl Store {
                 app.size.into(),
                 now().into(),
             ],
-        )
-        .await?;
+        );
+        if let Err(e) = inserted.await {
+            // The id is new: a row has it only when this insert applied.
+            self.applied(e, "SELECT 1 FROM apps WHERE id = ?1", vec![app.id.clone().into()], |_| Ok(())).await?;
+        }
         Ok(())
     }
 
@@ -1418,7 +1627,9 @@ impl Store {
         first(rows.await?, app_row)
     }
 
-    /// Removes and returns the user's app `id`; `None` when the user has no such app.
+    /// Removes and returns the user's app `id`; `None` when the user has no such app. When rqlite
+    /// cannot say whether the delete applied, this is an error; if it did apply, the build's files
+    /// stay on disk.
     pub async fn take_app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
         let out = self.execute_one(
             "DELETE FROM apps WHERE id = ?1 AND user_id = ?2 RETURNING id, user_id, filename, path, size",
@@ -1427,7 +1638,8 @@ impl Store {
         first(out.await?.returning, app_row)
     }
 
-    /// Removes and returns the apps that arrived before `before`.
+    /// Removes and returns the apps that arrived before `before`. When rqlite cannot say whether
+    /// the delete applied, this is an error; if it did apply, those builds' files stay on disk.
     pub async fn take_apps_before(&self, before: i64) -> Result<Vec<App>> {
         let out = self.execute_one(
             "DELETE FROM apps WHERE created_at < ?1 RETURNING id, user_id, filename, path, size",
@@ -1439,7 +1651,7 @@ impl Store {
     // ---- runs ----
 
     pub async fn insert_run(&self, run: &RunRow) -> Result<()> {
-        self.execute_one(
+        let inserted = self.execute_one(
             "INSERT INTO runs (id, user_id, lease_id, kind, name, tags, status, started_at, summary)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             vec![
@@ -1453,13 +1665,16 @@ impl Store {
                 run.started_at.into(),
                 run.summary.clone().into(),
             ],
-        )
-        .await?;
+        );
+        if let Err(e) = inserted.await {
+            // The id is new: a row has it only when this insert applied.
+            self.applied(e, "SELECT 1 FROM runs WHERE id = ?1", vec![run.id.clone().into()], |_| Ok(())).await?;
+        }
         Ok(())
     }
 
     pub async fn finish_run(&self, id: &str, status: &str, ended_at: i64, bytes: i64, summary: &str) -> Result<()> {
-        self.execute_one(
+        self.execute_idempotent(
             "UPDATE runs SET status = ?2, ended_at = ?3, bytes = ?4, summary = ?5 WHERE id = ?1",
             vec![id.into(), status.into(), ended_at.into(), bytes.into(), summary.into()],
         )
@@ -1494,7 +1709,8 @@ impl Store {
         i64_at(&rows.await?.rows[0], 0)
     }
 
-    /// Removes and returns the runs that ended before `before`.
+    /// Removes and returns the runs that ended before `before`. When rqlite cannot say whether
+    /// the delete applied, this is an error; if it did apply, those runs' files stay on disk.
     pub async fn take_runs_before(&self, before: i64) -> Result<Vec<RunRow>> {
         let out = self.execute_one(
             format!("DELETE FROM runs WHERE ended_at IS NOT NULL AND ended_at < ?1 RETURNING {RUN_COLS}"),
@@ -1504,6 +1720,9 @@ impl Store {
     }
 
     /// After a restart no run of this node is still executing: marks them `error` and returns them.
+    /// When rqlite cannot say whether the update applied, this is an error and `seiji serve`
+    /// stops; if it did apply, the next start finds no running run, and those runs keep the
+    /// manifest they had.
     pub async fn fail_running_runs(&self, at: i64, node_id: &str) -> Result<Vec<RunRow>> {
         let out = self.execute_one(
             format!(
@@ -1517,7 +1736,7 @@ impl Store {
     }
 
     pub async fn set_run_bytes(&self, id: &str, bytes: i64) -> Result<()> {
-        self.execute_one("UPDATE runs SET bytes = ?2 WHERE id = ?1", vec![id.into(), bytes.into()]).await?;
+        self.execute_idempotent("UPDATE runs SET bytes = ?2 WHERE id = ?1", vec![id.into(), bytes.into()]).await?;
         Ok(())
     }
 }
@@ -1557,4 +1776,56 @@ fn run_row(r: &Row) -> Result<RunRow> {
         bytes: i64_at(r, 9)?,
         summary: opt_text_at(r, 10)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const URL: &str = "http://rqlite";
+    const RESULTS: &str = r#"{"results":[{"last_insert_id":1,"rows_affected":1}]}"#;
+    const STATEMENT_ERROR: &str = r#"{"results":[{"error":"UNIQUE constraint failed: users.name"}]}"#;
+    const FORWARDING: &str = r#"{"error":"forwarding to the leader: connection refused"}"#;
+
+    fn answer(status: u16, body: &'static str) -> Attempt {
+        Attempt::Answer(reqwest::StatusCode::from_u16(status).unwrap(), bytes::Bytes::from_static(body.as_bytes()))
+    }
+
+    /// `None` when the attempt brought results, else why it failed.
+    fn failure(retry: Retry, attempt: Attempt) -> Option<Failure> {
+        take_attempt(URL, retry, attempt).err().map(|(failure, _)| failure)
+    }
+
+    #[test]
+    fn a_read_goes_again_after_any_failure_but_a_final_one() {
+        let read = |attempt| failure(Retry::Read, attempt);
+        assert_eq!(read(answer(200, RESULTS)), None);
+        assert_eq!(read(answer(200, STATEMENT_ERROR)), None, "a statement's error is the caller's");
+        assert_eq!(read(Attempt::NotSent("connection refused".into())), Some(Failure::Again));
+        assert_eq!(read(Attempt::NoAnswer("timed out".into())), Some(Failure::Again));
+        assert_eq!(read(answer(200, FORWARDING)), Some(Failure::Again));
+        assert_eq!(read(answer(200, r#"{"resu"#)), Some(Failure::Again));
+        assert_eq!(read(answer(503, "leader not found")), Some(Failure::Again));
+        assert_eq!(read(answer(503, "store not ready")), Some(Failure::Again));
+        assert_eq!(read(answer(500, "internal error")), Some(Failure::Final));
+        assert_eq!(read(answer(401, "unauthorized")), Some(Failure::Final));
+    }
+
+    #[test]
+    fn a_write_goes_again_only_when_it_did_not_run() {
+        for retry in [Retry::Write, Retry::Idempotent] {
+            let write = |attempt| failure(retry, attempt);
+            assert_eq!(write(answer(200, RESULTS)), None);
+            assert_eq!(write(answer(200, STATEMENT_ERROR)), None, "a statement's error is the caller's");
+            assert_eq!(write(Attempt::NotSent("connection refused".into())), Some(Failure::Again));
+            assert_eq!(write(answer(503, "leader not found")), Some(Failure::Again));
+            assert_eq!(write(Attempt::NoAnswer("timed out".into())), Some(Failure::Unknown));
+            assert_eq!(write(answer(200, FORWARDING)), Some(Failure::Unknown));
+            assert_eq!(write(answer(200, r#"{"resu"#)), Some(Failure::Unknown));
+            assert_eq!(write(answer(503, "store not ready")), Some(Failure::Unknown));
+            assert_eq!(write(answer(500, "internal error")), Some(Failure::Unknown));
+            assert_eq!(write(answer(400, "bad request")), Some(Failure::Final));
+            assert_eq!(write(answer(401, "remote Execute not authorized")), Some(Failure::Final));
+        }
+    }
 }

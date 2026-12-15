@@ -1,7 +1,7 @@
 //! The store's single-request writes, straight against `Store` with no `Pool` lock: admission,
 //! ending a lease, removing a user and the schema migrations, on SQLite and on rqlite. Then what
-//! only rqlite has: a three-node cluster that loses voters, mutual TLS, and the import of a
-//! single host's SQLite file.
+//! only rqlite has: a three-node cluster that loses voters, mutual TLS, the import of a single
+//! host's SQLite file, reads and writes whose answer a follower lost, and the foreign-key check.
 
 mod common;
 
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use common::db::{Rqlited, TestDb, Tls, rqlite_available};
+use common::db::{Fault, Rqlited, TestDb, Tls, rqlite_available};
 use seiji::config::{Platform, Quota, StoreKind};
 use seiji::store::{Lease, LeaseStatus, RunRow, Store, parse_month};
 
@@ -426,7 +426,7 @@ async fn rqlite_over_mutual_tls_needs_the_client_certificate() {
         eprintln!("skipped: openssl could not make the test certificates");
         return;
     };
-    let node = Rqlited::start_with("n1", None, Some(tls)).await;
+    let node = Rqlited::start_with("n1", None, Some(tls), true).await;
     let cfg = node.store_config();
     let store = Store::open_rqlite(&cfg).await.unwrap();
     let alice = user(&store, "alice", QUOTA).await;
@@ -501,4 +501,79 @@ async fn a_sqlite_database_imports_into_an_empty_rqlite_once() {
     let err = String::from_utf8_lossy(&again.stderr);
     assert!(err.contains("is not empty") && err.contains("import only into an empty rqlite"), "{err}");
     assert_eq!(store.users().await.unwrap().len(), 1);
+}
+
+/// A follower whose forwarding to its leader fails answers `200` with a top-level error; a read
+/// waits that out like any other failed read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rqlite_reads_wait_out_a_follower_that_cannot_reach_its_leader() {
+    if !rqlite_available() {
+        return;
+    }
+    let mut node = Rqlited::start("n1", None).await;
+    let faults = node.front().await;
+    let store = Store::open_rqlite(&node.store_config()).await.unwrap();
+    user(&store, "alice", QUOTA).await;
+    faults.add(Fault { path: "/db/query", body: "FROM users", applied: false, times: 3 });
+    assert_eq!(store.user_by_name("alice").await.unwrap().map(|u| u.name).as_deref(), Some("alice"));
+    assert_eq!(faults.left(), 0);
+}
+
+/// Writes whose answer is lost after the leader applied them: a strong read finds what they did,
+/// or an idempotent write goes again. A write that provably did not apply stays an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rqlite_writes_whose_answer_is_lost_settle() {
+    if !rqlite_available() {
+        return;
+    }
+    let mut node = Rqlited::start("n1", None).await;
+    let faults = node.front().await;
+    let store = Store::open_rqlite(&node.store_config()).await.unwrap();
+    let applied = |body| Fault { path: "/db/execute", body, applied: true, times: 1 };
+
+    faults.add(applied("INSERT INTO users"));
+    let (bob, token) = store.add_user("bob", None, QUOTA, 10).await.unwrap();
+    assert_eq!(store.user_by_token(&token).await.unwrap().map(|u| u.id), Some(bob.id));
+    faults.add(applied("SET token_hash"));
+    let token = store.rotate_token("bob").await.unwrap();
+    assert_eq!(store.user_by_token(&token).await.unwrap().map(|u| u.id), Some(bob.id));
+
+    let t = mid_month();
+    let run = RunRow {
+        id: "r_1".into(),
+        user_id: bob.id,
+        lease_id: "l_1".into(),
+        kind: "actions".into(),
+        name: None,
+        tags: vec![],
+        status: "running".into(),
+        started_at: t,
+        ended_at: None,
+        bytes: 0,
+        summary: None,
+    };
+    faults.add(applied("INSERT INTO runs"));
+    store.insert_run(&run).await.unwrap();
+    faults.add(applied("UPDATE runs SET status"));
+    store.finish_run("r_1", "passed", t + 60, 10, "1 step passed").await.unwrap();
+    assert_eq!(store.run("r_1", bob.id).await.unwrap().unwrap().status, "passed");
+    assert_eq!(faults.left(), 0);
+
+    faults.add(Fault { path: "/db/execute", body: "INSERT INTO users", applied: false, times: 1 });
+    let lost = store.add_user("carol", None, QUOTA, 10).await.unwrap_err();
+    assert!(format!("{lost:#}").contains("forwarding to the leader failed"), "{lost:#}");
+    assert!(store.user_by_name("carol").await.unwrap().is_none());
+}
+
+/// Each host checks its own `rqlited`: a read at the default level would ask the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rqlite_without_foreign_keys_on_the_local_node_is_refused() {
+    if !rqlite_available() {
+        return;
+    }
+    let n1 = Rqlited::start("n1", None).await;
+    let n2 = Rqlited::start_with("n2", Some(&n1.raft), None, false).await;
+    Store::open_rqlite(&n1.store_config()).await.unwrap();
+    let refused = Store::open_rqlite(&n2.store_config()).await.err().expect("a node without -fk was accepted");
+    assert!(format!("{refused:#}").contains("runs without foreign keys"), "{refused:#}");
 }

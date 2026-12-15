@@ -54,6 +54,7 @@
 | C1 | done | #47 | Backend is the private `Sqlite` in `store.rs` (`Stmt::new(sql, params)`, `Value` with `From` for `i64`, `bool`, `&str`, `String`, `Option<T>`). Store helpers: `query`, `execute_one` (one statement, no transaction), `db.execute(stmts, transaction)`. Decoders: `i64_at`, `opt_i64_at`, `text_at`, `opt_text_at`, `first`, `decode`. `rows_affected` uses `changes()`; `returning` is filled when the statement yields columns. Still read-then-write for C2: `add_user` (seat count, then `INSERT … RETURNING` in a transaction), `remove_user` (id and active-lease checks, then four deletes in one transaction), and the evidence quota in `Pool::record` (stored bytes are read before the reservation lock, which is a std mutex). `Store::open` and migrations stay sync on the raw connection. |
 | C2 | done | #49 | `assertion(name, cond, params)` in `store.rs` gives the three statements of a named check; `cond` is a one-column `SELECT`, and no row counts as false. `Sqlite::execute` turns the error text `CHECK constraint failed: <name>` into `CheckFailed(name)`; `failed_check(&err)` reads it back. `Store::admit(lease, capacity)` is the whole admission (checks `user_exists`, `user_enabled`, `budget_left`, `concurrency_left`, `capacity_left`, `console_port_found` for Android, then the insert); a refusal reads the store again only for the message. `Pool::acquire` resolves the account before the lock; the lock covers active leases, port choice, `admit` and the runtime insert. `set_admin_limits` no longer takes the lock. `Store::open` is async and migrates through `db.execute`: `SCHEMA` is the first release, `MIGRATIONS[i]` raises `meta.schema_version` from `i` to `i + 1` (now 3; 2 is the partial unique port indexes). Append only. Evidence: a tokio `evidence_gate` serializes reservations, which read the reserved bytes before the stored bytes (may double count a run that ends in between, never misses one). **C3:** rqlite must run, in one transactional `/db/execute`: `CREATE TEMP TABLE` / `INSERT` / `DROP TABLE` (temp tables roll back with the request), named `CHECK` failures with the same error text, `RETURNING` (`end_lease`, `add_user`, `remove_user`, `take_*`), DDL (`ALTER TABLE`, `CREATE INDEX`), and `pragma_table_info` (the `meta` bootstrap). **C4:** with `leases.node_id`, a new migration replaces `leases_driver_port` and `leases_console_port` with indexes on `(node_id, port)`; `meta` is a key/value table for further keys. |
 | C3 | done | #52 | `store` section (`kind`, `url`, TLS files); `Store::open(&Config)`; reads `level=weak`; writes retried only when provably not run; tests pick the backend with `SEIJI_TEST_STORE`; see [C3 notes](#c3-rqlite-backend) |
+| C3b | done | | Review fixes of the rqlite backend: a write rqlite may have applied is an `OutcomeUnknown`; `admit` ends such a lease unbilled, `end_lease` settles with a strong read; idempotent writes go again; reads wait out a forwarding error; the foreign-key check asks the local node; see [C3b notes](#c3-rqlite-backend) |
 | C4 | done | | Schema 4: `leases.node_id` (default `local`), `nodes`, `models`, ports unique per `(node_id, port)`. `src/cluster.rs`: `ModelSpec`, `CatalogModel`, `Capabilities`, `Pool::refresh_catalog`/`offered`/`catalog_model`, `cluster::start`. Admission asserts `node_active` and counts capacity per node; recovery, reaper and shutdown act on the node's own leases. Also fixes the C2 acquire/release race. See [C4 notes](#c4-nodes-heartbeat-and-the-model-catalog) |
 | C5 | not started | | |
 | C6 | not started | | |
@@ -247,11 +248,12 @@ Behaviour does not change.
     `cluster`.
   - Reads are `level=weak` (the leader answers after checking it leads). A store method that must
     see the latest state puts its condition into a write (assertion, `WHERE`, `RETURNING`).
-  - Retry rule (`Retry` in `store.rs`, 5 s, backoff to 500 ms): a read after any connection error
-    or `503`; a write only after a connect error or `503 leader not found` (rqlite answers that
-    before Raft sees the request). A write that may have run is an error to the caller. During a
-    leader change a follower may still forward to the dead leader, so a few writes fail before a
-    new leader is known (the three-node test retries at test level).
+  - Retry rule (`Retry` in `store.rs`, 5 s, backoff to 500 ms): a read after any connection error,
+    lost answer, `503` or `200` with a top-level `error`; a write only after a connect error or
+    `503 leader not found` (rqlite answers that before Raft sees the request); an idempotent write
+    like a read. During a leader change a follower may still forward to the dead leader, so a few
+    writes fail before a new leader is known (the three-node test retries at test level). See
+    **C3b** below for writes that may have run.
   - Without `?transaction`, rqlite runs the statements after a failed one: send one statement per
     request without a transaction (as `execute_one` does).
   - Values go out with `serde::Serialize` for `Stmt` (`[sql, params…]`) and `Value` (BLOB as a
@@ -269,7 +271,8 @@ Behaviour does not change.
     the other `cluster` subcommands.
   - Tests: `tests/common/db.rs` has `TestDb` (the SQLite file or a fresh `rqlited`), `Rqlited`
     (free ports, temp dir, `-fk`, killed on drop; `start(id, join)` joins by Raft address;
-    `start_with(…, Some(Tls))` for HTTPS with client certificates) and `rqlite_available()`.
+    `start_with(id, join, Some(Tls), fk)` for HTTPS with client certificates or without `-fk`)
+    and `rqlite_available()`.
     `setup` honours `SEIJI_TEST_STORE=rqlite` (one `rqlited` per test; it fails without
     `rqlited`); `env.db.exec`/`exec_batch`/`query_i64` replace direct `rusqlite` writes in tests.
     `tests/store.rs` runs its tests as `<name>::sqlite` and `<name>::rqlite` (`on_both_backends!`).
@@ -281,6 +284,33 @@ Behaviour does not change.
   - **C5/C6:** the `rqlited` that `cluster init` and `node join` install needs `-fk`, and on a
     device host `-http-verify-client` with the node's certificate as `store.certFile`: tenant
     processes reach loopback ([security.md](../security.md#filesystem-layout-and-permissions)).
+  - **C3b (review fixes):**
+    - `Rqlite::post` takes each attempt with `take_attempt` (unit-tested): `Again`, `Final`, or
+      `Unknown` for a write that may have applied (a lost answer, a `200` with a top-level
+      `error`, a `5xx` other than `503 leader not found`). `4xx` is final: rqlite did not run it.
+      A write that may have applied fails with the private `OutcomeUnknown` (`outcome_unknown(&e)`).
+    - `Retry::Idempotent` (`Store::execute_idempotent`, `Backend::execute_idempotent`) sends again
+      after `Unknown`: `mark_ready`, `set_device_id`, `touch_lease`, the user setters,
+      `heartbeat`, `set_node_state`, `set_models`, `finish_run`, `set_run_bytes`, the schema and
+      migrations. A new write that has the same effect twice should use it; any other write keeps
+      `execute_one` and handles `OutcomeUnknown` or documents it.
+    - `Backend::query_strong` (`level=strong`) after an unknown outcome; `Store::applied(err, sql,
+      params, row)` turns a strong read that finds a row into success (`add_user` by token hash,
+      `rotate_token`, `insert_app`, `insert_run`, `remove_model`). `end_lease` counts `ended` with
+      its reason, `ended_at` and billing as its own and sends again while the lease is active
+      (three tries). `admit` ends the lease unbilled as `boot_failed` (`undo_admission`) after an
+      unknown outcome or a failed read of the owner; `Pool::acquire` no longer ends it. `release`
+      reads the owner before `end_lease`, so an ended lease always gets its device deleted.
+    - Left as errors (architecture.md, Store backends): `remove_user`, `take_*` (files of the
+      deleted rows stay), `seed_models`, `fail_running_runs`, `/db/load`.
+    - `require_foreign_keys` reads with `level=none`. The test harness checks `/status`
+      (`store.dir` under the node's temp dir) after `/readyz`, so it never takes another test's
+      `rqlited` on a reused port. `Rqlited::front` (a fake follower with `Fault`s) and
+      `setup_on(TestDb, capacity)` test the outcomes.
+    - **C8/C9:** when `undo_admission`'s own `end_lease` fails (no leader for longer than the
+      retries), the lease stays `booting` and billed until `max_lease_duration` or a restart. A
+      sweep of such leases cannot rely on the runtime entry alone: `release` removes it while the
+      boot still runs.
 
 ### C4. Nodes, heartbeat and the model catalog
 
@@ -338,9 +368,9 @@ Behaviour does not change.
     nodes). `seiji cluster status` adds `raft leader`, `raft voters` and `raft replicas` from
     rqlite's `/nodes?nonvoters&ver=2` (`Store::raft_nodes`); C6's `doctor --cluster` can reuse it.
   - Acquire/release race (found in review of C2): `acquire` now registers the runtime and holds the
-    op lock before `admit`, and removes it (and ends a committed lease as unbilled `boot_failed`)
-    when `admit` fails. `tests/e2e.rs` `a_release_during_admission_never_orphans_a_device` fails
-    in round 0 on the old order.
+    op lock before `admit`, and removes it when `admit` fails (since C3b `admit` itself ends a
+    lease it may have stored, unbilled). `tests/e2e.rs`
+    `a_release_during_admission_never_orphans_a_device` fails in round 0 on the old order.
 
 ### C5. Cluster CA and the node API
 

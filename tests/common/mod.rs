@@ -452,7 +452,16 @@ async fn start_node(config: &Value, base: &Path, fake: FakeDevices, shutdown: &C
 pub async fn setup_with(ios_capacity: i64, extra: Value) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let db = TestDb::from_env(dir.path().join("data").join("seiji.db")).await;
-    let config = test_config(dir.path(), ios_capacity, &extra, &db);
+    setup_in(dir, db, ios_capacity, &extra).await
+}
+
+/// Like [`setup`], on `db`.
+pub async fn setup_on(db: TestDb, ios_capacity: i64) -> Env {
+    setup_in(tempfile::tempdir().unwrap(), db, ios_capacity, &json!({})).await
+}
+
+async fn setup_in(dir: tempfile::TempDir, db: TestDb, ios_capacity: i64, extra: &Value) -> Env {
+    let config = test_config(dir.path(), ios_capacity, extra, &db);
     let shutdown = CancellationToken::new();
     let Node { pool, fake, url } = start_node(&config, dir.path(), FakeDevices::default(), &shutdown).await;
     Env { _dir: dir, pool, fake, url, db, shutdown }

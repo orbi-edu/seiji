@@ -43,6 +43,53 @@ async fn a_release_during_admission_never_orphans_a_device() {
     }
 }
 
+/// A store on one `rqlited` behind a fake follower, and the follower's faults. `None` without
+/// `rqlited`.
+async fn setup_behind_a_follower() -> Option<(Env, common::db::Faults)> {
+    if !common::db::rqlite_available() {
+        return None;
+    }
+    let mut node = common::db::Rqlited::start("n1", None).await;
+    let faults = node.front().await;
+    Some((setup_on(TestDb::Rqlite(Box::new(node)), 2).await, faults))
+}
+
+/// The leader commits the admission and dies before it answers, so the follower answers with a
+/// forwarding error, and once more for the next write while a new leader is elected. The acquire
+/// fails, its lease ends unbilled as `boot_failed`, and the slot is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admission_whose_answer_is_lost_ends_unbilled() {
+    let Some((env, faults)) = setup_behind_a_follower().await else { return };
+    add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    faults.add(common::db::Fault { path: "/db/execute", body: "INSERT INTO leases", applied: true, times: 1 });
+    faults.add(common::db::Fault { path: "/db/execute", body: "SET status = 'ended'", applied: false, times: 1 });
+    let err = env.pool.acquire(&user, Platform::Ios, None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("not billed"), "{err:#}");
+    assert_eq!(faults.left(), 0);
+    let sql = "SELECT COUNT(*) FROM leases WHERE status = 'ended' AND end_reason = 'boot_failed' AND billable = 0";
+    assert_eq!(env.db.query_i64(sql, json!([])).await, 1);
+    assert!(env.fake.live.lock().unwrap().is_empty());
+    // maxConcurrent is 1: the next acquire gets the slot.
+    assert_eq!(env.pool.acquire(&user, Platform::Ios, None).await.unwrap().status, "ready");
+}
+
+/// The leader commits a release's `end_lease` and dies before it answers: the release still
+/// succeeds and deletes the device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_whose_answer_is_lost_deletes_the_device() {
+    let Some((env, faults)) = setup_behind_a_follower().await else { return };
+    add_user(&env, "alice", QUOTA).await;
+    let user = env.pool.store.user_by_name("alice").await.unwrap().unwrap();
+    let view = env.pool.acquire(&user, Platform::Ios, None).await.unwrap();
+    faults.add(common::db::Fault { path: "/db/execute", body: "SET status = 'ended'", applied: true, times: 1 });
+    env.pool.release_for(&user, None).await.unwrap();
+    assert_eq!(faults.left(), 0);
+    assert!(env.fake.live.lock().unwrap().is_empty(), "the device outlived its lease");
+    let lease = env.pool.store.lease(&view.lease_id).await.unwrap().unwrap();
+    assert_eq!((lease.status, lease.end_reason.as_deref()), (LeaseStatus::Ended, Some("released")));
+}
+
 #[tokio::test]
 async fn rejects_missing_and_wrong_tokens() {
     let env = setup(2).await;
