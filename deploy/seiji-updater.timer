@@ -1,0 +1,12 @@
+# /etc/systemd/system/seiji-updater.timer: starts seiji-updater.service every 15 minutes.
+#   sudo systemctl enable --now seiji-updater.timer
+[Unit]
+Description=Seiji root updater, every 15 minutes
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

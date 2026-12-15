@@ -1,6 +1,6 @@
 # Security model
 
-This document describes the trust boundaries of Seiji, the path of each credential, the invariants of the root helpers, the file and network exposure, the risks of Maestro flows, XCTest bundles and builds, the handling of recorded evidence, the viewer, the tunnels of `seiji forward`, the cluster CA and the node API, release signing, and the known limits. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
+This document describes the trust boundaries of Seiji, the path of each credential, the invariants of the root helpers, the file and network exposure, the risks of Maestro flows, XCTest bundles and builds, the handling of recorded evidence, the viewer, the tunnels of `seiji forward`, the cluster CA and the node API, release signing, the root updater, and the known limits. To report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
 ## Contents
 
@@ -20,6 +20,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
 - [The cluster CA and the node API](#the-cluster-ca-and-the-node-api)
 - [Release signing](#release-signing)
+- [The root updater](#the-root-updater)
 - [Known limits](#known-limits)
 - [Operator checklist](#operator-checklist)
 
@@ -68,6 +69,7 @@ flowchart LR
 | Edge → daemon | A bearer token on `/mcp`, `POST /v1/apps`, `GET /v1/runs/{run_id}/...`, `GET /v1/me`, `/v1/admin/...` and `/v1/leases/{lease_id}/...`. A missing, unknown or disabled token gets `401`. Every admin endpoint (`/v1/admin/...`) also requires the user's name to be in `adminUsers`; non-admin users get `403`, and the request changes nothing. Admin authority comes only from the operator-controlled config, never from client-supplied flags. No endpoint grants or changes roles or changes global host capacity; [the admin API](#the-admin-api) lists what an admin token can do. `PUT /v1/admin/viewer` changes four viewer settings until the next restart: the gesture pacing cap, whether pages may use WebRTC on the UDP ports that `seiji.json` already sets (it cannot open other ports or add addresses), the viewer trace, and the frame rate of every stream (1–60, as in `seiji.json`). The trace is a daemon-owned file (`<dataDir>/viewer-trace.jsonl`, mode `600`, at most 64 MiB) with every viewer's timings, of every user: no touch coordinates, keys or text, but it does show when each user's viewer was open and active. Seiji logs each change with the admin. `/mcp` checks the `Host` header against `listen.allowedHosts`. `POST /v1/apps` has a body limit of `maxUploadBytes`. The viewer routes (`/view/...`) use a session cookie instead of the token (see [The viewer](#the-viewer)). `GET /healthz` is open. |
 | User → user (in Seiji) | Every lease operation checks that the lease belongs to the caller ("no active lease ... for you"). A build is found by id and owner together ("no uploaded app ..."). A run is found by id and owner together (`no run "r_..." for you`, HTTP `404` on the downloads). |
 | Daemon → root | sudoers allows `seiji` to run only `seiji exec-as *` and `seiji kill-as *`, with `-n` and `env_reset`. The helpers never read the config. They refuse every account that is not a valid tenant account. |
+| Daemon → root updater | The updater is a root job of launchd or systemd, not in sudoers. It reads only its root-owned `updater.json` and the signed release. The daemon answers one question on a unix socket, whether it may restart now, which sets only when the updater installs ([The root updater](#the-root-updater)). |
 | Root → tenant | `exec-drop` drops to the tenant account and checks that the drop stuck. The pidfile is written as the tenant account. `kill-as` signals as the tenant account. |
 | Tenant → tenant | `os_user` only: separate OS accounts, homes with mode `700`, separate CoreSimulator device sets (macOS), separate process ownership. This does not cover the shared adb server or the loopback ports of other devices. |
 | Tenant → daemon data | Builds, flows, typed text and push payloads reach the tenant account as a file descriptor on stdin. A tenant account never needs to read `<dataDir>/apps`. Run files travel the other way: Seiji reads them with `cat` as the tenant account, cleans their paths and bounds their size (see [Recorded runs and evidence](#recorded-runs-and-evidence)). |
@@ -168,13 +170,16 @@ So a compromise of the daemon account is a compromise of every tenant account an
 |---|---|---|---|
 | `/usr/local/bin/seiji` | root:wheel (root:root on Linux) | `755` | sudoers runs it as root. Never writable by `seiji`. |
 | `/etc/sudoers.d/seiji` | root | `440` | From `deploy/sudoers.seiji`. Check it with `visudo -cf`. |
-| `/usr/local/etc/seiji/seiji.json` | admin's choice | admin's choice | Read by `seiji serve`, the CLI and `seiji tenant provision`. Not by the root helpers. |
+| `/usr/local/etc/seiji/seiji.json` | admin's choice | admin's choice | Read by `seiji serve`, the CLI and `seiji tenant provision`. Not by the root helpers or the root updater. |
+| `/usr/local/etc/seiji/updater.json` and its directory | root | not writable by group or others (`644`, `755`) | Read only by `seiji updater`, which refuses them otherwise. |
+| `/usr/local/libexec/seiji/` | root | `755` | The root updater's installed versions, `<version>/seiji` and `<version>/seiji-sim` (`755`), and `failed/<version>`. A rollback copies from here into `/usr/local/bin`. |
 | `<dataDir>` | `seiji` | `0711`, set at every start | Others cannot list it. Tenant accounts can pass through it to reach `run/pids`. |
 | `<dataDir>/seiji.db` | `seiji` | private (umask `077`) | Users, token hashes, leases, builds, runs. With `store.kind` `"rqlite"` the same rows live in rqlite instead: whoever reaches its HTTP API (`store.url`) can read and change them. Tenant processes (flows, XCTest) reach loopback too, so on a host that runs devices make `rqlited` ask for client certificates (`-http-verify-client`) and keep `store.keyFile` readable only by `seiji`. |
 | `<dataDir>/apps/` | `seiji` | private (umask `077`) | All users' builds. Only the daemon account reads them. |
 | `<dataDir>/runs/` | `seiji` | private (umask `077`) | All users' evidence, in `<user id>/<run id>/`. Only the daemon account reads it. |
 | `<dataDir>/run/` | `seiji` | `0711`, set at every start | Files in transit, all private (umask `077`): flow YAML, typed text, push payloads, `evidence.zip` builds, JPEG previews, capture and emulator logs. Others cannot list it. |
 | `<dataDir>/run/pids/` | `seiji` | `1733`, set at every start | Tenant accounts create pidfiles. They cannot list the directory or remove another account's file. |
+| `<dataDir>/run/update.sock` | `seiji` | `600`, made at every start | The daemon's question socket for the root updater. Not on the HTTP listener. |
 | `/Users/<tenant account>` (`/home/<tenant account>` on Linux) | tenant account | `700`, set by `seiji tenant provision` | Other tenant accounts and `seiji` cannot read it. |
 | `~<tenant account>/seiji/leases/<lease id>` | tenant account | private (umask `077` of `exec-drop`) | The lease dir, with the tenant run dirs (`runs/<run id>/`) of runs in progress. Deleted at release. |
 | `<dataDir>/tenants/<user>` | `seiji` | private (umask `077`) | The workspace under `shared`. |
@@ -447,7 +452,7 @@ Whoever holds the enrollment CA's key can add nodes, so its file, and the accoun
 
 ## Release signing
 
-A release's `release-manifest.json` lists every file of the release with its size and SHA-256 ([cluster.md](design/cluster.md#releases)). It is the one file that `seiji release verify`, and later the root updater, trust: the release page, its `.sha256` files and the download URLs are not trusted on their own. The release workflow signs the manifest with an ed25519 key in [minisign](https://jedisct1.github.io/minisign/) format; the signature is `release-manifest.json.minisig`.
+A release's `release-manifest.json` lists every file of the release with its size and SHA-256 ([cluster.md](design/cluster.md#releases)). It is the one file that `seiji release verify` and the [root updater](#the-root-updater) trust: the release page, its `.sha256` files and the download URLs are not trusted on their own. The release workflow signs the manifest with an ed25519 key in [minisign](https://jedisct1.github.io/minisign/) format; the signature is `release-manifest.json.minisig`.
 
 - **The public key** is `release/signing.pub` in the repository. `seiji` pins the file of the commit it is built from: `seiji release verify` uses it when `--key` is not given. Until the operator commits the real key, the file is a placeholder, and a release that is not a dry run fails in its first job.
 - **The secret key** exists only as the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`, plus an offline copy that the operator keeps. It is never in the repository, never a repository or organization secret, and never on a node.
@@ -466,6 +471,48 @@ Setting it up, once, as the operator:
 3. Add the environment secret `RELEASE_SIGNING_KEY`: the whole content of `seiji-release.key`, both lines.
 4. Commit the new `release/signing.pub` through a pull request.
 5. Check the path with a dry run; it needs neither the key nor a reviewer: `gh workflow run release.yml -f tag=<an existing tag>`. The next published release waits for a reviewer at its `sign` job.
+
+## The root updater
+
+`seiji updater` installs a newer signed release on the host and restarts the daemon ([cli.md](cli.md#seiji-updater)). It is a new root command, so this section reviews it. Its code is in `src/updater.rs`.
+
+`/usr/local/bin/seiji` is owned by root, and sudo runs the root helpers from it. If the daemon account could replace it, a compromised daemon would become root. So the daemon never installs anything: a separate root job does, and it decides what to install without the daemon.
+
+**How it runs.** launchd ([`deploy/dev.seiji.updater.plist`](../deploy/dev.seiji.updater.plist)) or a systemd timer ([`deploy/seiji-updater.timer`](../deploy/seiji-updater.timer)) runs `/usr/local/bin/seiji updater` as root every 15 minutes. It is not in sudoers, so the daemon account cannot start it, and it takes no input from the daemon's environment. It refuses to run without root. A lock in the install directory keeps two runs apart.
+
+**What it trusts.**
+
+| It trusts | Because |
+|---|---|
+| Its own binary | Root owns `/usr/local/bin/seiji`, as for the root helpers. |
+| `/usr/local/etc/seiji/updater.json` | It opens the file without following a symlink and refuses it unless root owns the file and its directory and neither is writable by its group or others. It never reads `seiji.json`, the database or any other file in the data directory. |
+| The release public key | `publicKey` of `updater.json`, or the key the binary pins (`release/signing.pub`). Only a manifest signed with it, by the release workflow's `sign` job behind required reviewers ([Release signing](#release-signing)), names what it installs. |
+| The manifest's sizes and SHA-256 | They are inside the signed manifest. Each download must match both. HTTPS (redirects included) keeps the downloads private, but the signature and the hashes, not TLS, decide what is installed. |
+
+**What the daemon can influence: only when.** The updater connects to `<dataDir>/run/update.sock`, sends nothing, and reads one JSON line of at most 4 KiB within 10 s: the active leases, whether the node drains, and `may_restart`. A compromised daemon, or anything that can put a socket at that path, can therefore:
+
+- delay updates for ever, by answering no or not at all;
+- let an update restart the daemon while leases are active, which ends them; the daemon can end its own leases anyway;
+- answer `/healthz` or not, so a healthy release is rolled back to the previous version, or a broken one stays. Both are signed releases.
+
+It cannot choose the version, the files, their URLs or where they go. If it points the socket path at another socket, the updater only connects and reads.
+
+**No downgrade.** The manifest's version must not be older than the version of the running binary (`release::verify` with the running version), unless the root-owned `allowDowngrade` says so. A release of another channel, one whose `updates_from` is newer than the running version, and one that failed its health check on this host before are skipped. The only way back to an older version is the rollback, and it goes only to the version that ran before, from the install directory.
+
+**The install.**
+
+- Downloads go to a fresh staging directory in `/usr/local/libexec/seiji` (root, `700`). The updater refuses the install directory, its parent and the directories of `bin` and `simBin` when an account other than root may write them, because a rollback copies from there into `/usr/local/bin`.
+- `/usr/bin/tar` unpacks only the expected file (`seiji` or `seiji-sim`) with `--no-same-owner`. It must be a regular file, not a symlink; the updater then sets its owner to root and its mode to `755`.
+- Each binary is copied to `<bin>.new` in the same directory (root, `755`, created new without following a symlink), synced, and renamed over `<bin>`. A running process keeps the old file; a new one sees the whole new file. sudoers keeps naming the same path.
+- The running version's files stay in `<installDir>/<version>/`, with the newest `keepVersions` (3) versions.
+
+**Health and rollback.** After `restartCommand`, within `healthTimeoutSeconds` (300), the installed `seiji --version` must report the manifest's commit and `healthUrl`, on loopback only, must answer. Otherwise, and also when a rename or the restart fails, the updater installs the previous version's files the same atomic way, restarts the daemon, records the reason in `<installDir>/failed/<version>`, and exits 1.
+
+**Host requirements.** `sw_vers`, `xcodebuild -version` and `axe --version` run as `nobody`, with a cleared environment, because Xcode and AXe may belong to an admin account: root does not run their code. Their output only decides whether to skip a release.
+
+**What it runs as root.** The installed `seiji --version`, `/usr/bin/tar`, and `restartCommand` from its own config (an absolute path, no shell). Nothing it runs as root comes from the daemon.
+
+Tests: `tests/updater.rs` runs the updater against a release server in the test, with throwaway keys: an approved release installs by rename and runs; an unsigned, changed, other-key, older, wrong-checksum or wrong-size release changes nothing; an unhealthy release is rolled back and not retried; a lease, a missing daemon and the window defer it; the config check refuses a group- or world-writable file and a file root does not own. The ownership of real root files, launchd and systemd are verified on a real host.
 
 ## Known limits
 
@@ -488,6 +535,7 @@ Setting it up, once, as the operator:
 - **Tunnels use the shared loopback.** Any local process can connect to an open tunnel's port on the host while it is open, and so reach the developer's dev server. See [Tunnels (`seiji forward`)](#tunnels-seiji-forward).
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
 - **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes. A node certificate is valid 30 days.
+- **The root updater restarts between two answers.** It asks the daemon before the download and right before the restart; a lease that starts in between ends with `server_shutdown`. Its health check sees `seiji --version` of the file and `/healthz`, not which commit the running daemon reports. See [The root updater](#the-root-updater).
 
 ## Operator checklist
 
@@ -534,5 +582,6 @@ Setting it up, once, as the operator:
 15. When a token leaks, run `seiji user rotate-token`. To stop a user at once, run `seiji user disable`.
 16. Back up `<dataDir>/seiji.db`. It holds the users, the token hashes, the usage ledger and the run index. The evidence itself is in `<dataDir>/runs`.
 17. Set up release signing before the first signed release, and keep the secret key only in the `release` environment and an offline copy ([Release signing](#release-signing)).
+18. If you turn on the root updater, keep `/usr/local/etc/seiji/updater.json`, its directory, `/usr/local/libexec/seiji` and `/usr/local/bin` owned by root and writable only by root ([install.md](install.md#automatic-updates-with-the-root-updater)).
 
 [install.md](install.md) gives the full setup. [troubleshooting.md](troubleshooting.md) covers `seiji doctor` failures.

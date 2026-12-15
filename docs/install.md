@@ -575,7 +575,7 @@ Then ask the agent to call `budget_status`.
 
 ## 13. Upgrade
 
-Stopping the daemon releases every device. Tell the users first.
+Stopping the daemon releases every device. Tell the users first. The steps below upgrade by hand; the [root updater](#automatic-updates-with-the-root-updater) can do it instead, only when no lease is active.
 
 1. Get the new code (in the clone):
    ```sh
@@ -621,15 +621,67 @@ After an upgrade, run `sudo -u seiji seiji doctor <user> --platform ios`. It che
 
 The clients follow the server. Within an hour, every Tern plugin runs `seiji update`, which brings it and the user's CLI to the commit the server now reports ([cli.md](cli.md#seiji-update)). The clients fetch that commit from the repository, so build the server only from a pushed commit. The server reports the commit it is built from (`git rev-parse HEAD`), even when the clone has local changes.
 
+### Automatic updates with the root updater
+
+`seiji updater` installs each newer signed release by itself, and puts the previous version back when the new one is not healthy ([cli.md](cli.md#seiji-updater) lists its steps). launchd runs it as root every 15 minutes. It restarts the daemon only in the hours you allow and only when the daemon has no active lease.
+
+**Why a root job, and what it trusts.** `/usr/local/bin/seiji` is owned by root, and sudo runs the root helpers from it, so the daemon account must never write it. The updater is a separate root job that the daemon cannot start: it is not in sudoers. It reads only its own config, `/usr/local/etc/seiji/updater.json`, and refuses it unless root owns the file and its directory and nobody else may write them. It never reads `seiji.json` or the database. It installs only a release whose manifest is signed with the release key, on its channel, and not older than what runs. The daemon only answers whether it may restart now: it can delay an update, but it cannot choose what gets installed. [security.md](security.md#the-root-updater) has the full review.
+
+1. Check that the binary you installed in [step 3](#install-the-binaries) pins the release key. This prints nothing when it does; otherwise it prints `this build pins no release key` and you set `publicKey` in step 2:
+   ```sh
+   seiji release verify /dev/null /dev/null 2>&1 | grep 'pins no release key'
+   ```
+2. Write the config, owned by root. Every key has a default ([configuration.md](configuration.md#the-updater-config)). This one allows restarts from 02:00 to 05:00 UTC; add `"publicKey": "<the second line of release/signing.pub>"` if step 1 said so:
+   ```sh
+   echo '{ "windowHours": [2, 3, 4] }' | sudo tee /usr/local/etc/seiji/updater.json
+   ```
+   ```sh
+   sudo chown root /usr/local/etc/seiji/updater.json && sudo chmod 644 /usr/local/etc/seiji/updater.json
+   ```
+3. Check that the config, its directory and `/usr/local/bin` belong to root and that only root may write them (`drwxr-xr-x root`, `-rw-r--r-- root`):
+   ```sh
+   ls -ld /usr/local/etc/seiji /usr/local/etc/seiji/updater.json /usr/local/bin
+   ```
+4. Run one check by hand. Its last line says what it did: `up to date: …`, `deferred: …`, `skipped: …` or `installed <version>`:
+   ```sh
+   sudo /usr/local/bin/seiji updater
+   ```
+5. Install the plist [`deploy/dev.seiji.updater.plist`](../deploy/dev.seiji.updater.plist), and load it. It runs `/usr/local/bin/seiji updater` every 15 minutes (`StartInterval` 900) and writes to `/usr/local/var/log/seiji-updater.log`:
+   ```sh
+   sudo install -m 644 deploy/dev.seiji.updater.plist /Library/LaunchDaemons/
+   ```
+   ```sh
+   sudo launchctl bootstrap system /Library/LaunchDaemons/dev.seiji.updater.plist
+   ```
+6. Read its log:
+   ```sh
+   tail /usr/local/var/log/seiji-updater.log
+   ```
+
+On Linux, write the same config with `sudo chown root:root`, leave out `simBin` (it defaults to none there), and install [`deploy/seiji-updater.service`](../deploy/seiji-updater.service) and [`deploy/seiji-updater.timer`](../deploy/seiji-updater.timer). The log goes to the journal (`journalctl -u seiji-updater`):
+
+```sh
+sudo install -m 644 deploy/seiji-updater.service deploy/seiji-updater.timer /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now seiji-updater.timer
+```
+
+- **Versions.** Each installed version stays in `/usr/local/libexec/seiji/<version>/`; the newest three are kept (`keepVersions`).
+- **Rollback.** When the new version does not pass its health check within 300 s (`healthTimeoutSeconds`), the updater puts the previous version back, restarts the daemon and writes the reason to `/usr/local/libexec/seiji/failed/<version>`. It does not try that release again; delete the file to let it.
+- **Leases.** The updater asks the daemon before the download and again right before the restart. A lease that starts in the seconds between the last answer and the restart ends with `server_shutdown`.
+- **Host requirements.** A release that needs a newer macOS, Xcode or AXe is skipped with the reason in the log. The updater installs none of them.
+- **Turn it off:** `sudo launchctl bootout system/dev.seiji.updater` (`sudo systemctl disable --now seiji-updater.timer` on Linux).
+
 ## 14. Uninstall
 
-1. Stop and unload the daemon. This releases every device:
+1. Stop and unload the updater, if you turned it on, and the daemon. This releases every device:
+   ```sh
+   sudo launchctl bootout system/dev.seiji.updater
+   ```
    ```sh
    sudo launchctl bootout system/dev.seiji.daemon
    ```
-2. Remove the plist:
+2. Remove the plists:
    ```sh
-   sudo rm /Library/LaunchDaemons/dev.seiji.daemon.plist
+   sudo rm -f /Library/LaunchDaemons/dev.seiji.updater.plist /Library/LaunchDaemons/dev.seiji.daemon.plist
    ```
 3. Remove the sudoers rule:
    ```sh
@@ -657,11 +709,11 @@ The clients follow the server. Within an hour, every Tern plugin runs `seiji upd
    ```
 9. Delete the data, the config and the log:
    ```sh
-   sudo rm -rf /usr/local/var/seiji /usr/local/etc/seiji /usr/local/var/log/seiji.log
+   sudo rm -rf /usr/local/var/seiji /usr/local/etc/seiji /usr/local/var/log/seiji.log /usr/local/var/log/seiji-updater.log
    ```
 10. Delete the binaries:
    ```sh
-   sudo rm /usr/local/bin/seiji /usr/local/bin/seiji-sim
+   sudo rm -rf /usr/local/bin/seiji /usr/local/bin/seiji-sim /usr/local/libexec/seiji
    ```
 
 Check for emulators that are still running with `ps -axo user,pid,command | grep -- '[-]avd '`. Remove `/opt/maestro`, `/opt/android-sdk` and `/opt/android-avd` if nothing else uses them, and AXe with `brew uninstall axe`.

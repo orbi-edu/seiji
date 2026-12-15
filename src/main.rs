@@ -122,6 +122,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
+    /// [root] Install a newer signed release on this host: one check per run. launchd or
+    /// systemd run it as root; it reads only its own root-owned config.
+    Updater {
+        /// The updater's config. It must be owned by root, and so must its directory.
+        #[arg(long, value_name = "FILE", default_value = seiji::updater::CONFIG_PATH)]
+        config: PathBuf,
+    },
     /// [root helper] Run a command as a tenant account inside its launchd domain.
     #[command(hide = true)]
     ExecAs(ExecArgsCli),
@@ -407,6 +414,8 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&seiji::release::Schema::current())?);
             Ok(())
         }
+        // Root: reads only its own root-owned config, never seiji.json.
+        Cmd::Updater { config } => runtime()?.block_on(seiji::updater::main(&config)),
     }
 }
 
@@ -765,6 +774,7 @@ async fn serve(config: Config) -> Result<()> {
     pool.recover().await?;
     let shutdown = CancellationToken::new();
     cluster::start(&pool, shutdown.clone()).await?;
+    seiji::updater::listen(pool.clone(), shutdown.clone())?;
     if let Some(addr) = node_api::start(&pool, node_api::DENY_LIST_REFRESH, shutdown.clone()).await? {
         tracing::info!("node API listening on https://{addr}/node/v1/");
     }
