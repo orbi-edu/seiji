@@ -474,8 +474,12 @@ sudo seiji cluster init --role control --network auto
 An existing single host becomes a cluster the same way: `seiji cluster init --role device` on it,
 then `seiji cluster import` loads its `seiji.db`. Its leases keep their place, under its node id.
 
-In a container or in Kubernetes, the first start with an empty data volume runs the same init,
-with the root CA's certificate and the enrollment CA given as secrets instead of made on the spot.
+In a container or in Kubernetes, the first start with an empty data volume runs the same init
+(`seiji cluster run-control`), with the root CA's certificate and the enrollment CA given as
+secrets instead of made on the spot. `rqlited` runs as a child of that process in the same
+container, not as a sidecar: the daemon stops first and releases its leases while the store still
+answers, and the init reaches its own `rqlited` before anything else runs. The first admin's token
+never goes to the container's log: `seiji user rotate-token` in the container gives one.
 
 ### Where it runs
 

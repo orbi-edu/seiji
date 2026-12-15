@@ -19,7 +19,7 @@ Read these documents before you change a component:
 |---|---|
 | Any code | [docs/architecture.md](docs/architecture.md), [docs/concepts.md](docs/concepts.md) |
 | Admission, leases, the reaper, billing | [docs/concepts.md](docs/concepts.md) |
-| `src/tenant.rs`, `src/exec.rs`, `src/host.rs`, sudoers, permissions | [docs/security.md](docs/security.md) |
+| `src/tenant.rs`, `src/exec.rs`, `src/host.rs`, `src/container.rs`, `deploy/k8s/`, `compose.yaml`, sudoers, permissions | [docs/security.md](docs/security.md) |
 | MCP tools or HTTP routes | [docs/mcp.md](docs/mcp.md) |
 | `src/viewer.rs`, `src/viewer/`, `sim/`, `/view/…` routes | [docs/security.md](docs/security.md#the-viewer), [docs/mcp.md](docs/mcp.md#viewer-routes) |
 | `src/ca.rs`, `src/node_api.rs`, `src/join.rs`, `/node/v1/…` routes | [docs/security.md](docs/security.md#the-cluster-ca-and-the-node-api), [docs/security.md](docs/security.md#joining-a-cluster), [docs/design/cluster.md](docs/design/cluster.md) |
@@ -50,6 +50,7 @@ document in the same commit.
 | `src/node_api.rs` | The node API between nodes: its listener (mutual TLS with the cluster root, the deny list at every handshake, the `Seiji-Node-Api` version header, a server certificate read again when its files change), `/node/v1/ping`, the boot and call routes of a lease's home node, and the client with the address choice. Security-critical. |
 | `src/join.rs` | Joining: the enrollment endpoint of the node that enrolls (`POST /node/v1/enroll`, its own server-only TLS listener, a join token), renewal (`POST /node/v1/renew` on the node API, and the hourly check of `seiji serve`), and `join::enroll`, the client that pins the root CA's SHA-256. Security-critical. |
 | `src/host.rs` | The root commands of a node: `seiji cluster init`, `seiji node join`, `seiji node leave`, and `seiji doctor --cluster`. The host's side (services, tenant accounts, address discovery, `seiji` children as the daemon account) is behind `HostOps`; `SystemOps` is launchd or systemd. Security-critical. |
+| `src/container.rs` | `seiji cluster run-control`, the control node in a container: the first start runs `host::init` with `ContainerOps` (the CA from secret files, no services, the admin token not shown), then it runs `rqlited` and `seiji serve` as children and stops them in order. |
 | `src/routing.rs` | Placement of a new lease on a node, and routing of every request on a lease to its home node over the node API. |
 | `src/pool.rs` | Admission, acquire and release, operations on a lease, the reaper, recovery. |
 | `src/runs.rs` | Recorded runs (`run_actions`, `run_xctest`, `run_flow`), native device operations, logs, run lookup. |
@@ -89,10 +90,10 @@ document in the same commit.
 | `tests/join.rs` | Joining a control node in the test: the pinned root (a wrong pin never sends the token), a used or made-up token refused, the node API taking the new certificate, only `/enroll` without a certificate, renewal and its reload without a restart, approval, and removal cutting the node off; `cluster init`, `node join` (pending until approved), `node leave` and `doctor --cluster` with a fake host (`FakeOps`). |
 | `tests/storage.rs` | Builds and run files in S3 between two nodes: a build installed on a node that did not receive it, a run read through a node that did not run it, retention on any node, files that wait while the bucket is unreachable, the `storage` config checks. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |
-| `deploy/` | Example config, sudoers rule, launchd plists and systemd units of the daemon and the root updater. |
+| `deploy/` | Example config, sudoers rule, launchd plists and systemd units of the daemon and the root updater; `deploy/k8s/`, the control node in Kubernetes (a kustomize base and the `tailscale`, `mesh` and `lan` overlays). |
 | `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). `release-manifest.sh`: writes a release's `release-manifest.json` (the release workflow runs it). |
-| `Dockerfile`, `.dockerignore` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)). |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, the release manifest signed in the `release` environment, and the image on GHCR). |
+| `Dockerfile`, `.dockerignore`, `compose.yaml` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)); the control node with Docker Compose. |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`, then `.github/control-smoke.sh` on a plain host and in kind, with `.github/kind/`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, the release manifest signed in the `release` environment, and the image on GHCR). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands

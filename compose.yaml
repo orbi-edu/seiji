@@ -1,0 +1,82 @@
+# A control node of a Seiji cluster with Docker Compose (docs/install.md, "Control node in a
+# container"): one container runs `seiji cluster run-control`, which starts rqlited and
+# `seiji serve` as its children. The first start on an empty volume starts the cluster with the CA
+# files below; later starts run the node from the volume.
+#
+#   1. seiji cluster ca init --dir secrets   (on a trusted machine), then move
+#      secrets/root-ca-key.pem offline: the control node does not need it.
+#   2. Give the files to the image's user: sudo chown 10001:10001 secrets/*.pem && chmod 600 secrets/*-key.pem
+#   3. Set SEIJI_ADVERTISE and extra_hosts below to the name other nodes reach this host by.
+#   4. docker compose up -d, then get the first admin's token (it is never logged):
+#      docker compose exec control seiji user rotate-token admin
+name: seiji
+
+services:
+  control:
+    # Pin a release.
+    image: ghcr.io/wiljafor1/seiji:latest
+    command: ["seiji", "cluster", "run-control"]
+    restart: unless-stopped
+    environment:
+      SEIJI_NODE_ID: control-1
+      # host:port of the node API. Its host is rqlite's and the certificate's too; nodes dial it,
+      # and it must resolve inside the container (extra_hosts).
+      SEIJI_ADVERTISE: control-1.example.com:4781
+      SEIJI_CA_DIR: /run/secrets
+      # A seiji.json to start from on the first start (seats, quotas, publicUrl); without it, the
+      # built-in control node config. Uncomment with the config below.
+      # SEIJI_BASE_CONFIG: /seiji-base.json
+      RUST_LOG: seiji=info
+    extra_hosts:
+      - "control-1.example.com:127.0.0.1"
+    ports:
+      # MCP and the admin API: for the tunnel connector or the reverse proxy on this host.
+      - "127.0.0.1:4780:4780"
+      # The node network: node API, enrollment, rqlite HTTP, Raft.
+      - "4781:4781"
+      - "4782:4782"
+      - "4001:4001"
+      - "4002:4002"
+    volumes:
+      - data:/data
+    tmpfs:
+      - /tmp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # seiji serve gets 120 s to release its leases, then rqlited stops.
+    stop_grace_period: 150s
+    secrets:
+      - source: root-ca
+        target: root-ca.pem
+      - source: enrollment-ca
+        target: enrollment-ca.pem
+      - source: enrollment-ca-key
+        target: enrollment-ca-key.pem
+      - source: store-ca
+        target: store-ca.pem
+      - source: store-ca-key
+        target: store-ca-key.pem
+    # configs:
+    #   - source: seiji-base
+    #     target: /seiji-base.json
+
+volumes:
+  data:
+
+secrets:
+  root-ca:
+    file: ./secrets/root-ca.pem
+  enrollment-ca:
+    file: ./secrets/enrollment-ca.pem
+  enrollment-ca-key:
+    file: ./secrets/enrollment-ca-key.pem
+  store-ca:
+    file: ./secrets/store-ca.pem
+  store-ca-key:
+    file: ./secrets/store-ca-key.pem
+
+# configs:
+#   seiji-base:
+#     file: ./seiji-base.json

@@ -1,0 +1,22 @@
+# The control node on a tailnet (docs/design/cluster.md, "Tailscale"): a tailscale sidecar makes
+# the pod a tailnet node of its own, so traffic goes both ways (Raft and the node API dial in both
+# directions). Its state is in the Secret seiji-tailscale-state, so the pod keeps its tailnet name
+# and address when it moves.
+#
+# Values to set:
+#   - the Secret seiji-tailscale with key authkey: a reusable, pre-approved auth key tagged
+#     tag:seiji-node (kubectl create secret generic seiji-tailscale --from-literal=authkey=tskey-auth-...)
+#   - seiji-control-0.example.ts.net (statefulset-patch.yaml): TS_HOSTNAME, then your tailnet's
+#     MagicDNS suffix
+#   - ACLs: tag:seiji-node to tag:seiji-node on 4781, 4782, 4001 and 4002.
+#
+# The Tailscale Kubernetes operator's Service annotations (tailscale.com/expose) carry only
+# traffic into the cluster; the control node also dials the other nodes' tailnet addresses, so
+# the sidecar is the generic choice here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - rbac.yaml
+patches:
+  - path: statefulset-patch.yaml

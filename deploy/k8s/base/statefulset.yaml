@@ -1,0 +1,133 @@
+# One pod, one vote: never scale it. A second control node belongs in another failure domain
+# (docs/design/cluster.md, "Where it runs").
+#
+# The Raft identity survives a reschedule: the node id (and rqlite's) is the pod's name, the data
+# is on the PersistentVolumeClaim `data-seiji-control-0`, and the advertised name does not change.
+# The first start on an empty volume starts the cluster with the CA of the Secret `seiji-ca`; the
+# first admin's token is not logged: get one with
+#   kubectl exec seiji-control-0 -- seiji user rotate-token admin
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: seiji-control
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+spec:
+  serviceName: seiji-control
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seiji
+      app.kubernetes.io/component: control
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: seiji
+        app.kubernetes.io/component: control
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # seiji serve gets 120 s to release its leases, then rqlited stops.
+      terminationGracePeriodSeconds: 150
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: seiji
+          image: ghcr.io/wiljafor1/seiji
+          command: ["seiji", "cluster", "run-control"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: SEIJI_NODE_ID
+              value: $(POD_NAME)
+            # host:port of the node API; its host is rqlite's too, and the certificate's. It must
+            # resolve in the pod. Change cluster.local if your cluster's domain differs.
+            - name: SEIJI_ADVERTISE
+              value: $(POD_NAME).seiji-control.$(POD_NAMESPACE).svc.cluster.local:4781
+            - name: SEIJI_CA_DIR
+              value: /run/secrets/seiji-ca
+            - name: RUST_LOG
+              value: seiji=info
+          ports:
+            - name: http
+              containerPort: 4780
+            - name: node-api
+              containerPort: 4781
+            - name: enrollment
+              containerPort: 4782
+            - name: rqlite
+              containerPort: 4001
+            - name: raft
+              containerPort: 4002
+          # The first start runs the init and its checks before /healthz answers.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: ca
+              mountPath: /run/secrets/seiji-ca
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # Read where it is mounted: the keys never land on the volume.
+        - name: ca
+          secret:
+            secretName: seiji-ca
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi

@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: seiji-lan
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+  annotations: {}
+    # An internal load balancer, for example:
+    # service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+    # networking.gke.io/load-balancer-type: Internal
+spec:
+  type: LoadBalancer
+  # The source addresses reach the pod, for the NetworkPolicy.
+  externalTrafficPolicy: Local
+  # A fixed address, where the cloud takes one here.
+  # loadBalancerIP: 192.0.2.10
+  loadBalancerSourceRanges: ["192.0.2.0/24"]
+  selector:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+  ports:
+    - name: node-api
+      port: 4781
+    - name: enrollment
+      port: 4782
+    - name: rqlite
+      port: 4001
+    - name: raft
+      port: 4002

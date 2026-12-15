@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: seiji-control
+spec:
+  template:
+    spec:
+      serviceAccountName: seiji-control
+      # The tailscale sidecar writes its state to a Secret through the API.
+      automountServiceAccountToken: true
+      # The node's own name reaches its own listeners (rqlited, the node API) inside the pod.
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames: ["seiji-control-0.example.ts.net"]
+      containers:
+        - name: seiji
+          env:
+            - name: SEIJI_ADVERTISE
+              value: seiji-control-0.example.ts.net:4781
+        - name: tailscale
+          # Pin a version.
+          image: ghcr.io/tailscale/tailscale:stable
+          env:
+            - name: TS_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: seiji-tailscale
+                  key: authkey
+            - name: TS_HOSTNAME
+              value: seiji-control-0
+            - name: TS_KUBE_SECRET
+              value: seiji-tailscale-state
+            - name: TS_USERSPACE
+              value: "false"
+            - name: TS_EXTRA_ARGS
+              value: --advertise-tags=tag:seiji-node
+          # Kernel networking: a tun device and NET_ADMIN. Where the runtime gives containers no
+          # /dev/net/tun, this needs privileged: true instead.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            capabilities:
+              add: ["NET_ADMIN", "NET_RAW"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi

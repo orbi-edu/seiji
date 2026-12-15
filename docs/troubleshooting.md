@@ -730,6 +730,20 @@ In shared mode on a laptop, the sweep runs as you: it deletes your own simulator
 | `no Tailscale, Mesh or LAN address found: give --advertise host:port` | `--network` found nothing. | Start the overlay's client, or give `--advertise`. |
 | `no rqlited at <path>: install it, or give --rqlited` | `rqlited` is not at `/usr/local/bin/rqlited`. | Install it ([install.md](install.md#17-start-a-cluster)), or give its path. |
 
+### The control node container does not start
+
+`seiji cluster run-control` ([cli.md](cli.md#seiji-cluster-run-control)) exits 1 and the runtime starts it again; its log says why.
+
+| Message | Cause | Fix |
+|---|---|---|
+| `the first start needs --advertise or SEIJI_ADVERTISE` | No address on an empty volume. | Set `SEIJI_ADVERTISE` (the manifests and `compose.yaml` do). |
+| `<host:port> does not resolve after 60s` | The advertised name has no address inside the container. | Map it: `hostAliases` in Kubernetes, `extra_hosts` with Compose; the base's headless Service name needs `publishNotReadyAddresses`. |
+| `<host:port> is not an address this host can listen on now` | The advertised name resolves to an address the container does not own (a LoadBalancer's). | Map the name to `127.0.0.1` inside the container, as the overlays do. |
+| `reading /run/secrets/seiji-ca/<file>` | The CA secret is missing a file, or the image's user cannot read it. | Create the Secret with the five files of `seiji cluster ca init` (no root key); with Compose, give them to uid `10001`. |
+| `this volume is node <a>, not <b>` or `node <a> advertises …, not …` | The volume belongs to another node id or other addresses. | Start it with its own id and addresses, or give the new node an empty volume. |
+| `/data/etc/cluster exists: this host was a node before` | An earlier first start stopped before it wrote the config. | Nothing on the volume is in use yet: delete the volume (`kubectl delete pvc data-seiji-control-0`, `docker compose down -v`) and start again. |
+| `seiji serve ended` or `rqlited ended` | A child stopped; the other was stopped with it. | Read the lines before it; the container starts again on its own. |
+
 ### The join stops after the enrollment
 
 **Sign:** `node <id> is enrolled but did not finish: remove it with seiji cluster remove <id>, then sudo seiji node leave here, before you join again`, after another error.

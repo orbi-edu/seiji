@@ -294,30 +294,18 @@ The manifest's `host` lists the oldest macOS, Xcode and AXe the release supports
 
 ### Container image
 
-The image is for the control node of a cluster ([cluster.md](design/cluster.md)), not for a host that runs devices. It holds two binaries: `seiji` and `rqlited` 10.10.2, the replicated store. The command picks which one runs, so a control node runs two containers of the same image. `seiji serve` keeps its state in `rqlited` when its config's [`store`](configuration.md#store) section points there; without that section it uses SQLite under its `dataDir`.
+The image is for the control node of a cluster ([cluster.md](design/cluster.md)), not for a host that runs devices. It holds two binaries: `seiji` and `rqlited` 10.10.2, the replicated store. Every container names its command; a control node's is `seiji cluster run-control`, which starts `rqlited` and `seiji serve` as its children and, on an empty volume, starts the cluster first. [Step 17](#the-control-node-in-a-container) runs it with Docker Compose and [in Kubernetes](#the-control-node-in-kubernetes).
 
 - **Tags:** `ghcr.io/wiljafor1/seiji:<tag>` for each release, for example `:v0.6.0`, and `:latest` for the newest release. Each is built for `linux/amd64` and `linux/arm64`.
 - **User:** uid and gid `10001`, never root.
-- **Files:** the root filesystem may be read-only. State goes to the `/data` volume, temporary files to `/tmp`; mount a tmpfs there.
-
-1. Start `rqlited`, with its data in the volume. Replace `rqlite.example.com` with the name other nodes reach this host by. `-fk` is required: Seiji refuses an rqlite without foreign keys.
-   ```sh
-   docker run -d --name seiji-rqlited --read-only --tmpfs /tmp -v seiji-rqlite:/data -p 4001:4001 -p 4002:4002 ghcr.io/wiljafor1/seiji:v0.6.0 rqlited -node-id 1 -fk -http-addr 0.0.0.0:4001 -http-adv-addr rqlite.example.com:4001 -raft-addr 0.0.0.0:4002 -raft-adv-addr rqlite.example.com:4002 /data/rqlite
-   ```
-2. Start `seiji serve` with a config mounted read-only. In it, set `"dataDir": "/data/state"`, `"listen": { "host": "0.0.0.0" }`, `"isolation": { "mode": "shared" }` and `"store": { "kind": "rqlite", "url": "http://rqlite.example.com:4001" }`:
-   ```sh
-   docker run -d --name seiji --read-only --tmpfs /tmp -v seiji-data:/data -v "$PWD/seiji.json:/config/seiji.json:ro" -p 4780:4780 ghcr.io/wiljafor1/seiji:v0.6.0 seiji serve -c /config/seiji.json
-   ```
-3. Check that it answers:
-   ```sh
-   curl -fsS http://localhost:4780/healthz
-   ```
+- **Files:** the root filesystem may be read-only. State goes to the `/data` volume (the config at `/data/etc/seiji.json`, which `SEIJI_CONFIG` names, the TLS files in `/data/etc/cluster`, the data in `/data/state`), temporary files to `/tmp`; mount a tmpfs there.
+- **Ports:** 4780 (HTTP: MCP, the admin API), 4781 (node API), 4782 (enrollment), 4001 (rqlite HTTP), 4002 (Raft).
 
 To build the image yourself, from the clone:
 ```sh
 docker buildx build --platform linux/amd64,linux/arm64 --build-arg SEIJI_COMMIT=$(git rev-parse HEAD) -t seiji .
 ```
-`.github/image-smoke.sh <image> <commit>` runs the checks CI runs on it.
+`.github/image-smoke.sh <image> <commit>` runs the checks CI runs on it ([testing.md](testing.md#the-image-and-the-control-node)).
 
 ## 4. Create the daemon account
 
@@ -889,9 +877,9 @@ Create the accounts before you load the rule: nft resolves the names when it loa
 
 ## 17. Start a cluster
 
-A cluster is several hosts on one replicated store, `rqlite` ([design/cluster.md](design/cluster.md)). The first node starts it with `seiji cluster init`; every other host joins it with `seiji node join` and a join token. Both run as root: they write the node's files into `/usr/local/etc/seiji/cluster`, install `rqlited` and the daemon as services (launchd or systemd), and check the node with `seiji doctor --cluster`. [cli.md](cli.md#seiji-cluster-init) lists every step, and [security.md](security.md#the-root-commands-of-a-node) reviews them.
+A cluster is several hosts on one replicated store, `rqlite` ([design/cluster.md](design/cluster.md)). The first node starts it; every other host joins it with `seiji node join` and a join token. On a host, both run as root: they write the node's files into `/usr/local/etc/seiji/cluster`, install `rqlited` and the daemon as services (launchd or systemd), and check the node with `seiji doctor --cluster`. [cli.md](cli.md#seiji-cluster-init) lists every step, and [security.md](security.md#the-root-commands-of-a-node) reviews them.
 
-> **Not tested on a real host:** the services, the root-owned files and the commands' children as `seiji`. The tests fake them. Try the steps below on test hosts first.
+> **Tested on Linux only:** CI runs `cluster init --role control` and `node join` on a Linux runner with systemd, the container and Kubernetes ([testing.md](testing.md#the-image-and-the-control-node)). launchd, a Mac's join and `os_user` tenants across a join are not tested on a real host: try them on test hosts first.
 
 ### Prepare every host
 
@@ -915,7 +903,19 @@ A cluster is several hosts on one replicated store, `rqlite` ([design/cluster.md
 
 ### Start the cluster on the control node
 
-The control node runs no devices; a small Linux VM is enough. Without a `seiji.json`, `cluster init` writes one (no platforms, `shared` isolation).
+The control node runs no devices; a small Linux VM, a container or a pod is enough. It runs one of three ways, each from the same binary:
+
+| Way | Command | Fits |
+|---|---|---|
+| [A plain host](#the-control-node-on-a-plain-host) | `sudo seiji cluster init --role control`: systemd units (launchd on a Mac) | a small VM, an always-on box |
+| [A container](#the-control-node-in-a-container) | [`compose.yaml`](../compose.yaml): `seiji cluster run-control` | Docker or Podman on any host |
+| [Kubernetes](#the-control-node-in-kubernetes) | [`deploy/k8s/`](../deploy/k8s/): a StatefulSet of one | a cluster you already run |
+
+Run one control node only, in a failure domain of its own: it is a Raft voter.
+
+### The control node on a plain host
+
+Prepare the host first ([Prepare every host](#prepare-every-host)). Without a `seiji.json`, `cluster init` writes one (no platforms, `shared` isolation).
 
 1. Start the cluster. It prints the token of the admin user `admin` once, and the checks:
    ```sh
@@ -932,6 +932,67 @@ The control node runs no devices; a small Linux VM is enough. Without a `seiji.j
 
 An existing single host can start the cluster instead: `sudo seiji cluster init --role device` on it stops its daemon (its leases end), loads its `seiji.db` into the new store, and its users keep their tokens. The enrollment CA then lives on that device host ([security.md](security.md#which-nodes-hold-the-enrollment-ca)).
 
+### The control node in a container
+
+[`compose.yaml`](../compose.yaml) runs the [image](#container-image) with `seiji cluster run-control` ([cli.md](cli.md#seiji-cluster-run-control)): one container, `rqlited` and `seiji serve` as its children, the state on the volume `data`. It makes no CA: you make it once on a trusted machine and give it as secrets. The root CA's key never goes to the container.
+
+1. Make the cluster CA, with the binary or the image:
+   ```sh
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" ghcr.io/wiljafor1/seiji:v0.6.0 seiji cluster ca init --dir /out/secrets
+   ```
+2. Move `secrets/root-ca-key.pem` to offline storage and delete it here. Give the other files to the image's user, keys readable by it alone:
+   ```sh
+   sudo chown 10001:10001 secrets/*.pem && sudo chmod 600 secrets/*-key.pem
+   ```
+3. In `compose.yaml`, set the node id (`SEIJI_NODE_ID`), the name other nodes reach this host by (`SEIJI_ADVERTISE`, and the same name in `extra_hosts`: inside the container it must reach the container itself), and pin the image's tag. For seats, quotas or `publicUrl`, mount a `seiji.json` without `cluster`, `store` and platforms as `SEIJI_BASE_CONFIG` (the commented `configs` lines); the first start reads it once.
+4. Start it. The first start runs the steps of `cluster init` and its checks, then serves:
+   ```sh
+   docker compose up -d && docker compose logs -f control
+   ```
+5. Get the first admin's token. It is never logged; this prints it to your terminal only, once:
+   ```sh
+   docker compose exec control seiji user rotate-token admin
+   ```
+6. Check the cluster from inside the container (`SEIJI_CONFIG` points at `/data/etc/seiji.json`):
+   ```sh
+   docker compose exec control seiji cluster status
+   ```
+
+Port 4780 (MCP, the admin API) is published on `127.0.0.1` only, for the tunnel connector or the reverse proxy on the host ([step 11](#11-put-tls-in-front)); 4781, 4782, 4001 and 4002 are for the node network: allow them from the other nodes only. `docker compose down` stops the daemon first (it releases its leases) and then `rqlited`; the volume keeps the node. A later `up` is the same node; it refuses another `SEIJI_NODE_ID` or `SEIJI_ADVERTISE`. Update by changing the image's tag, one release at a time ([Updates](design/cluster.md#updates)).
+
+### The control node in Kubernetes
+
+[`deploy/k8s/base`](../deploy/k8s/base) is a kustomize base: a StatefulSet of one pod (`seiji-control-0`, non-root, read-only root filesystem, `seccomp` `RuntimeDefault`, every capability dropped), a PersistentVolumeClaim per pod (`data-seiji-control-0`, kept when the StatefulSet goes), a headless Service `seiji-control` and a Service `seiji`, a PodDisruptionBudget that stops a drain from taking the voter away, and a NetworkPolicy. The pod's name is the node id and rqlite's, and the advertised name does not change, so a rescheduled pod keeps its Raft identity.
+
+| Overlay | Node network | What it adds |
+|---|---|---|
+| none (the base) | the Kubernetes cluster only | the pod's name in the headless Service, `seiji-control-0.seiji-control.<namespace>.svc.cluster.local:4781` |
+| [`tailscale`](../deploy/k8s/overlays/tailscale) | a tailnet | a `tailscale` sidecar (its state in a Secret, so the pod keeps its tailnet name), its ServiceAccount and Role |
+| [`mesh`](../deploy/k8s/overlays/mesh) | Cloudflare Mesh | a `cloudflared` sidecar that routes the Service's address to WARP clients; see the file for the path back to the Mesh nodes |
+| [`lan`](../deploy/k8s/overlays/lan) | a LAN or a peered network | an internal LoadBalancer for the node ports, and its source range in the NetworkPolicy |
+
+Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, address ranges); the repository has no real ones.
+
+1. Make the cluster CA as in the container way (step 1), move the root CA's key offline, then create the Secret from the other five files (or let your secrets manager create `seiji-ca` with those keys):
+   ```sh
+   kubectl create namespace seiji && kubectl -n seiji create secret generic seiji-ca --from-file=secrets/
+   ```
+2. Copy an overlay, set its values, pin the image (`kustomize edit set image ghcr.io/wiljafor1/seiji:v0.6.0`), and apply it. For seats, quotas or `publicUrl`, add a patch that mounts a ConfigMap with a `seiji.json` (without `cluster`, `store` and platforms) and sets `SEIJI_BASE_CONFIG` to its path: the first start reads it once.
+   ```sh
+   kubectl apply -n seiji -k deploy/k8s/overlays/tailscale
+   ```
+3. Wait for the pod. The first start runs the steps of `cluster init` before `/healthz` answers (the startup probe allows 5 minutes):
+   ```sh
+   kubectl -n seiji rollout status statefulset/seiji-control
+   ```
+4. Get the first admin's token. It is never logged; this prints it to your terminal only, once:
+   ```sh
+   kubectl -n seiji exec seiji-control-0 -- seiji user rotate-token admin
+   ```
+5. Label what may reach the pod, for the NetworkPolicy: the ingress controller or the tunnel connector that serves HTTP `seiji/entry=true`, a proxy pod of the node network `seiji/node-network=true`. Traffic a sidecar carries arrives inside the pod and needs no label.
+
+A pod that moves keeps its node: the same volume, id and name. `kubectl drain` waits on the PodDisruptionBudget: move the pod yourself (`kubectl -n seiji delete pod seiji-control-0`) while the other voters are up. Never scale the StatefulSet: one pod, one vote.
+
 ### Create a join token
 
 On the control node, or from your Mac with `--remote` once the admin API is behind TLS ([step 11](#11-put-tls-in-front), [cli.md](cli.md#remote-mode)). It prints the join command and, once, the token. `--approve` makes the node wait for `seiji cluster approve`:
@@ -939,6 +1000,14 @@ On the control node, or from your Mac with `--remote` once the admin API is behi
 ```sh
 sudo -u seiji seiji cluster token create --role device --labels site=office --ttl 1h
 ```
+
+In a container or a pod, the same command runs in it, as the image's user:
+
+```sh
+kubectl -n seiji exec seiji-control-0 -- seiji cluster token create --role device --labels site=office --ttl 1h
+```
+
+The joining host must reach the control node's advertised name on 4782, 4781, 4001 and 4002, and the control node the host's addresses on 4781, 4001 and 4002.
 
 ### Join a Mac
 

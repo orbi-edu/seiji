@@ -374,6 +374,32 @@ next: make a join token for each new host, here or with --remote after `seiji lo
 
 It refuses a `seiji.json` that has a `cluster` section, and an existing `cluster/` or `ca/` directory: `sudo seiji node leave` undoes a node first. `--rqlited` names the binary (default `/usr/local/bin/rqlited`; rqlite 10.10 or later). A node certificate names the node id and the hosts of its addresses, so choose addresses that stay.
 
+### `seiji cluster run-control`
+
+```sh
+seiji cluster run-control [-c PATH] [--node-id <id>] [--advertise <host:port>]… [--ca-dir <dir>] [--base-config <file>] [--admin <name>] [--rqlited <path>]
+```
+
+The control node in a container: the command of the image in [`compose.yaml`](../compose.yaml) and [`deploy/k8s/`](../deploy/k8s/) ([install.md](install.md#the-control-node-in-a-container)). It runs as the image's user, not root, and installs no service: it starts `rqlited` and `seiji serve` as its own children. On `SIGTERM` or `SIGINT` it stops the daemon first (it releases its leases through the store, up to 120 s), then `rqlited` (20 s). When either child ends, it stops the other and exits 1, for the runtime to start the container again.
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `-c` | `SEIJI_CONFIG` | `/data/etc/seiji.json` in the image | The config. The node's TLS files go to `cluster/` beside it, its data (`dataDir`, rqlite's data) to `state/` beside its directory: `/data/state`. |
+| `--node-id` | `SEIJI_NODE_ID` | the host name | The node id and rqlite's. In Kubernetes, the pod's name. |
+| `--advertise` | `SEIJI_ADVERTISE` (comma-separated) | none | `host:port` of the node API. The first host is also rqlite's and the store URL's, so it must resolve inside the container (Kubernetes `hostAliases`, Compose `extra_hosts`), and the container must be able to listen on it. Use a name, not an address the container does not own. |
+| `--ca-dir` | `SEIJI_CA_DIR` | `/run/secrets/seiji-ca` | The cluster CA, named as [`seiji cluster ca init`](#seiji-cluster-ca-init) names its files: `root-ca.pem`, `enrollment-ca.pem`, `enrollment-ca-key.pem`, `store-ca.pem`, `store-ca-key.pem`. The root CA's key is not needed; with it there, the first start warns. |
+| `--base-config` | `SEIJI_BASE_CONFIG` | none | The `seiji.json` the first start begins with (seats, quotas, `publicUrl`), without `cluster`, `store`, `ios` or `android`. Without it, the config of [`cluster init`](#seiji-cluster-init) for a new control node, listening on `0.0.0.0:4780`. Read only at the first start. |
+| `--admin` | | `admin` | The first admin user. |
+| `--rqlited` | | `/usr/local/bin/rqlited` | The `rqlited` binary. |
+
+The first start (no config, or one without a `cluster` section) runs the steps of [`seiji cluster init --role control`](#seiji-cluster-init) with these differences: the CA comes from `--ca-dir` instead of a new one; the enrollment CA and both keys are read where they are and never copied to the volume (`cluster.enrollment.caCertFile`, `caKeyFile` and `storeCaKeyFile` name them, so a replaced enrollment CA in the secret takes effect at the next signing), while the root and the store CA's certificates are copied into `cluster/`; there is no service and no account; the first admin's token is not shown, since a container's log is kept. Get one in the container, where only your terminal sees it:
+
+```sh
+kubectl exec seiji-control-0 -- seiji user rotate-token admin
+```
+
+A later start (a config with `cluster`) runs the node as its config says: `rqlited` with the same node id, addresses and data, then `seiji serve`. It refuses a `--node-id` or `--advertise` other than the config's: a volume keeps one Raft identity.
+
 ## Remote mode
 
 ```sh

@@ -1,22 +1,35 @@
 name: Image
 
-# Builds the container image (Dockerfile) for linux/amd64 and smoke-tests it with
-# .github/image-smoke.sh. The release workflow builds both architectures and pushes them.
+# Builds the container image (Dockerfile) for linux/amd64 and checks the control node each way
+# install.md describes:
+#   image:         .github/image-smoke.sh: the binaries, seiji on a three-node rqlite, and
+#                  `seiji cluster run-control` on an empty volume, then restarted.
+#   control-host:  .github/control-smoke.sh host: `sudo seiji cluster init --role control` on the
+#                  runner, through systemd.
+#   control-kind:  .github/control-smoke.sh kind: deploy/k8s/base in kind, a rescheduled pod that
+#                  keeps its Raft identity, and the runner joining it with a join token.
+# The release workflow builds both architectures and pushes them. On main it runs on every push;
+# on a pull request when the packaging or the code of the root commands changes.
 
 on:
   push:
     branches: [main]
-    paths: &paths
+  pull_request:
+    paths:
       - Dockerfile
       - .dockerignore
       - build.rs
       - release/signing.pub
       - Cargo.toml
       - Cargo.lock
+      - src/container.rs
+      - src/host.rs
+      - compose.yaml
+      - deploy/**
       - .github/image-smoke.sh
+      - .github/control-smoke.sh
+      - .github/kind/**
       - .github/workflows/image.yml
-  pull_request:
-    paths: *paths
 
 permissions:
   contents: read
@@ -39,3 +52,38 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Smoke test
         run: .github/image-smoke.sh seiji:ci "$GITHUB_SHA"
+      - name: Save the image for the other jobs
+        run: docker save seiji:ci | gzip -1 > seiji-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seiji-image
+          path: seiji-image.tar.gz
+          retention-days: 1
+
+  control-host:
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: seiji-image
+      - run: gunzip -c seiji-image.tar.gz | docker load
+      - name: cluster init on a plain host (systemd)
+        run: .github/control-smoke.sh host seiji:ci
+
+  control-kind:
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: seiji-image
+      - run: gunzip -c seiji-image.tar.gz | docker load
+      - uses: helm/kind-action@v1
+        with:
+          version: v0.33.0
+          install_only: true
+      - name: deploy/k8s in kind, a reschedule, and a host that joins
+        run: .github/control-smoke.sh kind seiji:ci

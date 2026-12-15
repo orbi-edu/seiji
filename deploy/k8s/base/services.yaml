@@ -1,0 +1,49 @@
+# The headless Service gives the pod its stable name, seiji-control-0.seiji-control.<namespace>.svc,
+# before it is ready: the first start reaches its own rqlited by that name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: seiji-control
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+  ports:
+    - name: node-api
+      port: 4781
+    - name: enrollment
+      port: 4782
+    - name: rqlite
+      port: 4001
+    - name: raft
+      port: 4002
+---
+# The ready pod: HTTP (MCP, the admin API) for the ingress or the tunnel, and the node ports for
+# what an overlay puts in front.
+apiVersion: v1
+kind: Service
+metadata:
+  name: seiji
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+spec:
+  selector:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+  ports:
+    - name: http
+      port: 4780
+    - name: node-api
+      port: 4781
+    - name: enrollment
+      port: 4782
+    - name: rqlite
+      port: 4001
+    - name: raft
+      port: 4002

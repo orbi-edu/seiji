@@ -67,7 +67,7 @@
 | L1 | done | #48 | Linux hosts need `zip` for `evidence.zip`; see [L1 notes](#l1-linux-build-of-the-android-path) |
 | L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
 | K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
-| K2 | not started | | |
+| K2 | done | | `seiji cluster run-control` (`src/container.rs`): `host::init` with `ContainerOps`, rqlited as a child; `compose.yaml`; `deploy/k8s/` base and `tailscale`, `mesh`, `lan` overlays; `image.yml` runs the image, a plain host and kind; see [K2 notes](#k2-control-node-packaging) |
 | K3 | not started | | waits for the bucket (I5) for a real host |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
@@ -1086,6 +1086,60 @@ milestone graph, C6 is done when both are.
   joins a test rqlite cluster (moved from K1: it needs C3); in kind a rescheduled pod keeps its
   Raft identity; a node outside joins it.
 - **Done:** CI passes; [install.md](../install.md) has the three ways.
+- **Notes:**
+  - Command: `seiji cluster run-control` (`src/container.rs`, `ContainerOps: HostOps`). It runs as
+    the image's user, not root, and is the container's main process: it starts `rqlited` and
+    `seiji serve` as children (own process groups, `kill_on_drop`), and on `SIGTERM`/`SIGINT`
+    stops the daemon (120 s, it releases its leases through the store) then `rqlited` (20 s);
+    when a child ends it stops the other and exits 1. `rqlited` is a child, not a sidecar: the
+    first start needs it before the daemon, and the daemon's shutdown needs the store; a sidecar
+    would stop at the same time as the daemon in Kubernetes.
+  - First start = no config, or one without `cluster`: writes the base config (`--base-config` /
+    `SEIJI_BASE_CONFIG`, else `host::new_control_config` listening on `0.0.0.0`), waits up to
+    60 s for the advertised name to resolve (a pod's DNS record lags), then `host::init` with
+    `InitArgs::ca = Some(GivenCa::in_dir(--ca-dir))` and `show_token: false`. With a given CA,
+    `init` copies the root and the store CA's certificate into `cluster/` (`admitted.json` must
+    go beside the store CA's) and points `cluster.enrollment.caCertFile`, `caKeyFile` and
+    `storeCaKeyFile` at the secret: no CA key on the volume. The admin token is never shown;
+    `seiji user rotate-token admin` in the container gives one (decided over a token file on the
+    volume: distroless has no `cat` or `tar`, so it would need `kubectl exec` anyway).
+  - Later start = config with `cluster`: `RqlitePlan` rebuilt from the config (node id, first
+    advertise host, `<dataDir>/rqlite`, `join: None`, voter) and the layout's ports; a
+    `--node-id`/`--advertise` other than the config's is refused (one volume, one Raft
+    identity).
+  - Layout: `container::layout(config)`: `Layout::for_config` with `data_dir` = `state/` beside
+    the config's directory. The image sets `SEIJI_CONFIG=/data/etc/seiji.json` (so `/data/etc`,
+    `/data/etc/cluster`, `/data/state`; a subdirectory because a PVC's root is often not the
+    user's or is group-writable, which `check_new_dirs` refuses). Exec'd commands find the config
+    without `-c`. The Dockerfile also exposes 4781 and 4782.
+  - The first advertise host must resolve inside the container and be listenable there:
+    `hostAliases` (Kubernetes) or `extra_hosts` (Compose) to `127.0.0.1` for a node-network
+    name; the base uses the headless Service name (`publishNotReadyAddresses`). An IP the pod does
+    not own (a LoadBalancer's) fails `init`'s listen check: use a DNS name.
+  - `.dockerignore` now lets in `deploy/seiji.service` and `deploy/dev.seiji.daemon.plist`
+    (`include_str!` of `src/host.rs` since C6b; the image build failed on main without them).
+  - CI (`image.yml`): every push to main, and PRs on the packaging, `src/host.rs` or
+    `src/container.rs`. `image` builds and runs `.github/image-smoke.sh`, then saves the image as
+    an artifact for `control-host` and `control-kind` (`.github/control-smoke.sh host|kind`).
+    The kind job applies `.github/kind` (the base, image `seiji:ci`, hostPorts on the node ports,
+    the docker range in the NetworkPolicy); the runner resolves the pod's headless name to the
+    kind node and joins as a replica with `sudo seiji node join`. That job also covers C6b's
+    `node join` on Linux with systemd; `control-host` covers `cluster init --role control`.
+  - Verified locally (colima, arm64): image smoke, `compose.yaml` up/exec/down, both
+    `control-smoke.sh` modes inside the colima VM.
+  - **I2:** pick the overlay of the node network and set the values its `kustomization.yaml`
+    lists (names, Secrets `seiji-tailscale`/`seiji-tunnel`, ranges). The Secret `seiji-ca` holds
+    the five files of `seiji cluster ca init` without `root-ca-key.pem`; feed it from the secrets
+    manager (External Secrets or the like) with those exact keys. Pin the image tag. After the
+    first start, `kubectl exec seiji-control-0 -- seiji user rotate-token admin` for the admin
+    token, then `seiji login` from a Mac. Label the tunnel/ingress pods `seiji/entry=true`. The
+    `mesh` overlay's cloudflared carries only WARP → cluster; Raft and the node API also dial from
+    the control node to the Mesh nodes, so I2 needs a WARP Connector path for 100.96.0.0/12 (or
+    the `tailscale` overlay, whose sidecar needs `NET_ADMIN` and maybe `privileged`). The base
+    config is read only at the first start: set seats and quotas through `SEIJI_BASE_CONFIG`
+    before it (a ConfigMap), since the image has no editor; a later change means a new volume or
+    a write through `kubectl exec` with a tool the image lacks (not built). Not built either:
+    backups (K3), a CA rotation in the container.
 
 ### K3. Backups
 

@@ -1,0 +1,15 @@
+# The pod is a Raft voter: a node drain must not take it away on its own. `kubectl drain` waits
+# on it; move it on purpose (`kubectl delete pod seiji-control-0`) when the other voters are up.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: seiji-control
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: seiji
+      app.kubernetes.io/component: control

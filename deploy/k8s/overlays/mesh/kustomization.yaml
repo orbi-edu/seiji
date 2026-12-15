@@ -1,0 +1,26 @@
+# The control node for Cloudflare Mesh participants (docs/design/cluster.md, "Cloudflare Mesh"): a
+# cloudflared sidecar connects the pod to a tunnel. The tunnel routes the private address of the
+# Service seiji (its ClusterIP, as a /32) to WARP clients, so the Mesh nodes reach the node API,
+# the enrollment endpoint and rqlite there; the same tunnel can carry the public hostname to
+# http://localhost:4780.
+#
+# Values to set:
+#   - the Secret seiji-tunnel with key token: the tunnel's token
+#     (kubectl create secret generic seiji-tunnel --from-literal=token=...)
+#   - in the tunnel: warp-routing on, and a private network route for the ClusterIP of seiji
+#     (kubectl get service seiji -o jsonpath='{.spec.clusterIP}')
+#   - seiji-control-0.mesh.example.com (statefulset-patch.yaml): a name the Mesh nodes resolve to
+#     that ClusterIP (a Gateway resolver policy or local domain fallback), and a Gateway network
+#     policy that allows the node service tokens to it on 4781, 4782, 4001 and 4002.
+#
+# cloudflared carries connections from WARP clients to the cluster only. Raft and the node API also
+# dial from the control node to the Mesh nodes (100.96.0.0/12): give the pod that path with a
+# Cloudflare WARP Connector (it needs NET_ADMIN and /dev/net/tun, so it runs as its own
+# deployment or host, with a route for 100.96.0.0/12 from the cluster), or the control node only
+# ever follows and enrolls.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - path: statefulset-patch.yaml

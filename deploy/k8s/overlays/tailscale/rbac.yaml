@@ -1,0 +1,34 @@
+# The tailscale sidecar keeps its node state in the Secret seiji-tailscale-state (made on first
+# start) and may touch no other Secret.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: seiji-control
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: seiji-tailscale
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["seiji-tailscale-state"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: seiji-tailscale
+subjects:
+  - kind: ServiceAccount
+    name: seiji-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: seiji-tailscale
