@@ -239,6 +239,15 @@ impl Runner {
             (IsolationMode::Shared, _) => {
                 let mut cmd = Command::new(&spec.program);
                 cmd.args(&spec.args);
+                // The daemon's storage credentials stay with the daemon.
+                for (k, _) in std::env::vars_os() {
+                    if k.to_str().is_some_and(|k| k.starts_with("AWS_")) {
+                        cmd.env_remove(&k);
+                    }
+                }
+                for k in crate::storage::CREDENTIAL_VARIABLES {
+                    cmd.env_remove(k);
+                }
                 cmd.env("PATH", &self.base_path);
                 for (k, v) in &spec.env {
                     cmd.env(k, v);
@@ -504,5 +513,29 @@ async fn capture(mut r: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
         // Keep the head; past the cap keep draining so the child never blocks on a full pipe.
         let room = MAX_CAPTURE.saturating_sub(out.len());
         out.extend_from_slice(&buf[..n.min(room)]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_command_gets_none_of_the_storage_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "dataDir": dir.path().join("data"),
+            "seats": 1,
+            "capacity": { "ios": 0, "android": 0 },
+            "defaultQuota": { "monthlyMinutes": 1, "maxConcurrent": 1, "maxLeaseMinutes": 1, "idleMinutes": 1 },
+            "isolation": { "mode": "shared" },
+        });
+        let runner = Runner::new(&Config::parse(&config.to_string(), dir.path()).unwrap()).unwrap();
+        let account = Account { name: "alice".into(), os_user: None, workspace: dir.path().into() };
+        let cmd = runner.command(&account, &CmdSpec::new("/usr/bin/env"), None).unwrap();
+        let envs: Vec<_> = cmd.as_std().get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
+        for k in crate::storage::CREDENTIAL_VARIABLES {
+            assert!(envs.contains(&(k.into(), None)), "{k} is not removed: {envs:?}");
+        }
     }
 }

@@ -31,12 +31,16 @@ jobs:
 
   linux:
     # Linux builds the Android path (the simulators' preferences table is left out), tests the root
-    # helpers as root (the runner has passwordless sudo), and runs the store on rqlite, with the
-    # rqlited version and checksum that the Dockerfile pins.
+    # helpers as root (the runner has passwordless sudo), runs the store on rqlite, with the
+    # rqlited version and checksum that the Dockerfile pins, and runs the storage tests against
+    # a MinIO build in a container (MinIO publishes no images of its own any more), pinned by
+    # digest.
     runs-on: ubuntu-latest
     env:
       RQLITE_VERSION: 10.10.2
       RQLITE_SHA256: c7b8611d14214054c95f444ab7ea3abf645ade0283b7a4a49824e3ff9a4e8ece
+      MINIO_IMAGE: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+      SEIJI_TEST_S3_URL: http://127.0.0.1:9000
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -54,9 +58,14 @@ jobs:
           echo "$RQLITE_SHA256  $RUNNER_TEMP/rqlite.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/rqlite.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Start an S3-compatible server
+        run: |
+          docker run -d --name minio -p 127.0.0.1:9000:9000 "$MINIO_IMAGE" server /data
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:9000/minio/health/live && exit 0; sleep 1; done
+          docker logs minio; exit 1
       - name: Test
         run: cargo test --locked
       - name: Test on rqlite
-        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout
+        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout --test storage
       - name: Root helpers
         run: cargo build --locked --bin seiji && sudo scripts/ci-linux-root.sh target/debug/seiji

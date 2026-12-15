@@ -167,7 +167,7 @@ In a cluster, the node that receives `acquire_device` picks where the lease runs
 2. **Admission on the home node.** The first candidate runs the [admission](#capacity-and-admission) of the lease on itself: its own model check, the tenant account on its host, its ports, and the one store request with the user's checks and its own `node_active` and `capacity_left`. The receiving node asks over the node API (`POST /node/v1/leases/{id}/boot`), or runs it itself when it is the candidate. The home node creates and boots the device and answers with the lease.
 3. **Next candidate.** A refusal by the node (full, draining, a model or a tenant account it lacks, no console port, or no answer on any of its addresses) goes to the next candidate. A refusal of the user (budget, concurrency, a disabled user) ends the call with its usual error. When every candidate refuses, the call fails with the one node's own error, or with `no node has room for <platform> model "<model>" now: <node>: <refusal>; ...; try again later`.
 
-**Routing.** Every lease tool (`install_app`, the device tools, `inspect_screen`, `take_screenshot`, `run_actions`, `run_xctest`, `run_flow`, `release_device`, `share_screen`), the viewer link endpoints and `screenshot.jpg` resolve the lease on the receiving node with the owner check. A lease of another node goes to its home node with the user id (`POST /node/v1/leases/{id}/call`); the home node reads the user again and runs the same code and checks as on one host. The tunnel of `seiji forward` is redirected to the home node's `publicUrl`, and viewer links point there too. Uploads and run files stay on the node that received them until builds and evidence move to S3.
+**Routing.** Every lease tool (`install_app`, the device tools, `inspect_screen`, `take_screenshot`, `run_actions`, `run_xctest`, `run_flow`, `release_device`, `share_screen`), the viewer link endpoints and `screenshot.jpg` resolve the lease on the receiving node with the owner check. A lease of another node goes to its home node with the user id (`POST /node/v1/leases/{id}/call`); the home node reads the user again and runs the same code and checks as on one host. The tunnel of `seiji forward` is redirected to the home node's `publicUrl`, and viewer links point there too. With [storage](configuration.md#storage), builds and the files of ended runs are in S3, so every node reads them; without it, they stay on the node that received or ran them, and only that node reads them.
 
 A release that reaches the home node during the boot finds the lease's runtime: the home node registers it before the admission makes the lease visible, as on one host. A boot whose answer is lost is never billed. When the receiving node gets no answer, it ends the lease as `boot_failed`, unbilled, and if the home node's admission has not reached the store yet, that admission then fails. When the home node cannot deliver its answer (the receiving node went away), it ends the lease the same way once the boot is done. A home node whose boot finds its lease ended deletes the device it made, whether the boot worked or failed.
 
@@ -245,10 +245,9 @@ Admission does not reserve budget. A user with one minute left can start a lease
 
 ## The reaper
 
-The **reaper** is a loop that runs every 15 s in `seiji serve`. Each pass:
+The **reaper** is a loop that runs every 15 s in `seiji serve`. [Retention](#builds-and-retention) runs on a task of its own, so a slow bucket never delays a release: in every pass of that task (every 15 s) on a single host, and once an hour (plus up to 10 minutes at random) on each node of a cluster.
 
-1. Runs [retention](#builds-and-retention) when it is due: in every pass on a single host, and once an hour (plus up to 10 minutes at random) on each node of a cluster.
-2. For each active lease of this node, picks the first end reason that applies, in this order, and releases the lease:
+Each pass of the reaper, for each active lease of this node, picks the first end reason that applies, in this order, and releases the lease:
 
 | Order | End reason | Condition | Applies to |
 |---|---|---|---|
@@ -281,7 +280,7 @@ A **build** is an app file that a user gives Seiji to install. Its id is `a_` pl
 | Count | At most the user's `maxBuilds`, or `maxBuildsPerUser` (default 10) when its quota has none, builds at a time. A service user, one account that many agents share, can get a higher `maxBuilds` than a person. Above it, an upload gets HTTP `429` and a download fails with "you already keep N builds, the limit is M; they expire Hh after upload". Free room with `DELETE /v1/apps/{id}`: it deletes one of the caller's builds at once. |
 | Formats | iOS: a `.zip`, `.tar.gz` or `.tgz` that holds a simulator `.app` bundle. Android: an `.apk`. |
 | Reuse | One build can be installed on any number of the user's leases. Each install copies it into the lease dir. |
-| Retention | Retention deletes a build `appRetentionHours` (default 72) after it arrived, then `install_app` fails with "no uploaded app ...". In a cluster it runs hourly, so a build can stay up to about 70 minutes longer, and counts against the limit until then. `DELETE /v1/apps/{id}` deletes it earlier, the same way. A device that has the app installed keeps it. Only the node that holds the build's file deletes it: it claims the build in the store first (`deleting_by`, `deleting_at`), so two passes never delete one build twice, and a claim older than 10 minutes, of a pass that stopped, is taken over. |
+| Retention | Retention deletes a build `appRetentionHours` (default 72) after it arrived, then `install_app` fails with "no uploaded app ...". In a cluster it runs hourly, so a build can stay up to about 70 minutes longer, and counts against the limit until then. `DELETE /v1/apps/{id}` deletes it earlier, the same way. A device that has the app installed keeps it. A build in [storage](configuration.md#storage) is deleted by any node with storage; a build not in storage only by the node that holds its file. The node that deletes it claims the build in the store first (`deleting_by`, `deleting_at`), so two passes never delete one build twice, and a claim older than 10 minutes, of a pass that stopped, is taken over. |
 
 [mcp.md](mcp.md#http-api) gives the upload interface.
 
@@ -421,7 +420,7 @@ The tool result and `export_evidence` give the SHA-256 of `manifest.json` itself
 
 ### Retention
 
-Retention deletes a run and its files `evidence.retentionHours` (default 168) after the run ended. A run outlives its lease: the evidence stays after the release. After the deletion, `get_run` fails with `no run "r_..." for you`. As for builds, only the node that holds the files deletes a run: the home node of its lease, after a claim in the store. In a cluster retention runs hourly, so a run can stay up to about 70 minutes longer. The builds and runs of a node that is gone stay until it comes back; they move to S3 in a later release.
+Retention deletes a run and its files `evidence.retentionHours` (default 168) after the run ended. A run outlives its lease: the evidence stays after the release. After the deletion, `get_run` fails with `no run "r_..." for you`. As for builds, any node with [storage](configuration.md#storage) deletes a run whose files are there, and only the home node of its lease one whose files are on its disk, after a claim in the store. In a cluster retention runs hourly, so a run can stay up to about 70 minutes longer. Builds and runs on the disk of a node that is gone stay until it comes back.
 
 ### The installed app
 

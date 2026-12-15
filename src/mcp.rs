@@ -864,7 +864,7 @@ impl SeijiMcp {
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
         Ok(match self.pool.run_manifest(&user, &args.run_id).await {
-            Ok((m, _)) => text(head(&serde_json::to_string_pretty(&m).unwrap_or_default(), MAX_TEXT)),
+            Ok(ev) => text(head(&serde_json::to_string_pretty(&ev.manifest).unwrap_or_default(), MAX_TEXT)),
             Err(e) => fail(e),
         })
     }
@@ -879,24 +879,26 @@ impl SeijiMcp {
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
         let r = async {
-            let (path, bytes) = self.pool.run_file(&user, &args.run_id, &args.path).await?;
+            let file = self.pool.run_file(&user, &args.run_id, &args.path).await?;
+            let bytes = file.bytes;
             let kind = evidence::content_type(&args.path);
             let url = format!("{}/files/{}", self.pool.run_url(&args.run_id), args.path);
             if kind.starts_with("image/") {
-                return anyhow::Ok(CallToolResult::success(vec![jpeg(&evidence::preview_jpeg(&path).await?)]));
+                let image = self.pool.read_run_file(&file, None).await?;
+                return anyhow::Ok(CallToolResult::success(vec![jpeg(&evidence::preview_jpeg(image).await?)]));
             }
             let textual = kind.starts_with("text/")
                 || kind == "application/json"
                 || kind == "application/xml"
                 || kind == "application/yaml";
             if textual && bytes <= MAX_INLINE_ARTIFACT {
-                return Ok(text(String::from_utf8_lossy(&std::fs::read(&path)?).into_owned()));
+                return Ok(text(String::from_utf8_lossy(&self.pool.read_run_file(&file, None).await?).into_owned()));
             }
             if textual {
-                let content = evidence::read_tail(&path, MAX_INLINE_ARTIFACT)?;
+                let content = self.pool.read_run_file(&file, Some(MAX_INLINE_ARTIFACT)).await?;
                 return Ok(text(format!(
                     "{bytes} bytes; last {MAX_INLINE_ARTIFACT} shown. Full file: {url}\n\n{}",
-                    tail(&content, MAX_INLINE_ARTIFACT as usize)
+                    tail(&String::from_utf8_lossy(&content), MAX_INLINE_ARTIFACT as usize)
                 )));
             }
             Ok(json(&json!({ "path": args.path, "bytes": bytes, "content_type": kind, "download": url })))
@@ -915,9 +917,8 @@ impl SeijiMcp {
     ) -> Result<CallToolResult, McpError> {
         let user = caller(&ctx)?;
         let r = async {
-            let (manifest, dir) = self.pool.run_manifest(&user, &args.run_id).await?;
-            let (_, sha) = evidence::sha256_file(&dir.join(evidence::MANIFEST))?;
-            anyhow::Ok(evidence::markdown(&manifest, &self.pool.run_url(&args.run_id), &sha))
+            let ev = self.pool.run_manifest(&user, &args.run_id).await?;
+            anyhow::Ok(evidence::markdown(&ev.manifest, &self.pool.run_url(&args.run_id), &ev.manifest_sha256))
         }
         .await;
         Ok(r.map_or_else(fail, text))

@@ -423,26 +423,29 @@ async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Ba
     assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
 }
 
-/// Whether the table the newest migration adds, `rollout`, is there.
-const NEWEST_TABLE: &str = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rollout'";
+/// The columns of the storage keys, which the newest migration adds.
+const NEWEST_COLUMNS: &str = "SELECT
+    (SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name = 'object_key')
+  + (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = 'object_key')";
 
 async fn two_nodes_that_start_with_a_newer_schema_migrate_once(backend: Backend) {
     let (_dir, db) = fresh(backend).await;
     db.open().await;
-    assert_eq!(db.query_i64(NEWEST_TABLE, json!([])).await, 1);
+    assert_eq!(db.query_i64(NEWEST_COLUMNS, json!([])).await, 2);
     // The database as the release before left it: without the newest migration.
     db.exec_batch(&format!(
-        "DROP TABLE rollout; UPDATE meta SET value = {} WHERE key = 'schema_version'",
+        "ALTER TABLE apps DROP COLUMN object_key; ALTER TABLE runs DROP COLUMN object_key;
+         UPDATE meta SET value = {} WHERE key = 'schema_version'",
         SCHEMA_VERSION - 1
     ))
     .await;
-    assert_eq!(db.query_i64(NEWEST_TABLE, json!([])).await, 0);
+    assert_eq!(db.query_i64(NEWEST_COLUMNS, json!([])).await, 0);
 
     // Two nodes of the new release start at once: one runs the migration, the other finds the
-    // version raised. A second run would fail on the table it creates.
+    // version raised. A second run would fail on the columns it adds.
     let (a, b) = tokio::join!(db.open(), db.open());
     assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
-    assert_eq!(db.query_i64(NEWEST_TABLE, json!([])).await, 1);
+    assert_eq!(db.query_i64(NEWEST_COLUMNS, json!([])).await, 2);
     assert_eq!(a.schema_version().await.unwrap(), b.schema_version().await.unwrap());
 }
 
@@ -654,9 +657,10 @@ async fn a_sqlite_database_imports_into_an_empty_rqlite_once() {
         ended_at: None,
         bytes: 0,
         summary: None,
+        object_key: None,
     };
     sqlite.insert_run(&run).await.unwrap();
-    sqlite.finish_run("r_1", "passed", t + 60, 1234, "2 steps passed").await.unwrap();
+    sqlite.finish_run("r_1", "passed", t + 60, 1234, "2 steps passed", None).await.unwrap();
 
     let node = Rqlited::start("n1", None).await;
     let config = dir.path().join("seiji.json");
@@ -707,8 +711,16 @@ async fn an_imported_single_host_becomes_the_cluster_node_it_runs_as() {
     let sqlite = Store::open_sqlite(&file).await.unwrap();
     let (alice, _) = sqlite.add_user("alice", None, QUOTA, 10).await.unwrap();
     sqlite.admit(&lease("l_held", alice.id, Platform::Ios, 1, t), 10).await.unwrap();
-    let app = App { id: "a_old".into(), user_id: alice.id, filename: "a.zip".into(), path: "/x/a.zip".into(), size: 1 };
-    sqlite.insert_app(&app, "local").await.unwrap();
+    let app = App {
+        id: "a_old".into(),
+        user_id: alice.id,
+        filename: "a.zip".into(),
+        path: "/x/a.zip".into(),
+        size: 1,
+        node_id: "local".into(),
+        object_key: None,
+    };
+    sqlite.insert_app(&app).await.unwrap();
     TestDb::Sqlite(file.clone()).exec("UPDATE apps SET created_at = ?1", json!([t])).await;
 
     let node = Rqlited::start("n1", None).await;
@@ -736,7 +748,8 @@ async fn an_imported_single_host_becomes_the_cluster_node_it_runs_as() {
     let held: Vec<String> = store.active_leases_on("mac-a").await.unwrap().into_iter().map(|l| l.id).collect();
     assert_eq!(held, ["l_held"]);
     assert!(store.active_leases_on("local").await.unwrap().is_empty());
-    let due: Vec<String> = store.claim_expired_apps("mac-a", t + 1).await.unwrap().into_iter().map(|a| a.id).collect();
+    let due = store.claim_expired_apps("mac-a", t + 1, false).await.unwrap();
+    let due: Vec<String> = due.into_iter().map(|a| a.id).collect();
     assert_eq!(due, ["a_old"], "mac-a's retention finds the imported build");
 }
 
@@ -788,11 +801,12 @@ async fn rqlite_writes_whose_answer_is_lost_settle() {
         ended_at: None,
         bytes: 0,
         summary: None,
+        object_key: None,
     };
     faults.add(applied("INSERT INTO runs"));
     store.insert_run(&run).await.unwrap();
     faults.add(applied("UPDATE runs SET status"));
-    store.finish_run("r_1", "passed", t + 60, 10, "1 step passed").await.unwrap();
+    store.finish_run("r_1", "passed", t + 60, 10, "1 step passed", None).await.unwrap();
     assert_eq!(store.run("r_1", bob.id).await.unwrap().unwrap().status, "passed");
     assert_eq!(faults.left(), 0);
 

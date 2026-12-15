@@ -68,6 +68,7 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Soak time** | `cluster.updates.soakMinutes`: how long a canary runs a new release, healthy and taking leases, before the rollout's next turn. |
 | **simctl** | `xcrun simctl`, the Xcode command that creates, boots, captures and deletes iOS simulators. |
 | **Step** | One action of `run_actions` (for example `tap` or `wait_for`), or one Maestro command or test case of a run, recorded with its status, timing, error and files. |
+| **Storage** | The S3 bucket (or a bucket of an S3-compatible server) of `storage` in the config, which keeps builds and the files of ended runs so that every node reads them ([configuration.md](configuration.md#storage)). Not the store. |
 | **Store** | Where Seiji keeps users, leases, builds and runs: the SQLite file `<dataDir>/seiji.db`, or rqlite with `store.kind` `"rqlite"` ([configuration.md](configuration.md#store)). Both run the same statements; a store request is one `query` or one `execute`. |
 | **Store CA** | The CA of the store's TLS: a root of its own, apart from the cluster root, and the only issuer `rqlited` and the store's client trust ([security.md](security.md#the-store-ca)). Its key sits with the enrollment CA. |
 | **Store certificate** | A node's certificate for `rqlited` and the store's client (`store.certFile`), from the store CA, valid 7 days and renewed 4 days before its end, signed only for an `active` or `draining` node (and renewed for a `lost` one). |

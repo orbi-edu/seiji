@@ -52,7 +52,8 @@ fn bad(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
 }
 
-/// Streams the request body to `<dataDir>/apps/<user id>/<app_id>/<filename>`.
+/// Streams the request body to `<dataDir>/apps/<user id>/<app_id>/<filename>`; with storage, on
+/// to the bucket, and the local copy goes.
 async fn upload(State(pool): State<Arc<Pool>>, req: Request) -> Response {
     let Some(AuthedUser(user)) = req.extensions().get::<AuthedUser>().cloned() else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -104,15 +105,19 @@ async fn store_upload(pool: &Pool, user: &User, filename: &str, body: Body) -> R
             return Err(e);
         }
     };
-    let app = App {
+    let mut app = App {
         id,
         user_id: user.id,
         filename: filename.to_string(),
         path: path.to_string_lossy().into_owned(),
         size: size as i64,
+        node_id: pool.config.node().node_id.clone(),
+        object_key: None,
     };
-    let node = &pool.config.node().node_id;
-    pool.store.insert_app(&app, node).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    pool.keep_build(&mut app).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if app.object_key.is_some() {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
     Ok(app)
 }
 
@@ -136,7 +141,12 @@ async fn file_response(path: &std::path::Path, content_type: &str, download_name
         Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("opening the file: {e}")),
     };
     let len = file.metadata().await.map(|m| m.len()).ok();
-    let mut resp = Body::from_stream(tokio_util::io::ReaderStream::new(file)).into_response();
+    stream_response(Body::from_stream(tokio_util::io::ReaderStream::new(file)), len, content_type, download_name)
+}
+
+/// `body` as a private, not cached download.
+fn stream_response(body: Body, len: Option<u64>, content_type: &str, download_name: Option<&str>) -> Response {
+    let mut resp = body.into_response();
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(content_type) {
         h.insert(header::CONTENT_TYPE, v);
@@ -154,21 +164,25 @@ async fn file_response(path: &std::path::Path, content_type: &str, download_name
     resp
 }
 
-/// `GET /v1/runs/{run_id}/files/{*path}`: one file the run's manifest lists (or `manifest.json`).
+/// `GET /v1/runs/{run_id}/files/{*path}`: one file the run's manifest lists (or `manifest.json`),
+/// from this node's disk or from storage.
 async fn run_file(
     State(pool): State<Arc<Pool>>,
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath((run_id, rel)): UrlPath<(String, String)>,
 ) -> Response {
-    match pool.run_file(&user, &run_id, &rel).await {
-        Ok((path, _)) => {
-            let name = rel.rsplit('/').next().unwrap_or("file");
-            let kind = crate::evidence::content_type(&rel);
-            let attach = !(kind.starts_with("image/") || kind.starts_with("text/") || kind == "application/json");
-            file_response(&path, kind, attach.then_some(name)).await
-        }
-        Err(e) => bad(StatusCode::NOT_FOUND, format!("{e:#}")),
-    }
+    let file = match pool.run_file(&user, &run_id, &rel).await {
+        Ok(file) => file,
+        Err(e) => return bad(StatusCode::NOT_FOUND, format!("{e:#}")),
+    };
+    let (stream, len) = match pool.open_run_file(&file).await {
+        Ok(opened) => opened,
+        Err(e) => return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    let name = rel.rsplit('/').next().unwrap_or("file");
+    let kind = crate::evidence::content_type(&rel);
+    let attach = !(kind.starts_with("image/") || kind.starts_with("text/") || kind == "application/json");
+    stream_response(Body::from_stream(stream), len, kind, attach.then_some(name))
 }
 
 /// `GET /v1/runs/{run_id}/evidence.zip`: the whole run, manifest included.
@@ -177,12 +191,12 @@ async fn evidence_zip(
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath(run_id): UrlPath<String>,
 ) -> Response {
-    let dir = match pool.run_manifest(&user, &run_id).await {
-        Ok((_, dir)) => dir,
+    let ev = match pool.run_manifest(&user, &run_id).await {
+        Ok(ev) => ev,
         Err(e) => return bad(StatusCode::NOT_FOUND, format!("{e:#}")),
     };
     let zip = pool.config.data_dir.join("run").join(format!("{}.zip", uuid::Uuid::new_v4().simple()));
-    if let Err(e) = crate::evidence::zip(&dir, &zip).await {
+    if let Err(e) = pool.evidence_zip(&run_id, &ev, &zip).await {
         let _ = std::fs::remove_file(&zip);
         return bad(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     }
@@ -198,12 +212,10 @@ async fn run_report(
     Extension(AuthedUser(user)): Extension<AuthedUser>,
     UrlPath(run_id): UrlPath<String>,
 ) -> Response {
-    let report = async {
-        let (manifest, dir) = pool.run_manifest(&user, &run_id).await?;
-        let (_, sha) = crate::evidence::sha256_file(&dir.join(crate::evidence::MANIFEST))?;
-        anyhow::Ok(crate::evidence::markdown(&manifest, &pool.run_url(&run_id), &sha))
-    }
-    .await;
+    let report = pool
+        .run_manifest(&user, &run_id)
+        .await
+        .map(|ev| crate::evidence::markdown(&ev.manifest, &pool.run_url(&run_id), &ev.manifest_sha256));
     match report {
         Ok(md) => (
             [

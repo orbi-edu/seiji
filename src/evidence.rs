@@ -168,17 +168,6 @@ pub async fn copy_out(
     Ok(report)
 }
 
-/// The last `max` bytes of a file as text, without reading the rest.
-pub fn read_tail(path: &Path, max: u64) -> Result<String> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(max)))?;
-    let mut buf = Vec::with_capacity(max.min(len) as usize);
-    file.take(max).read_to_end(&mut buf)?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
 pub fn sha256_file(path: &Path) -> Result<(u64, String)> {
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -432,8 +421,7 @@ pub fn xctest_steps(tests_json: &Path) -> Vec<serde_json::Value> {
 }
 
 /// A JPEG of a run image (`crate::jpeg`), made in-process from the daemon's own copy.
-pub async fn preview_jpeg(src: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+pub async fn preview_jpeg(bytes: Vec<u8>) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || crate::jpeg::encode(&bytes)).await?.context("converting the image")
 }
 

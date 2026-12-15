@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod db;
+pub mod s3;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -447,7 +448,8 @@ pub const DENY_LIST_REFRESH: Duration = Duration::from_millis(200);
 /// Starts a node as `seiji serve` does: the store, the catalog and the first heartbeat, the node
 /// API and the enrollment endpoint (reading the deny list and the certificate files every
 /// [`DENY_LIST_REFRESH`]), the HTTP server. A `cluster` section without `publicUrl` gets the
-/// node's HTTP URL. It stops with `stop`. `commit` stands for the binary's commit.
+/// node's HTTP URL. A `storage` section uses the keys of the test's S3 server ([`s3`]). It stops
+/// with `stop`. `commit` stands for the binary's commit.
 pub async fn start_node(
     config: &Value,
     base: &Path,
@@ -465,7 +467,10 @@ pub async fn start_node(
     let store = Arc::new(Store::open(&config).await.unwrap());
     let runner = Arc::new(Runner::new(&config).unwrap());
     let fake = Arc::new(fake);
-    let mut pool = Pool::new(config, store, runner, fake.clone());
+    let mut pool = Pool::new(config.clone(), store, runner, fake.clone());
+    if let Some(storage) = &config.storage {
+        pool.storage = Some(s3::storage(storage));
+    }
     if let Some(commit) = commit {
         pool = pool.with_commit(commit);
     }

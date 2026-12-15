@@ -107,6 +107,7 @@ pub struct Lease {
     pub node_id: String,
 }
 
+/// A build. Its file is at `path` on node `node_id` until storage has it as `object_key`.
 #[derive(Debug, Clone)]
 pub struct App {
     pub id: String,
@@ -114,6 +115,10 @@ pub struct App {
     pub filename: String,
     pub path: String,
     pub size: i64,
+    /// The node that received the build.
+    pub node_id: String,
+    /// Its key in the bucket (`storage`); `None` while only `node_id`'s disk has it.
+    pub object_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1075,6 +1080,8 @@ const MIGRATIONS: &[&[&str]] = &[
   since INTEGER NOT NULL,
   reason TEXT
 )"],
+    // The place of builds and run files in the bucket (`storage`).
+    &["ALTER TABLE apps ADD COLUMN object_key TEXT", "ALTER TABLE runs ADD COLUMN object_key TEXT"],
 ];
 
 /// The schema version this build migrates a database to: the number of [`MIGRATIONS`].
@@ -1250,6 +1257,8 @@ fn model_row(r: &Row) -> Result<CatalogModel> {
     Ok(CatalogModel { name, spec })
 }
 
+const APP_COLS: &str = "id, user_id, filename, path, size, node_id, object_key";
+
 fn app_row(r: &Row) -> Result<App> {
     Ok(App {
         id: text_at(r, 0)?,
@@ -1257,6 +1266,8 @@ fn app_row(r: &Row) -> Result<App> {
         filename: text_at(r, 2)?,
         path: text_at(r, 3)?,
         size: i64_at(r, 4)?,
+        node_id: text_at(r, 5)?,
+        object_key: opt_text_at(r, 6)?,
     })
 }
 
@@ -2215,10 +2226,11 @@ impl Store {
         i64_at(&rows.rows[0], 0)
     }
 
-    /// Adds a build whose files are on node `node_id`'s disk.
-    pub async fn insert_app(&self, app: &App, node_id: &str) -> Result<()> {
+    /// Adds a build that `app.node_id` received.
+    pub async fn insert_app(&self, app: &App) -> Result<()> {
         let inserted = self.execute_one(
-            "INSERT INTO apps (id, user_id, filename, path, size, created_at, node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO apps (id, user_id, filename, path, size, created_at, node_id, object_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             vec![
                 app.id.clone().into(),
                 app.user_id.into(),
@@ -2226,7 +2238,8 @@ impl Store {
                 app.path.clone().into(),
                 app.size.into(),
                 now().into(),
-                node_id.into(),
+                app.node_id.clone().into(),
+                app.object_key.clone().into(),
             ],
         );
         if let Err(e) = inserted.await {
@@ -2238,32 +2251,36 @@ impl Store {
 
     pub async fn app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
         let rows = self.query(
-            "SELECT id, user_id, filename, path, size FROM apps WHERE id = ?1 AND user_id = ?2",
+            format!("SELECT {APP_COLS} FROM apps WHERE id = ?1 AND user_id = ?2"),
             vec![id.into(), user_id.into()],
         );
         first(rows.await?, app_row)
     }
 
     /// Removes and returns the user's app `id`; `None` when the user has no such app. When rqlite
-    /// cannot say whether the delete applied, this is an error; if it did apply, the build's files
-    /// stay on disk.
+    /// cannot say whether the delete applied, this is an error; if it did apply, the build's file
+    /// or object stays.
     pub async fn take_app(&self, id: &str, user_id: i64) -> Result<Option<App>> {
         let out = self.execute_one(
-            "DELETE FROM apps WHERE id = ?1 AND user_id = ?2 RETURNING id, user_id, filename, path, size",
+            format!("DELETE FROM apps WHERE id = ?1 AND user_id = ?2 RETURNING {APP_COLS}"),
             vec![id.into(), user_id.into()],
         );
         first(out.await?.returning, app_row)
     }
 
-    /// Claims for node `node_id` the builds on its disk that arrived before `before`, and returns
-    /// them. A build claimed by a node within the last 10 minutes is left to that claim; an older
-    /// claim is taken over. Deleting the claimed rows is [`Store::delete_claimed_apps`].
-    pub async fn claim_expired_apps(&self, node_id: &str, before: i64) -> Result<Vec<App>> {
+    /// Claims for node `node_id` the builds that arrived before `before`, and returns them: those
+    /// on its disk, and with `stored` (the node reaches the bucket) those in storage. A build
+    /// claimed by a node within the last 10 minutes is left to that claim; an older claim is
+    /// taken over. Deleting the claimed rows is [`Store::delete_claimed_apps`].
+    pub async fn claim_expired_apps(&self, node_id: &str, before: i64, stored: bool) -> Result<Vec<App>> {
         let out = self.execute_idempotent(
-            "UPDATE apps SET deleting_by = ?1, deleting_at = unixepoch()
-             WHERE node_id = ?1 AND created_at < ?2 AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600)
-             RETURNING id, user_id, filename, path, size",
-            vec![node_id.into(), before.into()],
+            format!(
+                "UPDATE apps SET deleting_by = ?1, deleting_at = unixepoch()
+                 WHERE created_at < ?2 AND CASE WHEN object_key IS NULL THEN node_id = ?1 ELSE ?3 END
+                   AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600)
+                 RETURNING {APP_COLS}"
+            ),
+            vec![node_id.into(), before.into(), stored.into()],
         );
         decode(out.await?.returning, app_row)
     }
@@ -2278,6 +2295,30 @@ impl Store {
             .await?;
         }
         Ok(())
+    }
+
+    /// The builds that node `node_id` received and storage does not have yet, except those a
+    /// retention pass claimed.
+    pub async fn pending_apps(&self, node_id: &str) -> Result<Vec<App>> {
+        let rows = self.query(
+            format!(
+                "SELECT {APP_COLS} FROM apps WHERE node_id = ?1 AND object_key IS NULL AND deleting_by IS NULL
+                 ORDER BY created_at"
+            ),
+            vec![node_id.into()],
+        );
+        decode(rows.await?, app_row)
+    }
+
+    /// Records that storage has build `id` as `key`, unless a retention pass claimed it or its row
+    /// is gone; `false` then. Sent again, it finds its own key and says `true`.
+    pub async fn set_app_object_key(&self, id: &str, key: &str) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE apps SET object_key = ?2
+             WHERE id = ?1 AND (object_key IS NULL OR object_key = ?2) AND deleting_by IS NULL RETURNING id",
+            vec![id.into(), key.into()],
+        );
+        Ok(!out.await?.returning.rows.is_empty())
     }
 
     // ---- runs ----
@@ -2305,10 +2346,19 @@ impl Store {
         Ok(())
     }
 
-    pub async fn finish_run(&self, id: &str, status: &str, ended_at: i64, bytes: i64, summary: &str) -> Result<()> {
+    /// Ends run `id`; `object_key` is the key prefix of its files when storage has them.
+    pub async fn finish_run(
+        &self,
+        id: &str,
+        status: &str,
+        ended_at: i64,
+        bytes: i64,
+        summary: &str,
+        object_key: Option<&str>,
+    ) -> Result<()> {
         self.execute_idempotent(
-            "UPDATE runs SET status = ?2, ended_at = ?3, bytes = ?4, summary = ?5 WHERE id = ?1",
-            vec![id.into(), status.into(), ended_at.into(), bytes.into(), summary.into()],
+            "UPDATE runs SET status = ?2, ended_at = ?3, bytes = ?4, summary = ?5, object_key = ?6 WHERE id = ?1",
+            vec![id.into(), status.into(), ended_at.into(), bytes.into(), summary.into(), object_key.into()],
         )
         .await?;
         Ok(())
@@ -2341,18 +2391,19 @@ impl Store {
         i64_at(&rows.await?.rows[0], 0)
     }
 
-    /// Claims for node `node_id` the runs of its leases (their files are on its disk) that ended
-    /// before `before`, and returns them; claims as in [`Store::claim_expired_apps`].
-    pub async fn claim_expired_runs(&self, node_id: &str, before: i64) -> Result<Vec<RunRow>> {
+    /// Claims for node `node_id` the runs that ended before `before`, and returns them: those of
+    /// its leases (their files are on its disk), and with `stored` those in storage; claims as in
+    /// [`Store::claim_expired_apps`].
+    pub async fn claim_expired_runs(&self, node_id: &str, before: i64, stored: bool) -> Result<Vec<RunRow>> {
         let out = self.execute_idempotent(
             format!(
                 "UPDATE runs SET deleting_by = ?1, deleting_at = unixepoch()
                  WHERE ended_at IS NOT NULL AND ended_at < ?2
-                   AND lease_id IN (SELECT id FROM leases WHERE node_id = ?1)
+                   AND CASE WHEN object_key IS NULL THEN lease_id IN (SELECT id FROM leases WHERE node_id = ?1) ELSE ?3 END
                    AND (deleting_by IS NULL OR deleting_at < unixepoch() - 600)
                  RETURNING {RUN_COLS}"
             ),
-            vec![node_id.into(), before.into()],
+            vec![node_id.into(), before.into(), stored.into()],
         );
         decode(out.await?.returning, run_row)
     }
@@ -2367,6 +2418,32 @@ impl Store {
             .await?;
         }
         Ok(())
+    }
+
+    /// The ended runs of node `node_id`'s leases whose files storage does not have yet, except
+    /// those a retention pass claimed.
+    pub async fn pending_runs(&self, node_id: &str) -> Result<Vec<RunRow>> {
+        let rows = self.query(
+            format!(
+                "SELECT {RUN_COLS} FROM runs
+                 WHERE object_key IS NULL AND status != 'running' AND deleting_by IS NULL
+                   AND lease_id IN (SELECT id FROM leases WHERE node_id = ?1)
+                 ORDER BY started_at"
+            ),
+            vec![node_id.into()],
+        );
+        decode(rows.await?, run_row)
+    }
+
+    /// Records that storage has the files of run `id` under `key`, as
+    /// [`Store::set_app_object_key`] does for a build.
+    pub async fn set_run_object_key(&self, id: &str, key: &str) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE runs SET object_key = ?2
+             WHERE id = ?1 AND (object_key IS NULL OR object_key = ?2) AND deleting_by IS NULL RETURNING id",
+            vec![id.into(), key.into()],
+        );
+        Ok(!out.await?.returning.rows.is_empty())
     }
 
     /// After a restart no run of this node is still executing: marks them `error` and returns them.
@@ -2729,7 +2806,8 @@ impl Store {
     }
 }
 
-/// A recorded run. Its files live in `<dataDir>/runs/<user id>/<run id>/`.
+/// A recorded run. Its files live in `<dataDir>/runs/<user id>/<run id>/` on the home node of
+/// its lease, until storage has them under `object_key`.
 #[derive(Debug, Clone)]
 pub struct RunRow {
     pub id: String,
@@ -2746,9 +2824,12 @@ pub struct RunRow {
     pub bytes: i64,
     /// One-line verdict.
     pub summary: Option<String>,
+    /// The key prefix of its files in the bucket; `None` while only its home node has them.
+    pub object_key: Option<String>,
 }
 
-const RUN_COLS: &str = "id, user_id, lease_id, kind, name, tags, status, started_at, ended_at, bytes, summary";
+const RUN_COLS: &str =
+    "id, user_id, lease_id, kind, name, tags, status, started_at, ended_at, bytes, summary, object_key";
 
 fn run_row(r: &Row) -> Result<RunRow> {
     Ok(RunRow {
@@ -2763,6 +2844,7 @@ fn run_row(r: &Row) -> Result<RunRow> {
         ended_at: opt_i64_at(r, 8)?,
         bytes: i64_at(r, 9)?,
         summary: opt_text_at(r, 10)?,
+        object_key: opt_text_at(r, 11)?,
     })
 }
 

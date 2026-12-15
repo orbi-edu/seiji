@@ -19,6 +19,8 @@ bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 futures-util = "0.3.34"
 hex = "0.4.3"
+# Expiry times of temporary AWS credentials (already in the tree through rusty-s3).
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 # Screenshots and image previews: PNG and JPEG in, JPEG out.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 libc = "0.2.191"
@@ -27,11 +29,14 @@ minisign-verify = "0.3.2"
 rand = "0.10.4"
 # The cluster CA and node certificates.
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# `stream`: builds and run files stream to and from S3 (no new crates: futures-util, tokio-util).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
 rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamable-http-server"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # The node API: its own TLS listener with client certificates.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+# Builds and run files in S3: SigV4-signed URLs for the reqwest client, with aws-lc-rs.
+rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] }
 # Release versions: the manifest's version against the current one.
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }

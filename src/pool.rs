@@ -2,7 +2,7 @@
 //! enforces idle timeouts, lease length and monthly budgets.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use crate::config::{Config, IsolationMode, Platform};
 use crate::devices::{DeviceCtx, Devices, InstalledApp};
 use crate::exec::{Account, Runner};
 use crate::maestro::Maestro;
+use crate::storage::Storage;
 use crate::store::{App, Lease, LeaseStatus, NodeRefused, Store, User, month_label, month_window, now};
 
 pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
@@ -61,9 +62,29 @@ struct Activity {
     written: i64,
 }
 
+/// A build's file on this node for one install or XCTest run. A copy that came from storage, or
+/// that storage already has, is deleted when this drops.
+pub(crate) struct LocalBuild {
+    pub(crate) path: PathBuf,
+    remove: Option<PathBuf>,
+}
+
+impl Drop for LocalBuild {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.remove
+            && let Err(e) = std::fs::remove_dir_all(dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("deleting the build copy {}: {e}", dir.display());
+        }
+    }
+}
+
 pub struct Pool {
     pub config: Arc<Config>,
     pub store: Arc<Store>,
+    /// The bucket of builds and run files (`storage`); `None` keeps them in `dataDir` only.
+    pub storage: Option<Storage>,
     pub(crate) devices: Arc<dyn Devices>,
     pub(crate) runner: Arc<Runner>,
     pub(crate) maestro: Maestro,
@@ -89,6 +110,9 @@ pub struct Pool {
     fenced: AtomicBool,
     /// When the next retention pass is due (Unix seconds).
     next_retention: StdMutex<i64>,
+    /// Readers of run dirs on this node hold it shared; [`Pool::publish_run`] holds it alone to
+    /// delete a run dir once storage has the files, so no reader loses them midway.
+    pub(crate) local_runs: Arc<tokio::sync::RwLock<()>>,
     /// The commit this node runs and reports in its heartbeat: the binary's.
     pub(crate) commit: String,
     /// The release whose rollout turn this process took, kept, or found itself healthy in. A
@@ -233,9 +257,12 @@ impl Pool {
     pub fn new(config: Arc<Config>, store: Arc<Store>, runner: Arc<Runner>, devices: Arc<dyn Devices>) -> Self {
         let maestro = Maestro::new(config.clone(), runner.clone());
         let viewers = crate::viewer::Viewers::new(&config.viewer, &config.data_dir);
+        let storage =
+            config.storage.as_ref().map(|s| Storage::new(s).expect("Config::parse checks the storage section"));
         Self {
             config,
             store,
+            storage,
             devices,
             runner,
             maestro,
@@ -249,6 +276,7 @@ impl Pool {
             peers: Default::default(),
             fenced: AtomicBool::new(false),
             next_retention: StdMutex::new(0),
+            local_runs: Default::default(),
             commit: crate::COMMIT.unwrap_or("unknown").to_string(),
             rollout_held: StdMutex::new(None),
         }
@@ -753,19 +781,79 @@ impl Pool {
     pub async fn install(&self, user: &User, lease_id: Option<&str>, source: AppSource) -> Result<InstalledApp> {
         // Fail fast on a bad lease before a download that may take minutes.
         self.peek_lease(user, lease_id).await?;
-        let app = match source {
+        let (app, build) = match source {
             AppSource::Uploaded(id) => {
-                self.store.app(&id, user.id).await?.with_context(|| format!("no uploaded app {id:?}"))?
+                let app = self.store.app(&id, user.id).await?.with_context(|| format!("no uploaded app {id:?}"))?;
+                let build = self.local_build(&app).await?;
+                (app, build)
             }
-            AppSource::Url(url) => self.download_app(user, &url).await?,
+            AppSource::Url(url) => {
+                let app = self.download_app(user, &url).await?;
+                let build = match app.object_key {
+                    // Storage has it: install from the download, then delete it.
+                    Some(_) => {
+                        LocalBuild { path: PathBuf::from(&app.path), remove: Some(self.apps_dir(app.user_id, &app.id)) }
+                    }
+                    // This node keeps it until storage takes it, which may happen during the install.
+                    None => self.local_build(&app).await?,
+                };
+                (app, build)
+            }
         };
-        let path = PathBuf::from(&app.path);
         self.with_lease(user, lease_id, |ctx, _, _, rt| async move {
-            let installed = self.devices.install(&ctx, &path, &app.filename).await?;
+            let installed = self.devices.install(&ctx, &build.path, &app.filename).await?;
             *rt.app.lock().expect("app mutex") = Some(installed.clone());
             Ok(installed)
         })
         .await
+    }
+
+    /// A file of `app` on this node for one install or XCTest run, deleted after it: a hard link
+    /// (else a copy) of the file where it arrived, while storage does not have it, so that its
+    /// upload may delete that directory meanwhile; or a download from storage. Both in
+    /// `<dataDir>/run/build-<uuid>/`.
+    pub(crate) async fn local_build(&self, app: &App) -> Result<LocalBuild> {
+        if app.object_key.is_none() && app.node_id != self.config.node().node_id {
+            bail!(
+                "build {} is on node {} and not in storage{}; upload it again, or install from a url",
+                app.id,
+                app.node_id,
+                if self.storage.is_some() { " yet" } else { " (this cluster has no storage section)" }
+            );
+        }
+        let dir = self.config.data_dir.join("run").join(format!("build-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let build = LocalBuild { path: dir.join(&app.filename), remove: Some(dir) };
+        match &app.object_key {
+            None => {
+                let at = Path::new(&app.path);
+                if std::fs::hard_link(at, &build.path).is_err() {
+                    std::fs::copy(at, &build.path).with_context(|| format!("reading build {}", app.id))?;
+                }
+            }
+            Some(key) => {
+                let storage = self
+                    .storage
+                    .as_ref()
+                    .with_context(|| format!("build {} is in storage, and this node has no storage section", app.id))?;
+                storage.download(key, &build.path).await.with_context(|| format!("fetching build {}", app.id))?;
+            }
+        }
+        Ok(build)
+    }
+
+    /// Records a build that arrived on this node at `app.path`. With storage, uploads it first,
+    /// so that its row names the object; a failed upload leaves the build on this node, which
+    /// uploads it later ([`Pool::upload_pending`]).
+    pub async fn keep_build(&self, app: &mut App) -> Result<()> {
+        if let Some(storage) = &self.storage {
+            let key = storage.app_key(app.user_id, &app.id, &app.filename);
+            match storage.put_file(&key, Path::new(&app.path)).await {
+                Ok(()) => app.object_key = Some(key),
+                Err(e) => tracing::warn!(app = %app.id, "the build stays on this node until storage takes it: {e:#}"),
+            }
+        }
+        self.store.insert_app(app).await
     }
 
     /// Refuses a new build when the user already keeps its build limit (`maxBuilds`, or
@@ -791,16 +879,27 @@ impl Pool {
     /// keeps it: an install copies the build into the lease dir.
     pub async fn delete_build(&self, user: &User, app_id: &str) -> Result<bool> {
         let Some(app) = self.store.take_app(app_id, user.id).await? else { return Ok(false) };
-        self.remove_build_files(&app, "deleted");
+        match self.remove_build(&app).await {
+            Ok(()) => tracing::info!(app = %app.id, user_id = app.user_id, "build deleted"),
+            Err(e) => tracing::warn!(app = %app.id, "deleting the build's object: {e:#}"),
+        }
         Ok(true)
     }
 
-    /// Deletes the directory of a build whose row is already gone.
-    fn remove_build_files(&self, app: &App, reason: &str) {
-        match std::fs::remove_dir_all(self.apps_dir(app.user_id, &app.id)) {
-            Ok(()) => tracing::info!(app = %app.id, user_id = app.user_id, reason, "build deleted"),
-            Err(e) => tracing::warn!(app = %app.id, "deleting {reason} build: {e}"),
+    /// Deletes the object of a build, and its directory when it arrived on this node. Fails only
+    /// when storage does: an object that is gone already is fine.
+    async fn remove_build(&self, app: &App) -> Result<()> {
+        if app.node_id == self.config.node().node_id
+            && let Err(e) = std::fs::remove_dir_all(self.apps_dir(app.user_id, &app.id))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(app = %app.id, "deleting the build's directory: {e}");
         }
+        if let Some(key) = &app.object_key {
+            let storage = self.storage.as_ref().context("this node has no storage section")?;
+            storage.delete(key).await?;
+        }
+        Ok(())
     }
 
     async fn download_app(&self, user: &User, url: &str) -> Result<App> {
@@ -853,21 +952,27 @@ impl Pool {
                 return Err(e);
             }
         };
-        let app = App { id, user_id: user.id, filename, path: path.to_string_lossy().into_owned(), size: size as i64 };
-        self.store.insert_app(&app, &self.config.node().node_id).await?;
+        let mut app = App {
+            id,
+            user_id: user.id,
+            filename,
+            path: path.to_string_lossy().into_owned(),
+            size: size as i64,
+            node_id: self.config.node().node_id.clone(),
+            object_key: None,
+        };
+        self.keep_build(&mut app).await?;
         Ok(app)
     }
 
     /// One reaper pass: release leases that went idle, ran too long, or whose owner ran out of budget;
     /// end leases stuck `booting` with no boot on this node; prune session recordings older than
-    /// `viewer.recording.retentionHours`; and, when it is due, run [`Pool::retention`].
+    /// `viewer.recording.retentionHours`. Retention and uploads run on their own task
+    /// ([`Pool::spawn_reaper`]), so a slow bucket never delays a release.
     pub async fn reap(&self) -> Result<()> {
         let t = now();
         self.viewers.prune(t);
         self.viewers.recordings.prune(t);
-        if self.retention_due(t) {
-            self.retention().await?;
-        }
         // A fenced node stopped its leases without the store, and its rejoin ends them as
         // `worker_lost` at their written activity. Ending them here, now, would bill the outage.
         if self.fenced() {
@@ -959,8 +1064,8 @@ impl Pool {
         Ok(())
     }
 
-    /// Whether a retention pass is due at `t`. A single host runs one in every reaper pass; a
-    /// cluster node every [`RETENTION_INTERVAL`] seconds plus a random part of
+    /// Whether a retention pass is due at `t`. A single host runs one in every pass of the files
+    /// task; a cluster node every [`RETENTION_INTERVAL`] seconds plus a random part of
     /// [`RETENTION_JITTER`], so the nodes' passes spread out.
     fn retention_due(&self, t: i64) -> bool {
         let mut next = self.next_retention.lock().expect("retention mutex");
@@ -973,29 +1078,80 @@ impl Pool {
         true
     }
 
-    /// One retention pass of this node: claims the builds on its disk older than
-    /// `appRetentionHours` and the runs of its leases that ended more than
-    /// `evidence.retentionHours` ago, deletes their files, then their rows. A claim gives each
-    /// item to one pass ([`Store::claim_expired_apps`]). Returns how many items it deleted.
+    /// One retention pass of this node: claims the builds older than `appRetentionHours` and the
+    /// runs that ended more than `evidence.retentionHours` ago, deletes their objects or files,
+    /// then their rows. It claims an item in storage only with a `storage` section, and an item
+    /// not in storage only on the node whose disk has it. A claim gives each item to one pass
+    /// ([`Store::claim_expired_apps`]); an item whose objects storage did not delete keeps its
+    /// row, and a pass after the claim's 10 minutes tries again. Returns how many items it deleted.
     pub async fn retention(&self) -> Result<usize> {
         let t = now();
         let me = &self.config.node().node_id;
-        let apps = self.store.claim_expired_apps(me, t - self.config.app_retention_hours * 3600).await?;
+        let stored = self.storage.is_some();
+        let apps = self.store.claim_expired_apps(me, t - self.config.app_retention_hours * 3600, stored).await?;
+        let mut gone = Vec::new();
         for app in &apps {
-            self.remove_build_files(app, "expired");
-        }
-        self.store.delete_claimed_apps(me, &apps.iter().map(|a| a.id.as_str()).collect::<Vec<_>>()).await?;
-        let runs = self.store.claim_expired_runs(me, t - self.config.evidence.retention_hours * 3600).await?;
-        for run in &runs {
-            let dir = crate::evidence::run_dir(&self.config, run.user_id, &run.id);
-            if let Err(e) = std::fs::remove_dir_all(&dir)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(run = %run.id, "deleting expired evidence: {e}");
+            match self.remove_build(app).await {
+                Ok(()) => gone.push(app.id.as_str()),
+                Err(e) => tracing::warn!(app = %app.id, "deleting an expired build: {e:#}"),
             }
         }
-        self.store.delete_claimed_runs(me, &runs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()).await?;
-        Ok(apps.len() + runs.len())
+        self.store.delete_claimed_apps(me, &gone).await?;
+        let runs = self.store.claim_expired_runs(me, t - self.config.evidence.retention_hours * 3600, stored).await?;
+        let mut gone_runs = Vec::new();
+        for run in &runs {
+            match self.remove_run_files(run).await {
+                Ok(()) => gone_runs.push(run.id.as_str()),
+                Err(e) => tracing::warn!(run = %run.id, "deleting expired evidence: {e:#}"),
+            }
+        }
+        self.store.delete_claimed_runs(me, &gone_runs).await?;
+        Ok(gone.len() + gone_runs.len())
+    }
+
+    /// With storage, uploads what only this node's disk has: builds whose upload failed, and the
+    /// files of ended runs that are not in storage. Each item's row then names its object, and
+    /// its directory goes. An item that fails is logged and left for the next pass; the others
+    /// go on. Returns how many items it uploaded.
+    pub async fn upload_pending(&self) -> Result<usize> {
+        let Some(storage) = &self.storage else { return Ok(0) };
+        let me = &self.config.node().node_id;
+        let mut done = 0;
+        for app in self.store.pending_apps(me).await? {
+            match self.publish_build(storage, &app).await {
+                Ok(true) => done += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(app = %app.id, "the build waits on this node: {e:#}"),
+            }
+        }
+        for run in self.store.pending_runs(me).await? {
+            match self.publish_run(run.user_id, &run.id).await {
+                Ok(true) => done += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!(run = %run.id, "the run's files wait on this node: {e:#}"),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Uploads a build that only this node has, names the object in its row, and deletes the
+    /// directory. `false` when the file is gone, or when the row is (or a retention pass claimed
+    /// it) by the time the upload is done: the object is deleted again then.
+    async fn publish_build(&self, storage: &Storage, app: &App) -> Result<bool> {
+        let path = Path::new(&app.path);
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let key = storage.app_key(app.user_id, &app.id, &app.filename);
+        storage.put_file(&key, path).await?;
+        if !self.store.set_app_object_key(&app.id, &key).await? {
+            storage.delete(&key).await?;
+            return Ok(false);
+        }
+        if let Err(e) = std::fs::remove_dir_all(self.apps_dir(app.user_id, &app.id)) {
+            tracing::warn!(app = %app.id, "deleting the build's directory after its upload: {e}");
+        }
+        Ok(true)
     }
 
     /// Whether this node stopped its leases because it could not write to the store.
@@ -1087,7 +1243,31 @@ impl Pool {
         Ok(ended)
     }
 
+    /// Runs [`Pool::reap`] every [`REAP_INTERVAL`] until `shutdown`, and on a task of its own the
+    /// files task: [`Pool::retention`] when it is due and, with storage, [`Pool::upload_pending`].
+    /// So neither a slow bucket nor a long upload delays a release.
     pub fn spawn_reaper(self: &Arc<Self>, shutdown: CancellationToken) {
+        let (pool, stop) = (self.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(REAP_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if pool.retention_due(now())
+                            && let Err(e) = pool.retention().await
+                        {
+                            tracing::warn!("retention: {e:#}");
+                        }
+                        match pool.upload_pending().await {
+                            Ok(0) => {}
+                            Ok(n) => tracing::info!("uploaded {n} waiting builds and runs to storage"),
+                            Err(e) => tracing::warn!("builds and runs wait on this node: {e:#}"),
+                        }
+                    }
+                    _ = stop.cancelled() => return,
+                }
+            }
+        });
         let pool = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(REAP_INTERVAL);

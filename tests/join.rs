@@ -835,8 +835,10 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
         filename: "Demo.zip".into(),
         path: "apps/1/Demo.zip".into(),
         size: 4,
+        node_id: "local".into(),
+        object_key: None,
     };
-    single.insert_app(&app, "local").await.unwrap();
+    single.insert_app(&app).await.unwrap();
     drop(single);
 
     let args = InitArgs {
@@ -854,7 +856,7 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
     assert_eq!(ops.calls()[..2], ["stop Daemon", "rqlited"]);
     let (pool, _) = ops.daemon();
     assert_eq!(pool.store.user_by_token(&token).await.unwrap().map(|u| u.name).as_deref(), Some("alice"));
-    let builds = pool.store.claim_expired_apps("mac-a", i64::MAX).await.unwrap();
+    let builds = pool.store.claim_expired_apps("mac-a", i64::MAX, false).await.unwrap();
     assert_eq!(builds.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a_0123456789ab"]);
     assert!(Config::load(&layout.config_file).unwrap().node().enrollment.is_some(), "the device node enrolls");
 }
