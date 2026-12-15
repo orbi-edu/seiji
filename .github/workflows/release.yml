@@ -5,12 +5,15 @@ name: Release
 #   seiji-<tag>-<target>.tar.gz              the seiji binary, for macOS arm64 and Linux x86_64/arm64
 #   seiji-sim-<tag>-aarch64-apple-darwin.tar.gz   the viewer's screen helper
 #   seiji-tern-plugin-<tag>.tar.gz           the Tern plugin
+# and the signed release manifest (docs/design/cluster.md#releases):
+#   release-manifest.json                    versions, schema range, host requirements, artifacts
+#   release-manifest.json.minisig            its minisign signature, made in the `release` environment
 # It also builds the container image (Dockerfile) for linux/amd64 and linux/arm64 and pushes it to
 # ghcr.io/<owner>/<repo>:<tag> and :latest.
 # The tag, Cargo.toml and tern-plugin/plugin.toml must carry the same version.
 # Run it by hand (workflow_dispatch) on an existing tag to test it: with dry_run (the default) it
-# builds everything and keeps the files as workflow artifacts instead of uploading them, and
-# pushes no image.
+# builds everything, signs the manifest with a key made for the run, keeps the files as workflow
+# artifacts instead of uploading them, and pushes no image.
 
 on:
   release:
@@ -33,6 +36,8 @@ permissions:
 env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
   CARGO_TERM_COLOR: always
+  # A dry run uploads nothing and never uses the release environment or its key.
+  DRY_RUN: ${{ github.event_name != 'release' && inputs.dry_run }}
 
 jobs:
   check:
@@ -48,6 +53,13 @@ jobs:
           echo "tag $TAG, Cargo.toml $cargo_version, tern-plugin/plugin.toml $plugin_version"
           if [ "${TAG#v}" != "$cargo_version" ] || [ "${TAG#v}" != "$plugin_version" ]; then
             echo "::error::tag $TAG, Cargo.toml $cargo_version and tern-plugin/plugin.toml $plugin_version do not agree"
+            exit 1
+          fi
+      - name: Check that a release has a public key
+        if: env.DRY_RUN != 'true'
+        run: |
+          if grep -q PLACEHOLDER release/signing.pub; then
+            echo "::error::release/signing.pub is still the placeholder; commit the release public key first (docs/security.md#release-signing)"
             exit 1
           fi
 
@@ -144,8 +156,107 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  upload:
+  manifest:
     needs: [seiji, seiji-sim, tern-plugin]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRERELEASE: ${{ github.event.release.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write release-manifest.json
+        run: |
+          # canary for a prerelease, stable otherwise.
+          if [ "$GITHUB_EVENT_NAME" != release ]; then
+            if ! PRERELEASE=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease); then
+              if [ "$DRY_RUN" != true ]; then
+                echo "::error::no release for $TAG"
+                exit 1
+              fi
+              echo "::notice::no release for $TAG; the dry run's manifest says stable"
+              PRERELEASE=false
+            fi
+          fi
+          channel=stable
+          if [ "$PRERELEASE" = true ]; then channel=canary; fi
+          # The x86_64 Linux seiji of this tag gives the schema range (`seiji release schema`).
+          tar -xzf "dist/seiji-$TAG-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP" seiji
+          mkdir manifest
+          scripts/release-manifest.sh "$TAG" "$channel" dist "$RUNNER_TEMP/seiji" > manifest/release-manifest.json
+          cat manifest/release-manifest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: manifest/release-manifest.json
+          if-no-files-found: error
+
+  # Signs the manifest. A release runs in the `release` environment: its required reviewers approve
+  # the job, and only it holds RELEASE_SIGNING_KEY. A dry run uses no environment and a key made
+  # for the run. Either way the tag's seiji then verifies the signature.
+  sign:
+    needs: manifest
+    runs-on: ubuntu-24.04
+    environment: ${{ (github.event_name == 'release' || !inputs.dry_run) && 'release' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifest
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: seiji-x86_64-unknown-linux-gnu
+          path: build
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: Take the release key
+        if: env.DRY_RUN != 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if grep -q PLACEHOLDER release/signing.pub; then
+            echo "::error::release/signing.pub is still the placeholder; commit the release public key first (docs/security.md#release-signing)"
+            exit 1
+          fi
+          if [ -z "$RELEASE_SIGNING_KEY" ]; then
+            echo "::error::the release environment has no RELEASE_SIGNING_KEY secret (docs/security.md#release-signing)"
+            exit 1
+          fi
+          (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/signing.key")
+      - name: Make a key for the dry run
+        if: env.DRY_RUN == 'true'
+        run: |
+          minisign -G -W -p "$RUNNER_TEMP/signing.pub" -s "$RUNNER_TEMP/signing.key"
+          echo "VERIFY_KEY=$RUNNER_TEMP/signing.pub" >> "$GITHUB_ENV"
+      # The key has no password (minisign -G -W); stdin is closed so that a key with one fails
+      # instead of waiting for it.
+      - name: Sign
+        run: |
+          minisign -S -s "$RUNNER_TEMP/signing.key" -m dist/release-manifest.json -x dist/release-manifest.json.minisig -t "seiji $TAG" < /dev/null
+          rm "$RUNNER_TEMP/signing.key"
+      # Without --key, seiji checks against the key it pins: the tag's release/signing.pub.
+      - name: Verify with the tag's seiji
+        run: |
+          tar -xzf "build/seiji-$TAG-x86_64-unknown-linux-gnu.tar.gz" -C build seiji
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            build/seiji release verify dist/release-manifest.json dist/release-manifest.json.minisig ${VERIFY_KEY:+--key "$VERIFY_KEY"} --target "$target"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-signature
+          path: dist/release-manifest.json.minisig
+          if-no-files-found: error
+
+  upload:
+    needs: [seiji, seiji-sim, tern-plugin, manifest, sign]
     if: github.event_name == 'release' || !inputs.dry_run
     runs-on: ubuntu-24.04
     permissions:
@@ -158,7 +269,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Attach to the release
-        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 dist/release-manifest.json dist/release-manifest.json.minisig --clobber --repo "$GITHUB_REPOSITORY"
 
   image:
     needs: check

@@ -203,6 +203,7 @@ Each [release](https://github.com/wiljafor1/seiji/releases) carries these files,
 | `seiji-<tag>-x86_64-unknown-linux-gnu.tar.gz`, `seiji-<tag>-aarch64-unknown-linux-gnu.tar.gz` | `seiji` for Linux on x86_64 and arm64. |
 | `seiji-sim-<tag>-aarch64-apple-darwin.tar.gz` | `seiji-sim`, the viewer's screen helper, for macOS on Apple silicon. |
 | `seiji-tern-plugin-<tag>.tar.gz` | The Tern plugin ([tern.md](tern.md#install)). |
+| `release-manifest.json`, `release-manifest.json.minisig` | The signed release manifest, without a `.sha256` file: version, commit, channel, host requirements, and every file above with its size and SHA-256 ([Verify the release manifest](#verify-the-release-manifest)). Only releases signed with the release key carry it. |
 
 A release's tag is `v<version>`, for example `v0.6.0`. Its `seiji --version` prints `seiji 0.6.0 (<commit>)`, with the tag's commit. This guide sets up a Mac, so it takes the `aarch64-apple-darwin` files.
 
@@ -226,7 +227,27 @@ A release's tag is `v<version>`, for example `v0.6.0`. Its `seiji --version` pri
    mkdir -p target/release && tar -xzf seiji-v0.6.0-aarch64-apple-darwin.tar.gz -C target/release && tar -xzf seiji-sim-v0.6.0-aarch64-apple-darwin.tar.gz -C target
    ```
 
-Then [install them](#install-the-binaries).
+Then [verify the release manifest](#verify-the-release-manifest), if the release has one, and [install them](#install-the-binaries).
+
+#### Verify the release manifest
+
+The `.sha256` files only catch a broken download: they are not signed. The release manifest is signed with the release key ([security.md](security.md#release-signing)), so it also proves that the files come from the release workflow. The public key is `release/signing.pub` in the clone.
+
+1. Download the manifest and its signature:
+   ```sh
+   tag=v0.6.0; for file in release-manifest.json release-manifest.json.minisig; do curl -fsSLO https://github.com/wiljafor1/seiji/releases/download/$tag/$file; done
+   ```
+2. Check the signature with a `seiji` you already trust:
+   ```sh
+   seiji release verify release-manifest.json release-manifest.json.minisig --key release/signing.pub --target aarch64-apple-darwin
+   ```
+   Without `seiji`, [minisign](https://jedisct1.github.io/minisign/) checks the same signature: `minisign -V -p release/signing.pub -m release-manifest.json`.
+3. `seiji release verify` prints the version, the channel (`stable`, or `canary` for a prerelease), the commit, and the target's files with their SHA-256 ([cli.md](cli.md#seiji-release)). Check that each download has that SHA-256:
+   ```sh
+   shasum -a 256 seiji-v0.6.0-aarch64-apple-darwin.tar.gz seiji-sim-v0.6.0-aarch64-apple-darwin.tar.gz
+   ```
+
+The manifest's `host` lists the oldest macOS, Xcode and AXe the release supports, from `release/requirements.json` at the tag. `updates_from` is the oldest version that may update to it, and `schema` is the range of database schema versions it works with ([cluster.md](design/cluster.md#releases)).
 
 ### From source
 

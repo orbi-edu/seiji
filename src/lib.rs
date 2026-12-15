@@ -14,6 +14,7 @@ pub mod maestro;
 pub mod mcp;
 pub mod node_api;
 pub mod pool;
+pub mod release;
 pub mod runs;
 #[cfg(target_os = "macos")]
 pub mod simprefs;

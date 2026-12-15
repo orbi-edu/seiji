@@ -799,6 +799,9 @@ const MIGRATIONS: &[&[&str]] = &[
     &["CREATE TABLE revoked_certs (serial TEXT PRIMARY KEY, node_id TEXT NOT NULL, revoked_at INTEGER NOT NULL)"],
 ];
 
+/// The schema version this build migrates a database to: the number of [`MIGRATIONS`].
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
 /// The statement that adds `lease` to the ledger.
 fn insert_lease(lease: &Lease) -> Stmt {
     Stmt::new(

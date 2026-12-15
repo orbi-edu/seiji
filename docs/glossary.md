@@ -46,6 +46,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Preferences table** | The POSIX shared memory object `apple.sim.cfprefs.user.daemonv` in which every iOS simulator on the host, of every account, keeps the change counters of its preferences; `seiji serve` creates it with mode `0666` so that every account's simulators keep a preference cache. |
 | **Quota** | The limits of a user: `monthlyMinutes`, `monthlyUnlimited`, `maxConcurrent`, `maxLeaseMinutes`, `idleMinutes` and the optional `maxBuilds`. |
 | **Reaper** | The 15 s loop in `seiji serve` that releases leases (disabled user, budget, lease length, idle) and deletes expired builds and runs. |
+| **Release key** | The ed25519 key pair in minisign format that signs release manifests. The public key is `release/signing.pub`, pinned in the binary; the secret key is only in the GitHub environment `release`. |
+| **Release manifest** | `release-manifest.json` of a release, signed with the release key: version, commit, channel, schema range, `updates_from`, host requirements, and every file with its URL, size and SHA-256. Not the run manifest. |
 | **Root helpers** | `seiji exec-as`, `seiji exec-drop` and `seiji kill-as`, which run as root through sudo, never read the config, and act only as a tenant account; `seiji tenant provision` is run by an admin with sudo. |
 | **Run** | One recorded test on a lease's device, with the id `r_<12 hex>`, the kind `actions`, `flow` or `xctest`, and the status `running`, then `passed`, `failed`, `error` or `cancelled`. |
 | **Seat** | One place for a user; `seats` in the config is the maximum number of users, disabled ones included. |

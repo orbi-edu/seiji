@@ -22,6 +22,8 @@ hex = "0.4.3"
 # Screenshots and image previews: PNG and JPEG in, JPEG out.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 libc = "0.2.191"
+# Release manifests: verifies minisign (ed25519) signatures; no dependencies of its own.
+minisign-verify = "0.3.2"
 rand = "0.10.4"
 # The cluster CA and node certificates.
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
@@ -30,6 +32,8 @@ rmcp = { version = "3.10.0", features = ["server", "macros", "transport-streamab
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # The node API: its own TLS listener with client certificates.
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+# Release versions: the manifest's version against the current one.
+semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
