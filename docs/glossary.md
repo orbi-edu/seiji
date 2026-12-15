@@ -27,8 +27,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **Drain** | `seiji cluster drain <node>`: the node's state becomes `draining`, its admission refuses new leases, and its leases run to their end; `undrain` makes it `active` again. |
 | **Driver port** | The host TCP port that Seiji gives each lease and passes to Maestro as `--driver-host-port`. |
 | **End reason** | Why a lease ended: `released`, `idle`, `max_lease_duration`, `budget_exhausted`, `user_disabled`, `boot_failed` (not billed), `server_restart`, `server_shutdown` or `worker_lost`. |
-| **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the control node. |
-| **Enrollment endpoint** | `POST /node/v1/enroll` on a control node with `cluster.enrollment`: its own listener with server-only TLS, where a joining host trades a join token and a certificate request for its node certificate. |
+| **Enrollment CA** | The intermediate CA under the cluster root that signs node certificates, kept on the node with `cluster.enrollment`: the cluster's first node, a control node by default. |
+| **Enrollment endpoint** | `POST /node/v1/enroll` on the node with `cluster.enrollment`: its own listener with server-only TLS, where a joining host trades a join token and a certificate request for its node certificate. |
 | **Evidence** | The files that a run keeps in `<dataDir>/runs/<user id>/<run id>/` with its manifest, served only to the run's owner, bounded by `evidence.maxRunBytes` and `evidence.maxBytesPerUser`, and deleted `evidence.retentionHours` after the run ended. |
 | **Fence** | What a cluster node does when it cannot write to the store for `cluster.workerLostSeconds`: it stops its leases and deletes their devices without the store, because the cluster ends them as `worker_lost`, and refuses new leases until it writes again. |
 | **Flow** | A Maestro test in YAML: a config section (`appId: ...`), `---`, then commands; `run_flow` runs one on a lease's device. |
@@ -66,6 +66,8 @@ All Seiji documents use these terms with these meanings only. [concepts.md](conc
 | **simctl** | `xcrun simctl`, the Xcode command that creates, boots, captures and deletes iOS simulators. |
 | **Step** | One action of `run_actions` (for example `tap` or `wait_for`), or one Maestro command or test case of a run, recorded with its status, timing, error and files. |
 | **Store** | Where Seiji keeps users, leases, builds and runs: the SQLite file `<dataDir>/seiji.db`, or rqlite with `store.kind` `"rqlite"` ([configuration.md](configuration.md#store)). Both run the same statements; a store request is one `query` or one `execute`. |
+| **Store CA** | The CA of the store's TLS: a root of its own, apart from the cluster root, and the only issuer `rqlited` and the store's client trust ([security.md](security.md#the-store-ca)). Its key sits with the enrollment CA. |
+| **Store certificate** | A node's certificate for `rqlited` and the store's client (`store.certFile`), from the store CA, valid 7 days and renewed 4 days before its end, signed only for an `active` or `draining` node (and renewed for a `lost` one). |
 | **Streamable HTTP** | The MCP transport over plain HTTP `POST`; Seiji serves it at `/mcp` without sessions, with SSE responses and 15 s keepalive comments. |
 | **Tenant account** | The OS account (macOS or Linux) of a user under `os_user` isolation, named `<isolation.userPrefix><user>` (default `seiji-alice`), member of the fixed group `seiji-tenants`. |
 | **Tern plugin** | `tern-plugin/`: a [Tern](https://tern.sh) panel with a user's budget, devices and runs that opens the viewer beside it; it reads the token with `seiji token print --json` ([tern.md](tern.md)). |
