@@ -6,9 +6,10 @@
 
 Seiji runs on one host today. This proposal runs it on many hosts: Macs for iOS (EC2 Macs and a
 cluster of Mac minis), and machines for Android. Every node holds a full copy of the state, any
-node can answer any request, and the cluster keeps working when a node goes down. All traffic
-between nodes, and from people to nodes, goes over Cloudflare: Cloudflare Mesh between nodes,
-Cloudflare Tunnel and Access for the public hostnames.
+node can answer any request, and the cluster keeps working when a node goes down. A **control
+node**, with no devices, holds a vote, coordinates and lets new nodes join with one command. The
+nodes talk over any private network that reaches them all: Cloudflare Mesh, a Tailscale tailnet,
+or a local LAN.
 
 ## Contents
 
@@ -17,18 +18,20 @@ Cloudflare Tunnel and Access for the public hostnames.
 - [Overview](#overview)
 - [Replicated state](#replicated-state)
 - [Nodes and capabilities](#nodes-and-capabilities)
+- [Joining a node](#joining-a-node)
 - [Admission and placement](#admission-and-placement)
 - [Routing a request to its lease](#routing-a-request-to-its-lease)
 - [The coordinator](#the-coordinator)
+- [The control node](#the-control-node)
 - [Failures](#failures)
 - [Builds and evidence in S3](#builds-and-evidence-in-s3)
-- [Network on Cloudflare](#network-on-cloudflare)
+- [Networks](#networks)
 - [Security](#security)
 - [Configuration](#configuration)
 - [Operations](#operations)
 - [Updates](#updates)
 - [Linux nodes](#linux-nodes)
-- [Implementation phases](#implementation-phases)
+- [Implementation](#implementation)
 - [Alternatives considered](#alternatives-considered)
 - [Open questions](#open-questions)
 
@@ -47,7 +50,11 @@ Goals:
   another node takes its place, and no lease ends.
 - **Deploys without killing devices.** A node is drained, upgraded and restarted while the
   others serve.
-- **Cloudflare for every network path.** No inbound port opens on any host.
+- **Any private network.** Nodes reach each other on addresses they advertise, over Cloudflare
+  Mesh, Tailscale or a LAN. Mutual TLS, not the network, decides who may talk to a node. No
+  inbound port opens to the internet.
+- **Joining is one command.** An operator makes a join token on the control node and runs
+  `seiji node join` on the new host.
 
 Non-goals:
 
@@ -64,10 +71,15 @@ Non-goals:
 | **Worker** | The role of a node toward its own devices: it creates, drives and deletes them, and holds their op locks, viewer sessions and tunnels. |
 | **Coordinator** | The one node that runs the cluster-wide jobs: detecting lost nodes, retention, schema migrations. It is elected; see [The coordinator](#the-coordinator). |
 | **Voter** | A node whose replica votes in the consensus. The cluster can write while more than half of its voters are up. |
-| **Witness** | A voter that runs only the database, no Seiji and no devices: the cheap third vote of a small cluster. |
+| **Control node** | A node with no devices: a voter, the preferred coordinator, the enrollment service and a public entry. It runs in Kubernetes; see [The control node](#the-control-node). |
+| **Device node** | A node that runs devices (iOS on a Mac, Android on Linux). |
 | **Home node** | The node that runs a lease's device. It is recorded in the lease. |
 | **Term** | A number that grows each time a node becomes coordinator. A write from an older term is refused (fencing). |
-| **Mesh IP** | The private address that Cloudflare Mesh gives each enrolled host. Nodes reach each other only on these addresses. |
+| **Node network** | The private network the nodes talk on: Cloudflare Mesh, a Tailscale tailnet or a LAN. |
+| **Node address** | An address a node advertises on the node network for Raft, rqlite and the node API. A node may advertise several, for example its LAN and its tailnet. |
+| **Cluster CA** | Seiji's certificate authority for the cluster. Every node has a certificate from it; every node-to-node connection checks it. |
+| **Join token** | A short-lived secret that lets one host join the cluster once, with a role and labels chosen when it was made. |
+| **Model catalog** | The cluster-wide list of model names and what each means (device type and runtime, or AVD). A node runs the catalog models its host can run. |
 
 ## Overview
 
@@ -75,48 +87,39 @@ Non-goals:
 flowchart TB
   agents["AI agents, CLI, Tern"]
   people["People (viewer)"]
-  subgraph cf["Cloudflare"]
-    access["Access"]
-    tunnel["Tunnel: one hostname,<br/>a connector on every node"]
-    nodehost["Tunnel: one hostname per node<br/>(viewer, forward)"]
-    mesh["Mesh: node to node"]
-    gw["Gateway network policies"]
+  subgraph edge["Public entry (Cloudflare Tunnel and Access today)"]
+    shared["shared hostname:<br/>a connector on every node"]
+    nodehost["one hostname per device node<br/>(viewer, forward)"]
   end
-  subgraph a["Node A: EC2 Mac (iOS)"]
-    sa["seiji serve"]
-    ra[("replica")]
+  subgraph k8s["Kubernetes"]
+    ctl["control node:<br/>seiji (no devices), rqlite voter,<br/>enrollment, connector"]
   end
-  subgraph b["Node B: Mac mini (iOS)"]
-    sb["seiji serve"]
-    rb[("replica")]
+  subgraph net["Node network: Cloudflare Mesh, tailnet or LAN (mutual TLS on top)"]
+    a["Mac (iOS):<br/>seiji, replica"]
+    b["Mac minis (iOS):<br/>seiji, replica"]
+    c["Linux (Android):<br/>seiji, replica"]
   end
-  subgraph c["Node C: Android host"]
-    sc["seiji serve"]
-    rc[("replica")]
-  end
-  w[("witness:<br/>replica only")]
   s3[("S3: builds, evidence")]
 
-  agents --> access --> tunnel
-  people --> access --> nodehost
-  tunnel --> sa & sb & sc
-  nodehost --> sa & sb & sc
-  sa & sb & sc & w <--> mesh
-  gw -.- mesh
-  sa & sb & sc --> s3
+  agents --> shared
+  people --> nodehost
+  shared --> ctl & a & b & c
+  nodehost --> a & b & c
+  ctl <--> a & b & c
+  a <--> b <--> c
+  a & b & c --> s3
 ```
 
 Every node:
 
 1. runs a replica of the database, a voter or a read-only replica;
 2. runs `seiji serve`, which answers the MCP, the HTTP API and the viewer for any user;
-3. runs a cloudflared connector of the shared tunnel, so Cloudflare sends public requests to any
-   healthy node, and a connector of its own tunnel for its node hostname;
-4. is enrolled in Cloudflare Mesh with a service token, and reaches the other nodes on their Mesh
-   IPs only.
+3. runs a connector of the shared public entry, so a request reaches any healthy node, and, if it
+   runs devices, a connector of its own hostname;
+4. reaches the other nodes on their node addresses, over the node network, with mutual TLS.
 
 A request that needs a lease's device goes to that lease's home node. The node that received it
-forwards it over Mesh ([Routing a request to its lease](#routing-a-request-to-its-lease)).
+forwards it over the node network ([Routing a request to its lease](#routing-a-request-to-its-lease)).
 
 ## Replicated state
 
@@ -153,12 +156,13 @@ cut off from the rest.
 |---|---|---|
 | 1 | nothing: one host, as today | a developer's Mac |
 | 2 | nothing: one down stops all writes | do not run this |
-| 3 | 1 voter down | one EC2 Mac, one Android host, one witness |
+| 3 | 1 voter down | the control node, one Mac, one Android host |
 | 5 | 2 voters down | five Mac minis; more nodes join as read-only replicas |
 
-So the first cluster (one Mac and one Android host) needs a **witness**: a small machine that runs
-only `rqlited` as a voter, in a third failure domain (for example a small cloud VM). Without it, two
-voters are worse than one: either node going down stops admission everywhere.
+So the first cluster (one Mac and one Android host) needs a third vote: the **control node**, in
+another failure domain ([The control node](#the-control-node)). Without it, two voters are worse
+than one: either node going down stops admission everywhere. The control node holds one vote,
+never more: a Kubernetes cluster that held the majority would decide alone for every host.
 
 Raft commits a write after a round trip to a majority. With voters on different continents, each
 write costs about one inter-site round trip (100–150 ms). Seiji writes on admission, on boot, at
@@ -172,7 +176,7 @@ lease operation today (`last_activity_at`) would cost too much; see
 -- One row per node, written by the node itself at every heartbeat.
 CREATE TABLE nodes (
   id TEXT PRIMARY KEY,                  -- cluster.nodeId
-  advertise TEXT NOT NULL,              -- https://<mesh ip>:<port> of the node API
+  advertise TEXT NOT NULL,              -- JSON list of node addresses, in order of preference
   public_url TEXT NOT NULL,             -- https://<node hostname>, for viewer and forward links
   capabilities TEXT NOT NULL,           -- JSON, see "Nodes and capabilities"
   commit_sha TEXT NOT NULL,             -- the binary's commit
@@ -199,38 +203,107 @@ per node: `UNIQUE (node_id, driver_port)` among active leases.
 
 ## Nodes and capabilities
 
-A node's capabilities come from its own `seiji.json`, the sections that exist today. The node
-publishes them in its `nodes` row at every heartbeat, so a config change shows up within one
-heartbeat after a restart.
+### The model catalog
+
+A model name must mean the same device on every node. So model names live in one cluster-wide
+**model catalog** (a `models` table), not in each node's config:
+
+```json
+{
+  "iphone-17-pro": { "platform": "ios", "deviceType": "…iPhone-17-Pro", "runtime": "…iOS-27-2" },
+  "ipad-pro-13": { "platform": "ios", "deviceType": "…iPad-Pro-13-inch-M5", "runtime": "…iOS-27-2" },
+  "pixel-9": { "platform": "android", "avd": "seiji-pixel-9-api-36", "systemImage": "system-images;android-36;google_apis;x86_64" }
+}
+```
+
+`seiji cluster models` edits it. Each platform has a default model in the catalog.
+
+### What a node runs
+
+A node publishes its capabilities in its `nodes` row at every heartbeat:
 
 ```json
 {
   "platforms": {
-    "ios": {
-      "capacity": 8,
-      "models": {
-        "iphone-17-pro": { "deviceType": "…iPhone-17-Pro", "runtime": "…iOS-27-2" },
-        "ipad-pro-13": { "deviceType": "…iPad-Pro-13-inch-M5", "runtime": "…iOS-27-2" }
-      },
-      "defaultModel": "iphone-17-pro"
-    }
+    "ios": { "capacity": 8, "models": ["iphone-17-pro", "ipad-pro-13"] }
   },
-  "labels": { "site": "aws", "xcode": "27.2", "arch": "arm64" },
+  "host": { "os": "macos 26.7.2", "xcode": "27.2", "axe": "2.0.4", "arch": "arm64" },
+  "labels": { "site": "aws" },
   "isolation": "os_user",
   "viewer": { "webrtc": true }
 }
 ```
 
-- **Platforms and models** come from the `ios` and `android` sections and `capacity`. A node
-  without `android` runs no Android lease.
-- **Labels** are free key-value pairs from `cluster.labels`: where the node is, its Xcode, a
+- **Models** are the catalog models that this host can run: for iOS, the device type and runtime
+  that `simctl` lists; for Android, the AVD under `android.avdHome` and `/dev/kvm`. The node checks
+  at start and at each catalog change, so a model whose runtime is missing never gets a lease
+  there.
+- **Capacity** comes from the node's own config, as `capacity` does today: it depends on the
+  host's size.
+- **Host facts** are read from the host (macOS, Xcode, AXe, Android SDK, architecture). The update
+  rollout checks them against a release's requirements ([Updates](#updates)).
+- **Labels** are free key-value pairs, set at join or in `cluster.labels`: where the node is, a
   hardware trait. An agent may ask for labels ([Admission and placement](#admission-and-placement)).
-- **A model name means the same device on every node.** Two nodes that both list
-  `iphone-17-pro` must give it the same device type and runtime. The coordinator checks this at
-  each heartbeat and logs an error, and `list_device_models` shows only what is consistent.
 
-`list_device_models` becomes the union of the models of the active nodes, with the free slots of
-each across the cluster.
+`list_device_models` becomes the catalog models that at least one active node runs, with the free
+slots of each across the cluster.
+
+## Joining a node
+
+Adding a host takes two commands: one on any admin machine, one on the new host.
+
+```sh
+# admin, against the control node:
+seiji cluster token create --role device --labels site=office --ttl 1h
+# prints, once:
+#   sudo seiji node join https://seiji-control.example.com --token sjn_… --ca sha256:…
+
+# on the new host, as root:
+sudo seiji node join https://seiji-control.example.com --token sjn_… --ca sha256:… --network auto
+```
+
+```mermaid
+sequenceDiagram
+  participant A as Admin
+  participant C as Control node
+  participant N as New host (root)
+  A->>C: token create (role, labels, voter?, approval?, ttl, uses)
+  C-->>A: join command (token shown once, stored hashed)
+  A->>N: run the join command
+  N->>N: make a key pair (the key never leaves the host)
+  N->>N: read host facts; find node addresses (--network)
+  N->>C: enrollment over TLS, server checked against the pinned CA hash:<br/>token, certificate request, facts, addresses
+  C->>C: check the token; pick or check the node id; sign the certificate
+  C-->>N: certificate, CA bundle, node id, peers, rqlite join list, catalog
+  N->>N: write cluster files and config; install services;<br/>provision tenant accounts; start rqlited (join) and seiji serve
+  N->>C: first heartbeat; seiji doctor --cluster
+  C-->>A: seiji cluster nodes: the node is active (or pending approval)
+```
+
+- **The token** carries the role (`device` or `control`), whether the node joins as a voter or a
+  read-only replica, labels, a lifetime, a use count (one by default) and whether an admin must
+  approve the node. It is stored hashed, like user tokens, and shown once.
+- **The CA hash** in the command pins the control node's CA, so the first connection cannot be
+  intercepted, even on an untrusted network. This is the `kubeadm join` model.
+- **The host's private key never leaves it.** The control node signs a certificate request. The
+  certificate is short-lived (30 days) and renewed by the node over the node API before it
+  expires.
+- **Addresses.** `--network auto` looks for a Tailscale address (`tailscale ip`), then a Cloudflare
+  Mesh address (the One Client's device IP), then the LAN address of the default route.
+  `--network tailscale|mesh|lan` or `--advertise <host:port>` (repeatable) pick them by hand. The
+  join checks that the control node and every peer answer on the chosen network before it writes
+  anything.
+- **Tenant accounts.** Under `os_user`, the join provisions the tenant account of every current
+  user for the node's platforms, as `seiji tenant provision` does. A user added later needs
+  `seiji tenant provision` on each node, until a root reconciler does it (a later step, with its
+  own security review).
+- **Approval.** With `--approve`, the node shows as `pending` in `seiji cluster nodes` and takes no
+  lease until `seiji cluster approve <node>`.
+- **Leaving.** `seiji cluster remove <node>` drains it, revokes its certificate (a deny list that
+  every node checks on each handshake) and removes it from Raft. `sudo seiji node leave` on the
+  host undoes the join.
+- `seiji node join` runs as root, like `seiji tenant provision`: an admin runs it with sudo, and
+  sudoers never lets the daemon run it.
 
 ## Admission and placement
 
@@ -251,7 +324,7 @@ sequenceDiagram
     R-->>Ag: the same errors as today ("host is full" becomes "no node has room")
   else inserted
     DB-->>R: lease row
-    R->>H: POST /node/v1/leases/{id}/boot (Mesh, mTLS)
+    R->>H: POST /node/v1/leases/{id}/boot (node network, mTLS)
     H->>H: pick ports, create, boot (op lock)
     H->>DB: UPDATE lease SET status='ready', device_id
     H-->>R: ready
@@ -288,9 +361,9 @@ that touches a lease runs there.
 | Run files, `evidence.zip`, `report.md` | Any node: the files are in S3 once the run ends. A run in progress is on its home node. |
 | `POST /v1/leases/{id}/viewer`, `share_screen` | The home node mints the ticket. The link points to the home node's own hostname (`public_url`), so the video does not cross another node. |
 | `GET /v1/leases/{id}/forward` (WebSocket) | The shared hostname answers with a redirect to the home node's hostname. `seiji forward` follows it. |
-| Viewer WebRTC (UDP) | Straight to the home node's Mesh IP, as the WebRTC over WARP works today. |
+| Viewer WebRTC (UDP) | Straight to the home node's address, when the person's machine is on the node network (WARP, the tailnet, the LAN); otherwise the WebSocket, as today. |
 
-The node API (`/node/v1/…`) listens only on the Mesh IP, takes only mutual-TLS connections from
+The node API (`/node/v1/…`) listens only on the node addresses, takes only mutual-TLS connections from
 nodes, and is versioned: a node refuses a version it does not know, which matters during a rolling
 upgrade.
 
@@ -335,6 +408,10 @@ because everything that touches a device runs on the device's home node.
   the takeover moment; the term keeps it correct. `seiji doctor --cluster` reports the skew.
 - **Takeover.** When the coordinator stops renewing, the first node whose renew finds
   `expires_at` passed becomes coordinator 15–20 s later. No lease ends because of it.
+- **Preferred: the control node.** Device nodes reboot for Xcode and macOS updates; the control
+  node does not. A device node waits 10 s longer than the control node before it takes an expired
+  row, and a device node that coordinates hands the row back once the control node has
+  heartbeated for 60 s. Without a control node, any node coordinates.
 
 ```mermaid
 stateDiagram-v2
@@ -344,6 +421,51 @@ stateDiagram-v2
   coordinator --> follower: renew fails or returns no row
   follower --> follower: another node holds the row
 ```
+
+## The control node
+
+The control node is a node with role `control`: `seiji serve` with no platforms and no capacity,
+next to an rqlite voter. It runs in Kubernetes.
+
+| Job | Why there |
+|---|---|
+| Third vote | It is in a failure domain of its own, so one Mac and one Android host can lose either. |
+| Preferred coordinator | It does not reboot for host updates. |
+| Enrollment | Join tokens, certificate signing and renewal, the deny list. |
+| Public entry | A connector of the shared hostname; it answers what needs no device and forwards the rest. It carries no video: viewer and forward go to the device node's own hostname. |
+| Admin API | `seiji cluster …` and `seiji user …` from an admin's machine, with an admin token, instead of SSH to a host. |
+| Backups | An rqlite backup to S3 every hour (any replica can serve it). |
+
+### In Kubernetes
+
+```text
+StatefulSet seiji-control (replicas: 1)
+  container rqlited    voter, node id "control", data on a PersistentVolumeClaim
+  container seiji      seiji serve, role control
+  container cloudflared (or the cluster's own connector Deployment)
+Service seiji-control  Raft, rqlite HTTP, node API: exposed on the node network only
+Secret                 the enrollment CA key, the node certificate (from the secrets manager)
+PodDisruptionBudget    minAvailable 1
+```
+
+- **One replica, one vote.** More replicas in the same Kubernetes cluster would put the majority in
+  one place. Two control nodes in two different clusters are possible later.
+- **A stable address.** rqlite advertises a name that does not change when the pod moves
+  (`-raft-adv-addr`): the tailnet name, an internal DNS name of the Service, or a private route.
+  The PersistentVolumeClaim keeps its Raft identity.
+- **On the node network:**
+  - Tailscale: the Tailscale Kubernetes operator puts the Service on the tailnet with a fixed name.
+  - Cloudflare: a cloudflared connector in the cluster routes the Service's private address; the
+    device nodes reach it as Mesh participants.
+  - LAN or a peered VPC: an internal load balancer.
+- **Updates** come from the release's container image (multi-arch, signed), through the cluster's
+  own deployment tooling, not the root updater. The same two-version rule applies.
+- **The CA.** The root CA stays offline with the operator. The control node holds an intermediate
+  enrollment CA in a Kubernetes Secret fed from the secrets manager. Nodes trust the root, so the
+  intermediate can be replaced.
+- **If it is down:** device nodes keep their leases, the cluster keeps writing while the other
+  voters are a majority (three voters: both device nodes up), another node coordinates, and no
+  host can join until it is back.
 
 ## Failures
 
@@ -356,7 +478,8 @@ stateDiagram-v2
 | A voter dies | The cluster keeps writing while a majority is up. The voter catches up from the log or a snapshot when it comes back. | Nothing, within quorum. |
 | The majority is lost | No writes anywhere: no admission, no lease end. Running devices keep working; tool calls that need no write keep working. | New devices, until a majority is back. |
 | S3 is unreachable | Uploads and run ends retry; a run's files wait on its home node. | Late downloads. |
-| Cloudflare is unreachable | No public requests and no node-to-node traffic. Nodes on one LAN keep their replicas only if they also see each other there (not planned). | Everything, until it is back. |
+| The node network is unreachable | No node-to-node traffic: forwarded tool calls and writes from cut-off nodes fail; each node behaves as cut off. Nodes that also share a LAN address keep talking there. | Leases of cut-off nodes, after `workerLostSeconds`. |
+| The public entry is unreachable | No public requests. Nodes and their devices keep running. | New requests, until it is back. |
 
 `worker_lost` is a new end reason, billed. It goes into [concepts.md](../concepts.md) and
 [glossary.md](../glossary.md) when it is built.
@@ -377,53 +500,79 @@ stateDiagram-v2
 - Nodes outside AWS (Mac minis) get credentials through IAM Roles Anywhere with a certificate
   from Seiji's CA, so no long-lived access key sits on a host.
 
-## Network on Cloudflare
+## Networks
 
-### Paths
+Seiji needs two networks and works on several kinds of each.
 
-| From → to | Path | Protection |
+| Network | Carries | Needs |
 |---|---|---|
-| Agent, CLI, Tern → Seiji | `https://seiji.example.com` → Cloudflare Tunnel `seiji`, with a connector on every node | Access (people: identity and WARP posture; automation: a service token on its own hostname), then the Seiji bearer token |
-| Person → viewer, `seiji forward` | `https://seiji-<node>.example.com` → that node's own tunnel | Access, then the viewer ticket and cookie, or the bearer token |
-| Person → viewer WebRTC (UDP) | WARP client → the node's Mesh IP, viewer UDP ports | Gateway network policy: corporate users with WARP posture, viewer port range only |
-| Node ↔ node: Raft, rqlite HTTP, node API | Mesh IP to Mesh IP | Gateway network policy (node service token only) and mutual TLS with Seiji's CA |
-| Node → S3 | the node's normal internet path, outside the tunnel | IAM |
+| **Node network** | Raft, rqlite HTTP, node API between nodes; WebRTC from people on it | every node reaches every other node's address; low enough latency for Raft |
+| **Public entry** | MCP, HTTP API, viewer and forward from agents and people | a hostname for the shared entry and one per device node, with TLS and an identity check |
 
-### Mesh enrollment
+**Mutual TLS is the boundary on every network.** A node accepts a node-to-node connection only
+with a certificate from the cluster CA that is not on the deny list. The network's own policy
+(Gateway rules, Tailscale ACLs, a firewall) narrows who can try.
 
-Each node, and the witness, runs the Cloudflare One Client headless, enrolled with a Service Auth
-enrollment policy and a service token (managed deployment parameters `organization`,
-`auth_client_id`, `auth_client_secret`). It gets a Mesh IP. One device profile, selected by
-`identity.service_token_uuid`, applies to all nodes:
+### Node network options
 
-- **Split tunnels in Include mode, only the Mesh range.** Only node-to-node and person-to-node
-  traffic goes through Cloudflare. The simulators' own internet traffic does not change.
-- **No interactive login, no auto-disconnect**, the client starts at boot.
-- One service token per node, so a node can be revoked alone.
+| | Cloudflare Mesh | Tailscale | LAN |
+|---|---|---|---|
+| Address | the One Client's device IP | the tailnet IP or MagicDNS name | the host's LAN IP |
+| Headless join | Service Auth enrollment with one service token per node | an auth key per node, tagged `tag:seiji-node` | none |
+| Path | through Cloudflare's edge | direct between peers when possible, else a relay | direct |
+| Who may connect | Gateway network policies | tailnet ACLs | host firewall |
+| Fits | hosts in different places, people already on WARP | the same, peer to peer | a rack of Mac minis on one switch |
 
-The cloudflared connectors and the One Client run side by side on each node.
+- A node may advertise several addresses. A peer tries them in order and prefers one with the same
+  `site` label: Mac minis on one LAN talk on the LAN and reach the cloud nodes on the tailnet or
+  Mesh.
+- All nodes must reach all others on at least one shared network. `seiji doctor --cluster` dials
+  every peer on every address and prints which work.
+- Raft over a relayed or edge path adds that path's round trip to each write; voters belong where
+  the paths between them are short.
 
-### Gateway network policies
+### Cloudflare Mesh
 
-Lowest precedence number wins; all of these sit above any default deny.
+Each node runs the Cloudflare One Client headless, enrolled with a Service Auth enrollment policy
+and its own service token (managed deployment parameters `organization`, `auth_client_id`,
+`auth_client_secret`). One device profile, selected by `identity.service_token_uuid`, applies to
+all nodes: split tunnels in Include mode with only the Mesh range, so only node and viewer traffic
+goes through Cloudflare; no interactive login; start at boot.
+
+Gateway network policies, lowest precedence number first, above any default deny:
 
 | Order | Action | Source | Destination |
 |---|---|---|---|
-| 1 | Allow | node service tokens | node Mesh IPs, ports: Raft, rqlite HTTP, node API |
-| 2 | Allow | corporate users with WARP posture | node Mesh IPs, viewer UDP port range |
-| 3 | Block | any | node Mesh IPs, any port |
+| 1 | Allow | node service tokens | node addresses: Raft, rqlite HTTP, node API |
+| 2 | Allow | people with WARP posture | node addresses: viewer UDP port range |
+| 3 | Block | any | node addresses, any port |
 
-### Tunnels and hostnames
+### Tailscale
 
-- **Shared tunnel `seiji`:** one cloudflared connector per node, all serving `http://127.0.0.1:<port>`.
-  Cloudflare sends each request to a healthy connector, so the public hostname survives any node.
-  The service-token hostname for automation rides the same tunnel.
-- **One tunnel per node, `seiji-<node>`:** one connector, the node hostname. Viewer and forward
-  links use it, so a person's video goes straight to the node that encodes it.
-- All hostnames sit under the existing wildcard certificate and the Seiji Access application. A
-  new node adds its hostname to both.
-- A node that is `draining` or `lost` keeps its tunnels; admission no longer sends leases there,
-  and its node hostname answers only for leases it still runs.
+Each node joins with a tagged auth key (`tag:seiji-node`); the control node through the Tailscale
+Kubernetes operator. ACLs allow `tag:seiji-node` to `tag:seiji-node` on the Raft, rqlite and node API
+ports, and a people group to the viewer UDP ports.
+
+### LAN
+
+No overlay. The host firewall allows the cluster ports from the other nodes' addresses only. A LAN
+alone fits a single site; nodes elsewhere need one of the overlays as a second address.
+
+### Public entry
+
+The public entry stays Cloudflare Tunnel and Access, as today:
+
+- **Shared hostname:** one tunnel with a connector on every node, the control node included.
+  Cloudflare sends each request to a healthy connector. The service-token hostname for automation
+  rides the same tunnel.
+- **One hostname per device node:** a tunnel of its own, used by viewer and forward links, so a
+  person's video goes straight to the node that encodes it.
+- All hostnames sit under the existing wildcard certificate and the Seiji Access application; a
+  join adds the node's hostname to both (a step of the join runbook, done by the operator until it
+  is automated).
+
+Seiji itself needs only `publicUrl` for the shared entry and each node's `publicUrl`, so another
+entry (Tailscale Serve, a reverse proxy on a LAN) works the same way.
 
 ## Security
 
@@ -438,8 +587,14 @@ What changes against [security.md](../security.md):
   `seiji tenant provision`. The tenant uid may differ between nodes; nothing depends on it.
 - **Tokens stay hashed**, now in every replica. A replica is as sensitive as `seiji.db` today.
   rqlite's data directory is readable only by the daemon account.
-- **The Mesh is not the security boundary alone:** every node-to-node call needs mutual TLS, so a
-  device that gets onto the Mesh with a stolen service token still cannot talk to a node.
+- **The network is not the boundary:** every node-to-node call needs mutual TLS with the cluster
+  CA, so a host that gets onto the node network (a stolen service token, a guest on the LAN)
+  still cannot talk to a node.
+- **Joining needs a token and the pinned CA.** A join token is short-lived, used once by default,
+  stored hashed and shown once. The enrollment CA can be replaced without touching the nodes,
+  and a removed node's certificate goes on a deny list at once.
+- **The control node holds the enrollment CA.** Whoever controls it can add nodes, so its
+  Kubernetes Secret, namespace and service account are as sensitive as a node's root account.
 - **S3 objects are private**, written and read only by nodes.
 - **Only a root updater replaces the binary**, and only with a manifest signed by the pinned key,
   never with an older version unless root allows it ([Updates](#updates)).
@@ -452,7 +607,8 @@ A new `cluster` section. Without it, `seiji serve` runs as today: one node, a lo
 {
   "cluster": {
     "nodeId": "mac-a",
-    "advertise": "https://<mesh ip>:4781",
+    "role": "device",
+    "advertise": ["<tailnet ip>:4781", "<lan ip>:4781"],
     "publicUrl": "https://seiji-mac-a.example.com",
     "labels": { "site": "aws" },
     "store": {
@@ -461,7 +617,7 @@ A new `cluster` section. Without it, `seiji serve` runs as today: one node, a lo
       "certFile": "/usr/local/etc/seiji/cluster/node.pem",
       "keyFile": "/usr/local/etc/seiji/cluster/node-key.pem"
     },
-    "nodeApi": { "listen": "<mesh ip>:4781" },
+    "nodeApi": { "listen": "0.0.0.0:4781" },
     "heartbeatSeconds": 5,
     "workerLostSeconds": 60,
     "blobs": { "s3Bucket": "…", "region": "…", "prefix": "seiji/" }
@@ -484,8 +640,8 @@ A new `cluster` section. Without it, `seiji serve` runs as today: one node, a lo
 | See the nodes, their state, capabilities, load, commit, heartbeat | `seiji cluster nodes` |
 | See the coordinator and its term, the Raft leader and the voters | `seiji cluster status` |
 | Stop new leases on a node, let its leases finish | `seiji cluster drain <node>` (then `undrain`) |
-| Check a node: quorum, Mesh reachability to every peer, mTLS, clock skew, S3, version skew | `seiji doctor --cluster` |
-| Add a node | enroll it in Mesh, issue its certificate, start `rqlited` with `-join`, start `seiji serve`, add its hostname and tunnel |
+| Check a node: quorum, every peer on every address, mTLS, certificate expiry, clock skew, S3, version skew | `seiji doctor --cluster` |
+| Add a node | `seiji cluster token create`, then `sudo seiji node join …` on the host ([Joining a node](#joining-a-node)) |
 | Remove a node | drain it, wait for its leases, `seiji cluster remove <node>` (removes it from Raft) |
 
 **Rolling upgrade:** automatic, one node at a time, see [Updates](#updates).
@@ -591,7 +747,7 @@ sequenceDiagram
    its root updater installs and restarts, and the coordinator waits for health.
 5. **Health.** Within `healthSeconds` (default 300) the new daemon must start, see a majority,
    heartbeat with the new commit and pass its self-check: simulator preferences table, `axe`,
-   `seiji-sim`, Mesh to every peer, S3, and a `seiji doctor` boot as the operator's check user.
+   `seiji-sim`, every peer reachable, S3, and a `seiji doctor` boot as the operator's check user.
    Then the node is active again.
 6. **Failure.** The root updater puts the previous version back and restarts by itself, without
    the cluster. The coordinator pauses the rollout and logs why; `seiji cluster update resume` or
@@ -626,22 +782,11 @@ that runs the Android path.
 The first Linux node can run `isolation.mode: "shared"`: every emulator already shares one adb
 server on port 5037 ([security.md](../security.md#android-and-the-shared-adb-server)), so tenant
 accounts separate Android users less than iOS users. Tenant accounts on Linux follow, with the
-same root helper rules. Which one comes first is open question 5.
+same root helper rules. Which one comes first is open question 4.
 
-## Implementation phases
+## Implementation
 
-Each phase ships on its own and keeps the single-host mode working.
-
-| Phase | Builds | Done when |
-|---|---|---|
-| 0. Linux node for Android | Seiji builds and runs on Linux for the Android path; see [Linux nodes](#linux-nodes) | `seiji doctor --platform android` passes on the Android host |
-| 1. Store transport | `Store` over a local SQLite file or rqlite HTTP; every multi-step write becomes one request; `end_lease` becomes a conditional update | the whole test suite passes on both backends (rqlite tests skip without `rqlited` on `PATH`) |
-| 2. Nodes | `cluster` config, `nodes` table, heartbeat, capabilities, `seiji cluster nodes`, drain | two nodes list each other |
-| 3. Placement and routing | admission per node, the node API with mTLS, lease tools forwarded to the home node, node hostnames in viewer and forward links | an agent on the shared hostname drives devices on two nodes |
-| 4. Coordinator and failures | the coordinator row with terms, `worker_lost`, self-fencing of a cut-off node, the split reaper | killing a node ends only its leases; killing the coordinator ends none |
-| 5. S3 | builds and run files in S3, retention of objects, Roles Anywhere for nodes outside AWS | a run's files download from a node that did not run it |
-| 6. Cloudflare | Mesh profile, Gateway policies, the shared and per-node tunnels, Access hostnames, the runbook in [install.md](../install.md) | the cluster runs with no inbound port, and `seiji doctor --cluster` passes on every node |
-| 7. Updates | signed release manifests and artifacts for macOS and Linux, the root updater, the rollout policy, health checks and rollback | a new release reaches every node, one at a time, with no lease ended; a broken release goes back on its own |
+The steps, their order and what proves each done are in [cluster-plan.md](cluster-plan.md).
 
 ## Alternatives considered
 
@@ -653,15 +798,19 @@ Each phase ships on its own and keeps the single-host mode working.
 - **dqlite.** Like rqlite, embedded, but Linux only: it cannot run on the Macs.
 - **A coordinator that owns every device (thin workers).** A coordinator failover would lose the
   op locks and sessions of every lease, which is what kills devices on a restart today.
-- **Every request through one tunnel connector and Mesh to the home node,** with no per-node
-  hostnames. One fewer tunnel per node, but every frame of the viewer crosses two nodes.
+- **A self-built proxy as the only public entry.** One more hop for video, and a single point of
+  failure that the tunnel's connectors on every node already avoid.
+- **Model definitions in each node's config.** Two nodes could give one name different devices;
+  a catalog makes that impossible.
+- **Joining by copying files by hand** (certificate, config, rqlite flags). Error-prone and slow;
+  a join token does it in one command, and the CA pin keeps it safe.
 
 ## Open questions
 
-1. **Where the witness runs** until there are three nodes that run devices: a small cloud VM, or an
-   always-on machine in the office.
-2. **S3 bucket and account** for builds and evidence, and whether the Mac minis use IAM Roles
-   Anywhere.
-3. **Labels agents may ask for.** Free labels, or a fixed list the operator publishes.
-4. **Update policy defaults:** `auto` or `approve`, the window, and which node is the canary.
-5. **Isolation on Linux:** `shared` first, or tenant accounts from the start.
+1. **S3 bucket and account** for builds, evidence and backups, and whether the Mac minis use IAM
+   Roles Anywhere.
+2. **Labels agents may ask for.** Free labels, or a fixed list the operator publishes.
+3. **Update policy defaults:** `auto` or `approve`, the window, and which node is the canary.
+4. **Isolation on Linux:** `shared` first, or tenant accounts from the start.
+5. **Node network for the first cluster:** Cloudflare Mesh, Tailscale, or both. Every node must
+   share at least one of them with every other node.

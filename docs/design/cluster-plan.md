@@ -3,49 +3,63 @@
 > **Status:** plan for [cluster.md](cluster.md), not started. Each step is one pull request. A
 > step lists what it needs first and what proves it done.
 
-## Tracks
+## Milestones
 
-Four tracks run side by side. Cluster and Linux start at once; Releases starts once its key is
-set up; Infrastructure waits on the open decisions.
+| Milestone | Steps | What works at the end |
+|---|---|---|
+| M1. Foundation | C1, C2, L1, R1 | One host as today, on async and single-request writes; Seiji builds on Linux; releases carry binaries |
+| M2. Replicated store | C3, C4, K1 | The state lives in rqlite; nodes publish what they run against a model catalog; a control node image exists |
+| M3. Join | C5, C6, K2, I2 | The control node runs in Kubernetes; a host joins with `seiji node join` over Mesh, a tailnet or a LAN |
+| M4. Two device nodes | C7, I1, I3 | The Mac and the Linux Android host serve one URL; leases land on the node that can run them |
+| M5. Failover and cut over | C8, C9, I4 | A lost node costs only its leases; the coordinator moves without ending any; production runs as a cluster |
+| M6. Operations | C10, C11, R2, R3, R4, K3, I5 | S3, remote admin, signed updates rolled out node by node, backups |
 
 ```mermaid
 flowchart LR
-  subgraph R["Releases and updates"]
-    R1["R1 release artifacts"] --> R2["R2 signed manifest"] --> R3["R3 root updater"]
+  subgraph M1
+    C1 --> C2
+    L1
+    R1
   end
-  subgraph L["Linux"]
-    L1["L1 Linux build"] --> L2["L2 Linux root helpers and services"]
+  subgraph M2
+    C3
+    C4
+    K1
   end
-  subgraph C["Cluster"]
-    C1["C1 async Store"] --> C2["C2 one-request writes"] --> C3["C3 rqlite backend"]
-    C2 --> C4["C4 nodes and heartbeat"] --> C5["C5 node API, mTLS"] --> C6["C6 placement and routing"]
-    C6 --> C7["C7 local activity, split reaper"] --> C8["C8 coordinator, worker_lost"]
-    C8 --> C9["C9 S3"]
-    C8 --> R4["R4 rollout"]
+  subgraph M3
+    C5 --> C6
+    K2 --> I2
   end
-  subgraph I["Infrastructure"]
-    I1["I1 Linux Android host"] --> I3["I3 Mesh, Gateway, tunnels"] --> I4["I4 cut over"]
-    I2["I2 witness"] --> I4
-    I5["I5 S3 bucket"] --> C9
+  subgraph M4
+    C7
+    I1
+    I3
   end
-  R3 --> R4
-  L2 --> I1
-  C3 --> I4
-  C8 --> I4
+  subgraph M5
+    C8 --> C9 --> I4
+  end
+  C2 --> C3 & C4
+  L1 --> K1 & I1
+  C4 --> C5
+  C3 & K1 --> K2
+  C6 --> I2 & C7
+  C7 --> C8
+  I2 & I3 --> I4
+  C6 --> I3
 ```
 
 ## Decisions taken for the plan
 
-Until you choose otherwise, the plan uses these defaults. Each can change without redoing a
-step.
+Until you choose otherwise, the plan uses these defaults. Each can change without redoing a step.
 
 | Decision | Default | Changes when |
 |---|---|---|
+| Third vote | the control node in Kubernetes (decided) | a second control node in another cluster |
+| Node network | Cloudflare Mesh, since people are already on WARP; Tailscale and LAN are built and tested too | you pick Tailscale for the first cluster |
 | Update mode | `approve`: a person starts each rollout | the first releases went through without trouble; then `auto` |
 | Canary | the node with the fewest users | the cluster grows |
 | Isolation on Linux | `shared` first | a second team uses Android |
-| Witness | none until I2; the cluster runs one voter, as a single host does today | I2 is done |
-| Builds and evidence | on the node's disk until C9 | the bucket exists (I5) |
+| Builds and evidence | on the node's disk until C10 | the bucket exists (I5) |
 
 ## Cluster
 
@@ -80,64 +94,91 @@ existing `seiji.db` into rqlite.
 - Done: both CI jobs pass; a three-node `rqlited` on one machine survives killing one voter in a
   test.
 
-### C4. Nodes and heartbeat
+### C4. Nodes, heartbeat and the model catalog
 
-The `cluster` config section, the `nodes` table, the heartbeat with the node's capabilities,
-`leases.node_id`, and `seiji cluster nodes`, `status`, `drain`, `undrain`. Without `cluster`, the
-node id is `local` and nothing else changes.
+The `cluster` config section with `role` (`device` or `control`), the `nodes` and `models` tables,
+the heartbeat with capabilities and host facts, `leases.node_id`, and `seiji cluster nodes`,
+`status`, `drain`, `undrain`, `models`. A node runs the catalog models its host has; a single host
+fills the catalog from its `ios.models` and `android.models` at start, so today's config keeps
+working.
 
 - Needs: C2.
 - Done: an in-process test runs two Seiji nodes on one shared database (a SQLite file is enough
-  for cluster logic) and each lists the other with its models and capacity.
+  for cluster logic); each lists the other; a node without a model's runtime does not offer it.
 
-### C5. Node API with mutual TLS
+### C5. Cluster CA and the node API
 
-`/node/v1/…` on its own listener, mutual TLS only, versioned. `seiji cluster ca init` and
-`seiji cluster cert issue <node>` make the CA and the node certificates.
+`seiji cluster ca init` makes the offline root and the enrollment intermediate. The node API
+(`/node/v1/…`) on its own listener: mutual TLS only, versioned, with the deny list checked on every
+handshake.
 
 - Needs: C4.
-- Done: a node refuses a client without a certificate from the CA, one from another CA, and a
-  node API version it does not know.
+- Done: a node refuses a client without a certificate, one from another CA, one on the deny list,
+  and a node API version it does not know.
 
-### C6. Placement and routing
+### C6. Joining: tokens, `seiji node join`, renewal
+
+On the control node: `seiji cluster token create` (role, voter or replica, labels, lifetime, uses,
+approval), the enrollment endpoint, certificate signing and renewal, `approve`, `remove`. On the
+host: `sudo seiji node join` (key pair, host facts, address discovery for Tailscale, Mesh and LAN,
+reachability check of the control node and every peer, files and config, launchd or systemd
+services, tenant accounts, `rqlited -join`, first heartbeat, `seiji doctor --cluster`) and
+`sudo seiji node leave`. The [security.md](../security.md) review for a new root command.
+
+- Needs: C5.
+- Done: in a test, a second node joins a running one with a token and the CA hash; a wrong hash,
+  an expired token and a used token are refused; `remove` cuts the node off at its next handshake;
+  a certificate renews before it expires. On a real host, the join takes one command.
+
+### C7. Placement and routing
 
 Admission picks a node by model, labels and free slots, and boots on it through the node API.
 Lease tools, `release_device`, `share_screen`, screenshots, viewer links and the forward
-WebSocket go to the lease's home node. `list_device_models` and `budget_status` read the
-cluster. `acquire_device` gains `labels` and its result `node`.
+WebSocket go to the lease's home node. Peers pick a node address by order and `site` label.
+`list_device_models` and `budget_status` read the cluster. `acquire_device` gains `labels` and its
+result `node`.
 
-- Needs: C5.
+- Needs: C6.
 - Done: with two in-process nodes on `FakeDevices`, an agent on node A acquires a model that only
   node B has, drives it, opens a viewer through B's URL, and releases it; the ledger shows one
   lease on B.
 
-### C7. Activity on the home node, split reaper
+### C8. Activity on the home node, split reaper
 
 The home node keeps activity in memory, writes `last_activity_at` at most every 30 s and at the
 end, and reaps its own leases. Billing stays the same.
 
-- Needs: C6.
+- Needs: C7.
 - Done: the existing reaper tests pass per node; a test shows at most one activity write per
   30 s during a burst of operations.
 
-### C8. Coordinator and lost nodes
+### C9. Coordinator and lost nodes
 
-The `coordinator` row with terms and fencing, takeover, `worker_lost` (new end reason in
-[concepts.md](../concepts.md) and [glossary.md](../glossary.md)), self-fencing of a node cut off
-from the store, retention moved to the coordinator.
+The `coordinator` row with terms and fencing, the control node's preference and hand-back,
+`worker_lost` (new end reason in [concepts.md](../concepts.md) and [glossary.md](../glossary.md)),
+self-fencing of a node cut off from the store, retention moved to the coordinator.
 
-- Needs: C7.
+- Needs: C8.
 - Done: in-process tests: stopping node B's heartbeat ends only B's leases as `worker_lost`;
-  stopping the coordinator hands over within 20 s and ends no lease; a coordinator with an old
-  term writes nothing.
+  stopping the coordinator hands over within 20 s and ends no lease; the control node takes the
+  row back when it returns; a coordinator with an old term writes nothing.
 
-### C9. Builds and evidence in S3
+### C10. Builds and evidence in S3
 
 Uploads, run files and retention in S3; downloads from any node; Roles Anywhere for nodes outside
 AWS.
 
-- Needs: C8 and the bucket (I5).
+- Needs: C9 and the bucket (I5).
 - Done: a run's files download from a node that did not run it; retention deletes the objects.
+
+### C11. Admin API and a remote CLI
+
+`seiji cluster …` and `seiji user …` work from an admin's machine against the control node's admin
+API with an admin token, so no one needs SSH to a host for day-to-day work.
+
+- Needs: C6.
+- Done: adding a user, making a join token and draining a node work from a laptop; a non-admin
+  token gets `403`.
 
 ## Linux
 
@@ -158,12 +199,41 @@ a CI job builds and tests on Linux (Android and core tests).
 - Needs: L1.
 - Done: `seiji doctor` passes for a tenant account on Linux; the security review is in the PR.
 
+## Control node
+
+### K1. Container image
+
+A multi-arch Linux image with `seiji` (role `control`) and a pinned `rqlited`, built by the release
+workflow and signed. Runs as a non-root user with a read-only root filesystem.
+
+- Needs: L1.
+- Done: the image starts, answers `/healthz`, and joins a test rqlite cluster as a voter.
+
+### K2. Kubernetes manifests
+
+`deploy/k8s/`: the StatefulSet (one replica), the PersistentVolumeClaim, the Service, the
+PodDisruptionBudget, a NetworkPolicy that admits only the node network and the connector, and the
+Secret references. Overlays for the three node networks: the Tailscale operator annotation, a
+cloudflared route for Mesh, an internal load balancer for a LAN or peered VPC.
+
+- Needs: K1, C3.
+- Done: on a local Kubernetes (kind) in CI, the control node starts, a rescheduled pod keeps its
+  Raft identity, and a node outside the cluster joins it.
+
+### K3. Backups
+
+An hourly rqlite backup to S3 and a restore runbook.
+
+- Needs: K2, I5.
+- Done: a restore into an empty cluster brings back users, leases and runs.
+
 ## Releases and updates
 
 ### R1. Release artifacts
 
-On a published release: `seiji` for macOS arm64 and Linux x86_64 and arm64, `seiji-sim`, with
-SHA-256 files, next to the Tern plugin. The build records the commit (`seiji --version`).
+On a published release: `seiji` for macOS arm64 and Linux x86_64 and arm64, `seiji-sim`, the
+control node image, with SHA-256 files, next to the Tern plugin. The build records the commit
+(`seiji --version`).
 
 - Needs: L1 for the Linux artifacts (macOS can ship first).
 - Done: a test release has every artifact, and each binary reports the tag's commit.
@@ -190,29 +260,29 @@ the window. Needs the [security.md](../security.md) review for a new root subcom
 
 ### R4. Cluster rollout
 
-The coordinator's rollout: policy, drain, one node at a time, health gate, pause and resume.
+The coordinator's rollout: policy, drain, one device node at a time, health gate, pause and
+resume. The control node follows its image through the Kubernetes tooling.
 
-- Needs: R3 and C8.
+- Needs: R3 and C9.
 - Done: on a three-node test cluster, a release reaches every node in turn with no lease ended,
   and a broken release stops after the canary.
 
 ## Infrastructure
 
-These steps change hosts and Cloudflare, so each gets its own approval before it runs.
+These steps change hosts, Kubernetes or Cloudflare, so each gets its own approval before it runs.
 
 | Step | What | Needs |
 |---|---|---|
 | I1 | The Linux Android host: an instance with KVM, the SDK and AVDs, Seiji in `shared` mode | L1 (L2 for tenant accounts) |
-| I2 | The witness voter | your choice of where it runs |
-| I3 | Cloudflare: Mesh enrollment with one service token per node, the node device profile (Include mode, Mesh range only), Gateway network policies, the shared tunnel with a connector on every node, one tunnel and hostname per node, Access hostnames | C5 |
-| I4 | Cut over: load today's `seiji.db` into rqlite (`seiji cluster import`), start the Mac and the Linux host as nodes, move the public hostname to the shared tunnel | C3, C8, I1, I3; I2 for failover |
+| I2 | The control node in your Kubernetes cluster, on the chosen node network, with its Secret from the secrets manager | K2, C6 |
+| I3 | The node network for the Mac and the Linux host (Mesh profile and Gateway policies, or tailnet tags and ACLs), and the public entry: the shared tunnel with a connector on every node, one tunnel and hostname per device node, Access hostnames | C6 |
+| I4 | Cut over: load today's `seiji.db` into rqlite (`seiji cluster import`), join the Mac and the Linux host, move the public hostname to the shared tunnel, `seiji doctor --cluster` on every node | C9, I1, I2, I3 |
 | I5 | The S3 bucket and its policies | your bucket and account |
 
-## Order of the first weeks
+## First steps
 
 1. C1, L1 and R1 (macOS) start together: they touch different code.
-2. C2, then C3 and C4 side by side.
-3. C5, C6: the first time two nodes serve one agent.
-4. I1 and I3 as soon as L1 and C5 are in.
-5. C7, C8, then I4 with or without the witness.
-6. R2 to R4 and C9 as their keys, bucket and witness arrive.
+2. C2, then C3, C4 and K1 side by side.
+3. C5, C6 and K2: the first `seiji node join`, against a control node on kind.
+4. I1, I2 and I3 once their steps are in and approved; then C7 to C9 and I4.
+5. C10, C11, R2 to R4 and K3 as the bucket and the signing key arrive.
