@@ -71,7 +71,7 @@ document in the same commit.
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
 | `tests/release.rs`, `tests/fixtures/release/` | `seiji release verify` against a manifest signed with throwaway test keys. |
-| `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`. |
+| `tests/store.rs` | The store's single-request writes against `Store` directly, on SQLite and rqlite: admission races and refusals, `end_lease`, `remove_user`, migrations; a three-node rqlite, mutual TLS, `seiji cluster import`, answers a follower lost, the foreign-key check. |
 | `tests/cluster.rs` | Nodes, the heartbeat, the model catalog and drain, with several nodes in one process. |
 | `tests/node_api.rs` | The node API: refusals without a certificate, with another CA's, with a revoked one, without or with another version header; a valid peer gets through. |
 | `assets/` | Logo: `logo-mark.svg`, `logo-light.svg`, `logo-dark.svg`. |

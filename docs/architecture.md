@@ -473,10 +473,23 @@ Both backends take the same two calls, `query` (one statement) and `execute` (st
 | Where | `<dataDir>/seiji.db`, WAL mode | the HTTP API of one `rqlited` at `store.url`, usually on the same host; it hands each request to the Raft leader |
 | Connection | one connection behind a mutex, used only on a blocking thread (`spawn_blocking`); a 5 s busy timeout lets the CLI write while `seiji serve` runs | `reqwest`, optional mutual TLS (`store.caFile`, `certFile`, `keyFile`) |
 | A transactional request | one `IMMEDIATE` SQLite transaction | `POST /db/execute?transaction`: one Raft entry, all statements apply or none |
-| Reads | the same connection | `POST /db/query?level=weak`: the leader answers once it has checked that it still leads. A read can miss a write only while the leadership moves, which is enough because every decision runs inside a write |
+| Reads | the same connection | `POST /db/query?level=weak`: the leader answers once it has checked that it still leads. A read can miss a write only while the leadership moves, which is enough because every decision runs inside a write. After a write whose outcome is unknown, `level=strong` (through the Raft log) tells whether it applied. The foreign-key check at open uses `level=none`, so each host checks its own `rqlited` |
 | Values | SQLite's own types | JSON with `blob_array`: a BLOB is an array of bytes; a number is an INTEGER unless the column's declared type has REAL affinity, or it has a fraction |
-| Retries | none needed | a read again after a connection error or a `503`, for up to 5 s. A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. Any other failed write is an error |
+| Retries | none needed | for up to 5 s. A read again after a connection error, a lost answer, a `503`, or a `200` with a top-level `error` (a follower whose forwarding to the leader failed). A write again only when rqlite provably did not run it: the connection was never made, or the node answered `503 leader not found`, which it does before it hands the request to Raft. A `4xx` is a plain error: rqlite did not run the write. Any other failure (a lost answer, a `200` with a top-level `error`, another `5xx`) may come after the write applied: its outcome is unknown. A write that has the same effect when it applies twice (the `UPDATE`s that set fixed values, the heartbeat, the catalog upsert, the migrations) goes again like a read |
 | Without a transaction | stops at the first failed statement | runs the statements after a failed one too, so the store sends one statement per request without a transaction |
+
+The writes that are not sent again take an unknown outcome so (a strong read sees every write that applied):
+
+| Write | When the outcome is unknown |
+|---|---|
+| `admit` (and a failed read of the owner after it) | ends the lease unbilled as `boot_failed` and tells the agent to try again; nothing is billed and the slot is free. Going on instead would boot during a leader change, when the boot's own writes would likely fail too |
+| `end_lease` | ended with this call's reason, time and billing counts as this call's end, so the caller deletes the device; still active means the update did not apply, and it goes again (three times in all) |
+| `add_user`, `rotate_token` | the new token's hash tells whether the write applied; if it did, the token is shown |
+| `insert_app`, `insert_run` | the new id tells whether the insert applied |
+| `remove_model` | a model that is gone counts as removed |
+| `remove_user`, `take_app`, `take_apps_before`, `take_runs_before` | an error. If the delete applied, a second `seiji user remove` says `no user`, and the files of the deleted rows stay on disk |
+| `seed_models`, `fail_running_runs` | an error, so `seiji serve` stops; the next start fills an empty catalog and fails the runs still `running`. Runs that the lost update already failed keep the manifest they had |
+| `/db/load` (`seiji cluster import`) | an error; a second import says whether rqlite is still empty |
 
 `Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)).
 
