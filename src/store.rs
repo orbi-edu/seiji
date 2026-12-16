@@ -976,11 +976,14 @@ async fn require_foreign_keys(db: &Rqlite) -> Result<()> {
     Ok(())
 }
 
-/// A consistent copy of the SQLite database `file`, with what its WAL holds, as the new file
-/// `copy`.
-fn sqlite_image(file: &Path, copy: &Path) -> Result<()> {
+/// Fails unless the SQLite file `file` is a Seiji database: it has a `users` table.
+pub fn require_seiji_database(file: &Path) -> Result<()> {
     let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", file.display()))?;
+    seiji_database(&conn, file)
+}
+
+fn seiji_database(conn: &Connection, file: &Path) -> Result<()> {
     let seiji: bool = conn
         .query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')", [], |r| {
             r.get(0)
@@ -989,7 +992,16 @@ fn sqlite_image(file: &Path, copy: &Path) -> Result<()> {
     if !seiji {
         bail!("{} is not a Seiji database: it has no users table", file.display());
     }
-    conn.execute("VACUUM INTO ?1", [copy.to_str().context("the temporary directory is not UTF-8")?])
+    Ok(())
+}
+
+/// A consistent copy of the SQLite database `file`, with what its WAL holds, as the new file
+/// `copy`.
+fn sqlite_image(file: &Path, copy: &Path) -> Result<()> {
+    let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", file.display()))?;
+    seiji_database(&conn, file)?;
+    conn.execute("VACUUM INTO ?1", [copy.to_str().context("the scratch directory is not UTF-8")?])
         .with_context(|| format!("copying {}", file.display()))?;
     Ok(())
 }
@@ -998,10 +1010,12 @@ fn sqlite_image(file: &Path, copy: &Path) -> Result<()> {
 /// names, then brings its schema up to date. Refuses when rqlite holds any table or index. When
 /// rqlite cannot say whether the load applied, this is an error; running it again tells, as it
 /// refuses an rqlite that is no longer empty. The single host's leases and builds then belong to
-/// node `node_id` (`cluster.nodeId`), whose disk holds their files, so its retention finds them
-/// and its recovery ends what was active.
-pub async fn import_sqlite(file: &Path, cfg: &config::Store, node_id: &str) -> Result<Store> {
-    let copy = std::env::temp_dir().join(format!("seiji-import-{}.db", uuid::Uuid::new_v4().simple()));
+/// node `node_id` (by default `cluster.nodeId`), whose disk holds their files, so its retention
+/// finds them and its recovery ends what was active. The consistent copy that rqlite loads is
+/// written into `scratch` and deleted after.
+pub async fn import_sqlite(file: &Path, cfg: &config::Store, node_id: &str, scratch: &Path) -> Result<Store> {
+    std::fs::create_dir_all(scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    let copy = scratch.join(format!("seiji-import-{}.db", uuid::Uuid::new_v4().simple()));
     let loaded = async {
         sqlite_image(file, &copy)?;
         let db = empty_rqlite(cfg, "import").await?;

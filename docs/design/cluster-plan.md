@@ -73,6 +73,7 @@
 | K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
 | K2 | done | #66 | `seiji cluster run-control` (`src/container.rs`): `host::init` with `ContainerOps`, rqlited as a child; `compose.yaml`; `deploy/k8s/` base and `tailscale`, `mesh`, `lan` overlays; `image.yml` runs the image, a plain host and kind; see [K2 notes](#k2-control-node-packaging) |
 | K3 | done | #68 | Schema 10 (`backups`). `src/backup.rs` (hourly job with no leader, `take_now`, `restore`); top-level `backup` (`enabled`, `keepDays`); `seiji cluster backup now\|list` (local and `--remote`, `GET`/`POST /v1/admin/backups`), `seiji cluster restore <file\|key> --into <url\|path>`; the runbook in install.md. A real bucket at I5. See [K3 notes](#k3-backups) |
+| K4 | done | #75 | `seiji cluster run-control --import <file> --import-node <id>` (`SEIJI_IMPORT`, `SEIJI_IMPORT_NODE`): the first start loads a single host's `seiji.db` instead of adding the first admin; its `local` rows go to the import node, the id the host joins with; `seiji cluster import --node`. See [K4 notes](#k4-control-node-import) |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | #53 | dry run signs with a key made for the run. The release key is set up: `release/signing.pub` is the real key (ID `D3313720CDB4575B`), and the `release` environment holds `RELEASE_SIGNING_KEY` behind one required reviewer, with no administrator bypass ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | done | #57 | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
@@ -655,9 +656,13 @@ milestone graph, C6 is done when both are.
     enrolling node. A join that fails after enrolling prints the `cluster remove` + `node leave`
     cleanup. `node join` provisions tenants only for the users at join time; a user added later
     needs `seiji tenant provision` on each node. Cut-over (I4): `cluster init --role device` on
-    today's Mac imports its `seiji.db` (the daemon stops first), or `init --role control` on the
-    control node plus `cluster import` by hand. `init` writes the `cluster` section before it runs
-    the import, so C9's import gives the `local` leases and builds to the new node id.
+    today's Mac imports its `seiji.db` (the daemon stops first); with the control node in a
+    container or in Kubernetes, the control node's first start imports it instead
+    (`run-control --import`, [K4](#k4-control-node-import)) and the Mac joins afterwards with the
+    import's node id. A control node that already started cannot import: `cluster import`
+    refuses an rqlite that holds tables, and `init --role control` makes the store. `init`
+    writes the `cluster` section before it runs the import, so C9's import gives the `local`
+    leases and builds to the new node id (K4: to the import node).
   - With C9: `doctor --cluster` fails on its own node when it is `lost` or `removed`; `seiji
     cluster status` counts `lost`. `node leave` of a `lost` node needs no `--force`: the other
     nodes end its leases as `worker_lost`, then `cluster remove` goes through.
@@ -1253,6 +1258,55 @@ milestone graph, C6 is done when both are.
     noncurrent expiry, or Object Lock, on `<prefix>backups/`, so a compromised node cannot delete
     the backups for good. Then a backup and a restore drill on test hosts.
 
+### K4. Control node import
+
+- **Build:** `seiji cluster run-control --import <file> --import-node <id>` (`SEIJI_IMPORT`,
+  `SEIJI_IMPORT_NODE`): the first start of a control node in a container loads a single host's
+  `seiji.db` from the volume instead of adding the first admin, so the cut-over (I4) with the
+  control node in Kubernetes keeps the users, their tokens and the ledger. `seiji cluster import
+  --node <id>`.
+- **Tests:** a first start with an import serves the imported users with their tokens and no
+  `admin`; the single host's rows go to the import node; a later start with the import is
+  refused; a failed import leaves the volume as before; `cluster import --node`, and its refusal
+  of an rqlite that is not empty.
+- **Done:** CI passes; [install.md](../install.md#move-a-single-host-into-the-cluster) has the
+  steps.
+- **Notes:**
+  - Why: `run-control` always ran `host::init` with the first admin, and `cluster import`
+    refuses an rqlite with any table, so a control node that had started could never take the
+    file. The C6b note's "`init --role control` plus `cluster import` by hand" did not work.
+  - `host::InitArgs::import: Option<Import { file, node_id }>`, for a control node only; a device
+    host's own `<dataDir>/seiji.db` becomes the same `Import` with its own node id. With an
+    import, `init` writes `cluster` and `store`, leaves `adminUsers` alone, skips `user add`, and
+    runs `seiji cluster import <file> --node <id>` as the daemon account; it warns when
+    `adminUsers` is empty. `adminUsers`, `seats` and the quotas come from the base config.
+  - Mapping (decision): the `local` rows (leases and builds; runs follow their leases) go to
+    `--import-node`, the id the single host joins with later, not to the control node. That
+    host's disk holds the builds and its devices ran the leases, so its retention deletes the
+    builds and its first start's `recover` ends a lease still active (`server_restart`, billed
+    at `max(last_activity_at, started_at)`), the rules the import and the restore already follow;
+    nothing else changes at import. Giving them to the control node was not taken: its
+    retention would look for files it lacks, and its recovery would end the leases without
+    reaching their devices. Until the host joins, a lease left active counts for its user's
+    concurrency; a clean stop of its daemon ends them first. No `nodes` row exists for the import
+    node until it joins (the `local` row goes). `--import-node` has no default (clap `requires`),
+    and may not be the control node's id or `local`.
+  - The file is checked before anything is written: its canonical path under the volume, a
+    regular file, not in `cluster/` or `<dataDir>/rqlite` (the first start deletes those), and a
+    Seiji database (`store::require_seiji_database`, a `users` table). `--import` conflicts with
+    `--restore`; `plan_of` refuses it on a later start.
+  - When `host::init` fails with an import, `container::undo_import` stops the children, takes
+    `cluster` and `store` out of the config and runs `clear_unfinished`, so the next start is a
+    first start again. Without it, a failed import left a config with `cluster` over a store
+    without the users, which a later start would serve.
+  - `import_sqlite` takes a scratch directory: `cluster import` writes its `VACUUM INTO` copy to
+    `<dataDir>/run`, not `$TMPDIR` (the pod's `/tmp` is a 64 MiB memory volume).
+  - The image has no shell and no `tar`, so `kubectl cp` into it fails: install.md makes the PVC
+    `data-seiji-control-0` by hand and copies through a throwaway pod as uid `10001` before the
+    StatefulSet exists. Not run in a real container or pod yet.
+  - **I2 × I4:** the control node's first start is the import. Do not start it in I2 before the
+    file is on its volume, or give it a new volume for I4.
+
 ## Releases and updates
 
 ### R1. Release artifacts
@@ -1453,5 +1507,5 @@ before it runs; the plan only prepares the runbook.
 | I1 | The Linux Android host: an instance with KVM, the SDK and AVDs, Seiji in `shared` mode | L1 (L2 for tenant accounts) |
 | I2 | The control node in the operator's Kubernetes cluster, on the chosen node network, with its Secret from the secrets manager | K2, C6 |
 | I3 | The node network for the Mac and the Linux host (Mesh profile and Gateway policies, or tailnet tags and ACLs), and the public entry: the shared tunnel with a connector on every node, one tunnel and hostname per device node, Access hostnames | C6 |
-| I4 | Cut over: load today's `seiji.db` into rqlite (`seiji cluster import`), join the Mac and the Linux host, move the public hostname to the shared tunnel, `seiji doctor --cluster` on every node | C9, I1, I2, I3 |
+| I4 | Cut over: stop the single host's daemon, copy its `seiji.db` onto the control node's volume, start the control node for the first time with `SEIJI_IMPORT` and `SEIJI_IMPORT_NODE` (the id the Mac joins with, [K4](#k4-control-node-import)), join the Mac with that id and the Linux host, move the public hostname to the shared tunnel, `seiji doctor --cluster` on every node | C9, K4, I1, I2, I3 |
 | I5 | The S3 bucket and its policies | the operator's bucket and account |

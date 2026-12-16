@@ -440,7 +440,7 @@ It refuses a `seiji.json` that has a `cluster` section, and an existing `cluster
 ### `seiji cluster run-control`
 
 ```sh
-seiji cluster run-control [-c PATH] [--node-id <id>] [--advertise <host:port>]… [--ca-dir <dir>] [--base-config <file>] [--admin <name>] [--rqlited <path>] [--restore <key | file> [--sha256 <hex>]]
+seiji cluster run-control [-c PATH] [--node-id <id>] [--advertise <host:port>]… [--ca-dir <dir>] [--base-config <file>] [--admin <name>] [--rqlited <path>] [--restore <key | file> [--sha256 <hex>]] [--import <file> --import-node <id>]
 ```
 
 The control node in a container: the command of the image in [`compose.yaml`](../compose.yaml) and [`deploy/k8s/`](../deploy/k8s/) ([install.md](install.md#the-control-node-in-a-container)). It runs as the image's user, not root, and installs no service: it starts `rqlited` and `seiji serve` as its own children. On `SIGTERM` or `SIGINT` it stops the daemon first (it releases its leases through the store, up to 120 s), then `rqlited` (20 s). When either child ends, it stops the other and exits 1, for the runtime to start the container again.
@@ -452,10 +452,12 @@ The control node in a container: the command of the image in [`compose.yaml`](..
 | `--advertise` | `SEIJI_ADVERTISE` (comma-separated) | none | `host:port` of the node API. The first host is also rqlite's and the store URL's, so it must resolve inside the container (Kubernetes `hostAliases`, Compose `extra_hosts`), and the container must be able to listen on it. Use a name, not an address the container does not own. |
 | `--ca-dir` | `SEIJI_CA_DIR` | `/run/secrets/seiji-ca` | The cluster CA, named as [`seiji cluster ca init`](#seiji-cluster-ca-init) names its files: `root-ca.pem`, `enrollment-ca.pem`, `enrollment-ca-key.pem`, `store-ca.pem`, `store-ca-key.pem`. The root CA's key is not needed; with it there, the first start warns. |
 | `--base-config` | `SEIJI_BASE_CONFIG` | none | The `seiji.json` the first start begins with (seats, quotas, `publicUrl`), without `cluster`, `store`, `ios` or `android`. Without it, the config of [`cluster init`](#seiji-cluster-init) for a new control node, listening on `0.0.0.0:4780`. Read only at the first start. |
-| `--admin` | | `admin` | The first admin user. |
+| `--admin` | | `admin` | The first admin user. Not used with `--import`. |
 | `--rqlited` | | `/usr/local/bin/rqlited` | The `rqlited` binary. |
 | `--restore` | `SEIJI_RESTORE` | none | A backup to load into a new rqlite on a later start whose `<dataDir>/rqlite` is empty or missing: a key in the bucket of the config's `storage`, or a file on the volume. Set it for one start, then remove it. |
 | `--sha256` | `SEIJI_RESTORE_SHA256` | the `.sha256` beside the backup | The backup's SHA-256, with `--restore`. |
+| `--import` | `SEIJI_IMPORT` | none | A single host's `seiji.db`, a file on the volume, to load into the new store at the first start instead of adding the first admin. Needs `--import-node`; not with `--restore`. Set it for the first start, then remove it. |
+| `--import-node` | `SEIJI_IMPORT_NODE` | none | The node id that the single host joins the cluster with later (`seiji node join --node-id`). Its leases and builds go to that node. Needs `--import`. |
 
 The first start (no config, or one without a `cluster` section) runs the steps of [`seiji cluster init --role control`](#seiji-cluster-init) with these differences: the CA comes from `--ca-dir` instead of a new one; the enrollment CA and both keys are read where they are and never copied to the volume (`cluster.enrollment.caCertFile`, `caKeyFile` and `storeCaKeyFile` name them, so a replaced enrollment CA in the secret takes effect at the next signing), while the root and the store CA's certificates are copied into `cluster/`; there is no service and no account; the first admin's token is not shown, since a container's log is kept. Get one in the container, where only your terminal sees it:
 
@@ -468,6 +470,13 @@ A first start that stopped before it wrote the config's `cluster` section is sta
 A later start (a config with `cluster`) runs the node as its config says: `rqlited` with the same node id, addresses and data, then `seiji serve`. It refuses a `--node-id` or `--advertise` other than the config's: a volume keeps one Raft identity. It also refuses a `<dataDir>/rqlite` without Raft state (`raft.db`), where `rqlited` would start a new, empty cluster under the old node id: restore a backup there with `--restore`, or give a new cluster an empty volume.
 
 With `--restore`, a later start whose `<dataDir>/rqlite` is empty or missing starts `rqlited` alone as a new single voter with the config's node id and addresses, loads the backup into it as [`seiji cluster restore`](#seiji-cluster-restore) does (into an empty rqlite only, the checksum checked), then starts `seiji serve`. A key is read with the config's `storage` section and the container's AWS credentials. The download and the decompressed database go into `<dataDir>/run/`, on the volume. When the restore fails, it stops `rqlited` and deletes `<dataDir>/rqlite` again, so the next start tries again from nothing. It refuses `--restore` on a node that has Raft state (`node <id>: <dir> has Raft state (raft.db): --restore (SEIJI_RESTORE) loads a backup only into a node whose rqlite is empty. …`), on a `<dataDir>/rqlite` that holds other files, and on a first start (`--restore (SEIJI_RESTORE) needs a volume whose config has a cluster section: …`). So remove it once the line `restored <backup> (sha256 <hex>): …` is in the log. [install.md](install.md#a-first-node-in-a-container-or-in-kubernetes) has the steps.
+
+With `--import` and `--import-node`, the first start moves a single host into the new cluster. `--import` names the single host's `seiji.db`, copied onto the volume while that host's daemon was stopped; `--import-node` names the node id that host joins with later. Instead of step 6 of `cluster init` (the first admin), the first start runs [`seiji cluster import --node <id>`](#seiji-cluster-import) as soon as it has written the config's `cluster` and `store` sections, then starts `seiji serve`:
+
+- **Users.** They keep their tokens. No first admin is made, and `--admin` is not added to `adminUsers`: `adminUsers`, `seats` and the quotas come from the base config, as on any first start. So list the admins in the base config's `adminUsers`, and give it at least as many seats as the single host has users. With an empty `adminUsers` the first start warns that no user may use the admin API.
+- **Leases, builds and runs.** The single host's rows of node `local` go to the `--import-node` node, not to the control node: that host's disk holds the builds and its devices ran the leases. Its retention deletes those builds and runs later. A lease that was still active in the file (a daemon that did not stop cleanly) stays active until that node first starts after [`seiji node join`](#seiji-node-join-and-seiji-node-leave): its recovery ends it as `server_restart`, billed up to its last activity, and until then it counts for its user's concurrency. A daemon that stops cleanly ends its leases first (`server_shutdown`), so none is active.
+
+Before anything starts, it refuses a file that is not on the volume (also through a symlink), one in `cluster/` or `<dataDir>/rqlite` (a first start deletes those), one that is not a Seiji database (`… is not a Seiji database: it has no users table`), and an `--import-node` that is the control node's own id or `local`. The import refuses an rqlite that is not empty, as `seiji cluster import` does. When the first start fails after it began (the import, or a step after it), it stops its children, takes `cluster` and `store` out of the config, and deletes `cluster/` and `<dataDir>/rqlite`, so the next start imports again from nothing (`the first start with --import failed; the volume is as before it, …`). A later start that still sets `--import` is refused (`node <id>: --import (SEIJI_IMPORT) loads a single host's database only at the first start, …`), so remove both flags once the line `imported <file>. Remove --import and --import-node …` is in the log. [install.md](install.md#move-a-single-host-into-the-cluster) has the steps.
 
 ## Remote mode
 
@@ -630,16 +639,16 @@ When a step after the enrollment fails, it prints `node <id> is enrolled but did
 ## `seiji cluster import`
 
 ```sh
-seiji cluster import [-c PATH] <seiji.db>
+seiji cluster import [-c PATH] [--node <id>] <seiji.db>
 ```
 
 Moves a single host to rqlite. It loads the SQLite file `<seiji.db>` (the host's `<dataDir>/seiji.db`) into the rqlite that the config's [`store`](configuration.md#store) section names, then applies the migrations the file lacks, as `Store::open` does. The config must have `store.kind` `"rqlite"`; otherwise it fails with `store.kind is "sqlite"; set store.kind "rqlite" and store.url to import into rqlite`.
 
 1. It refuses a file without a `users` table: `<path> is not a Seiji database: it has no users table`.
-2. It copies the file with SQLite's `VACUUM INTO`, so the copy is consistent and holds what the WAL still holds. Stop `seiji serve` first anyway: writes after the copy stay in the file only.
+2. It copies the file with SQLite's `VACUUM INTO` into `<dataDir>/run/`, so the copy is consistent and holds what the WAL still holds; the copy goes once it is loaded. Stop `seiji serve` first anyway: writes after the copy stay in the file only.
 3. It refuses an rqlite that holds any table or index: `rqlite at <url> is not empty: it holds <n> tables and indexes; import only into an empty rqlite`. So a second import changes nothing. It also refuses an `rqlited` without `-fk`.
 4. It sends the copy to rqlite's `/db/load`, which replaces rqlite's empty database on every node.
-5. With a `cluster` section, the single host becomes that node: its leases and builds move from node `local` to `cluster.nodeId`, and the `local` row of `nodes` goes. So the node's recovery ends the leases that were active, and its retention deletes the builds and runs on its disk. Without a `cluster` section they stay `local`.
+5. The single host's leases and builds move from node `local` to the node `--node` names, by default `cluster.nodeId`, and the `local` row of `nodes` goes. So that node's recovery ends the leases that were active, and its retention deletes the builds and runs on its disk. On a device host the node is the host itself; on a control node that imports a host which joins later, `--node` is the id that host joins with ([`seiji cluster run-control --import`](#seiji-cluster-run-control)). Without `--node` and without a `cluster` section they stay `local`. An id that is not a node id is refused before anything is read.
 
 ```text
 imported /usr/local/var/seiji/seiji.db into rqlite at https://127.0.0.1:4001: 12 users; its leases and builds are node mac-a's

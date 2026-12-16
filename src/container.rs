@@ -8,7 +8,9 @@
 //! [`ContainerOps`]: the cluster CA from secret files (no root CA key), the node id and the
 //! addresses from flags or the environment, no services and no accounts, and the first admin's
 //! token not shown, since container logs are kept: `seiji user rotate-token` in the container
-//! gives one. A later start runs the node its config describes, with the state on the volume.
+//! gives one. With `--import`, the first start loads a single host's `seiji.db` from the volume
+//! instead of adding the first admin, and gives its leases and builds to the node id that host
+//! joins with. A later start runs the node its config describes, with the state on the volume.
 //! With `--restore`, a later start on a volume whose `<dataDir>/rqlite` is empty or missing
 //! starts `rqlited` alone as a new single voter, loads the backup into it ([`backup::restore`]),
 //! then runs as usual.
@@ -26,8 +28,9 @@ use tokio::process::{Child, Command};
 use crate::backup;
 use crate::ca;
 use crate::config::{Config, Role, StoreKind, address_host};
-use crate::host::{self, ClusterFiles, GivenCa, HostOps, InitArgs, Layout, Network, RqlitePlan, Service};
+use crate::host::{self, ClusterFiles, GivenCa, HostOps, Import, InitArgs, Layout, Network, RqlitePlan, Service};
 use crate::storage::Storage;
+use crate::store;
 
 /// How long the daemon gets to release its leases when the container stops (`TimeoutStopSec` of
 /// `deploy/seiji.service`); a stop grace period of the runtime must be longer.
@@ -49,12 +52,15 @@ pub struct RunArgs {
     pub ca_dir: PathBuf,
     /// The config to start from on the first start, instead of the built-in one.
     pub base_config: Option<PathBuf>,
+    /// The first admin user, added to `adminUsers`; none with `import`.
     pub admin: String,
     /// A backup to load into a new rqlite on a later start whose `<dataDir>/rqlite` is empty or
     /// missing: a key in the bucket of `storage`, or a file in the container.
     pub restore: Option<String>,
     /// The backup's SHA-256; by default the one in the `.sha256` file beside it.
     pub sha256: Option<String>,
+    /// A single host's database on the volume, for the first start to load into the new store.
+    pub import: Option<Import>,
 }
 
 /// The layout of a control node whose config is `config_file` (`/data/etc/seiji.json` in the
@@ -254,7 +260,9 @@ pub async fn run(
         if existing.is_none() {
             host::write_config(&layout.config_file, &base_config(layout, args.base_config.as_deref())?)?;
         }
-        clear_unfinished(ops, layout, &Config::load(&layout.config_file)?.data_dir)?;
+        let data_dir = Config::load(&layout.config_file)?.data_dir;
+        let import = args.import.as_ref().map(|i| import_file(layout, &data_dir, i)).transpose()?;
+        clear_unfinished(ops, layout, &data_dir)?;
         let first = args.advertise.first().context("the first start needs --advertise or SEIJI_ADVERTISE")?;
         wait_resolves(first).await?;
         let given = GivenCa::in_dir(&args.ca_dir);
@@ -264,7 +272,16 @@ pub async fn run(
                 args.ca_dir.display()
             ));
         }
-        ops.say(&format!("first start: a new cluster with node {}", args.node_id.as_deref().unwrap_or("<host name>")));
+        let node = args.node_id.as_deref().unwrap_or("<host name>");
+        match &import {
+            Some(import) => ops.say(&format!(
+                "first start: a new cluster with node {node}, from the single host's {}; its leases and builds go to \
+                 node {}",
+                import.file.display(),
+                import.node_id
+            )),
+            None => ops.say(&format!("first start: a new cluster with node {node}")),
+        }
         let init = InitArgs {
             role: Role::Control,
             node_id: args.node_id.clone(),
@@ -273,9 +290,20 @@ pub async fn run(
             labels: Default::default(),
             admin: args.admin.clone(),
             ca: Some(given),
+            import,
             show_token: false,
         };
-        host::init(ops, layout, &init).await?;
+        match (&init.import, host::init(ops, layout, &init).await) {
+            (Some(_), Err(e)) => return Err(undo_import(ops, layout, &data_dir, e).await),
+            (None, Err(e)) => return Err(e),
+            (Some(import), Ok(())) => ops.say(&format!(
+                "imported {}. Remove --import and --import-node (SEIJI_IMPORT, SEIJI_IMPORT_NODE) now: a later start \
+                 with them is refused. Then join the single host with `seiji node join --node-id {}`",
+                import.file.display(),
+                import.node_id
+            )),
+            (None, Ok(())) => {}
+        }
     }
     ops.supervise(shutdown).await
 }
@@ -319,6 +347,53 @@ async fn restore(ops: &ContainerOps, config: &Config, plan: &RqlitePlan, args: &
             ops.stop(Service::Rqlited).await?;
             std::fs::remove_dir_all(&plan.data_dir).with_context(|| format!("deleting {}", plan.data_dir.display()))?;
             Err(e.context(format!("restoring {source}; {} is empty again", plan.data_dir.display())))
+        }
+    }
+}
+
+/// The single host's database of `--import`: a Seiji database in a file on the volume, so that
+/// it is still there when a failed first start goes again, and not in a directory that the first
+/// start deletes or makes (`cluster/`, `<dataDir>/rqlite`).
+fn import_file(layout: &Layout, data_dir: &Path, import: &Import) -> Result<Import> {
+    let what = || format!("--import (SEIJI_IMPORT) {}", import.file.display());
+    let file = import.file.canonicalize().with_context(what)?;
+    let volume = volume(layout).canonicalize().with_context(|| format!("reading {}", volume(layout).display()))?;
+    if !file.starts_with(&volume) || !file.is_file() {
+        bail!("{}: it must be a file on the volume, under {}", what(), volume.display());
+    }
+    for dir in [layout.cluster_dir.clone(), data_dir.join("rqlite")] {
+        if dir.canonicalize().is_ok_and(|d| file.starts_with(d)) {
+            bail!("{}: the first start deletes {}; put the file elsewhere on the volume", what(), dir.display());
+        }
+    }
+    store::require_seiji_database(&file).with_context(what)?;
+    Ok(Import { file, node_id: import.node_id.clone() })
+}
+
+/// Puts the volume back as it was before a first start with `--import` that failed with
+/// `error`: the children stop, the config loses its `cluster` and `store` sections, and the
+/// node's files and `<dataDir>/rqlite`, which hold no store yet, go. The next start imports
+/// again from nothing.
+async fn undo_import(ops: &ContainerOps, layout: &Layout, data_dir: &Path, error: anyhow::Error) -> anyhow::Error {
+    let undone = async {
+        ops.stop(Service::Daemon).await?;
+        ops.stop(Service::Rqlited).await?;
+        let text = std::fs::read_to_string(&layout.config_file)
+            .with_context(|| format!("reading {}", layout.config_file.display()))?;
+        let mut config: serde_json::Value = serde_json::from_str(&text).context("parsing the config")?;
+        if let Some(map) = config.as_object_mut() {
+            map.remove("cluster");
+            map.remove("store");
+        }
+        host::write_config(&layout.config_file, &config)?;
+        clear_unfinished(ops, layout, data_dir)
+    };
+    match undone.await {
+        Ok(()) => error.context(
+            "the first start with --import failed; the volume is as before it, and the next start imports again",
+        ),
+        Err(undo) => {
+            error.context(format!("the first start with --import failed, and undoing it failed too: {undo:#}"))
         }
     }
 }
@@ -387,7 +462,8 @@ fn clear_unfinished(ops: &ContainerOps, layout: &Layout, data_dir: &Path) -> Res
 /// The `rqlited` of a node that started before: the only voter it was made, or whatever Raft
 /// made of it since, as its data directory says; or, with `--restore` and an empty or missing
 /// data directory, a new single voter with the same node id and addresses, for the backup. The
-/// given node id and addresses must be the config's: a volume keeps one Raft identity.
+/// given node id and addresses must be the config's: a volume keeps one Raft identity. An
+/// `--import` is refused: only the first start imports.
 fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<(RqlitePlan, Later)> {
     let node = config.node();
     if args.node_id.as_ref().is_some_and(|id| *id != node.node_id) {
@@ -403,6 +479,13 @@ fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<(RqlitePl
             node.node_id,
             node.advertise.join(","),
             args.advertise.join(",")
+        );
+    }
+    if args.import.is_some() {
+        bail!(
+            "node {}: --import (SEIJI_IMPORT) loads a single host's database only at the first start, and this node \
+             started before. Remove --import and --import-node (SEIJI_IMPORT, SEIJI_IMPORT_NODE)",
+            node.node_id
         );
     }
     if config.store.kind != StoreKind::Rqlite {
@@ -502,6 +585,7 @@ mod tests {
             admin: "admin".into(),
             restore: None,
             sha256: None,
+            import: None,
         }
     }
 
@@ -614,5 +698,62 @@ mod tests {
         // The identity checks come first.
         let other = RunArgs { node_id: Some("control-2".into()), ..asked };
         assert!(plan_of(&config, &layout, &other).unwrap_err().to_string().contains("this volume is node control-1"));
+    }
+
+    #[test]
+    fn an_import_is_a_seiji_database_on_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = volume_layout(dir.path());
+        let data = dir.path().join("state");
+        let import =
+            |file: &Path| import_file(&layout, &data, &Import { file: file.to_path_buf(), node_id: "mac-1".into() });
+        let sqlite = |file: &Path, table: &str| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(file).unwrap();
+            conn.execute(&format!("CREATE TABLE {table} (id INTEGER)"), []).unwrap();
+        };
+        let good = dir.path().join("import/seiji.db");
+        sqlite(&good, "users");
+        let taken = import(&good).unwrap();
+        assert_eq!((taken.file, taken.node_id.as_str()), (good.canonicalize().unwrap(), "mac-1"));
+        // Off the volume, also through a link on it, a directory, or no file: refused.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("seiji.db");
+        sqlite(&outside, "users");
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        for file in [&outside, &link, &dir.path().join("import")] {
+            let err = import(file).unwrap_err().to_string();
+            assert!(err.contains("must be a file on the volume"), "{file:?}: {err}");
+        }
+        assert!(import(&dir.path().join("missing.db")).is_err());
+        // Not a Seiji database.
+        let other = dir.path().join("other.db");
+        sqlite(&other, "things");
+        let err = format!("{:#}", import(&other).unwrap_err());
+        assert!(err.contains("is not a Seiji database"), "{err}");
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, "not a database").unwrap();
+        assert!(import(&text).is_err());
+        // In a directory that the first start deletes.
+        let doomed = data.join("rqlite/seiji.db");
+        sqlite(&doomed, "users");
+        let err = import(&doomed).unwrap_err().to_string();
+        assert!(err.contains("the first start deletes"), "{err}");
+    }
+
+    #[test]
+    fn a_later_start_refuses_an_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = volume_layout(dir.path());
+        let data = dir.path().join("state");
+        let config = later_config(dir.path(), &data);
+        std::fs::create_dir_all(data.join("rqlite")).unwrap();
+        std::fs::write(data.join("rqlite").join(RAFT_LOG), "").unwrap();
+        let import = Import { file: dir.path().join("import/seiji.db"), node_id: "mac-1".into() };
+        let asked = RunArgs { import: Some(import), ..args() };
+        let err = plan_of(&config, &layout, &asked).unwrap_err().to_string();
+        assert!(err.contains("only at the first start") && err.contains("SEIJI_IMPORT"), "{err}");
+        assert_eq!(plan_of(&config, &layout, &args()).unwrap().1, Later::Run);
     }
 }

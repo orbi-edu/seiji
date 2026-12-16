@@ -525,6 +525,7 @@ async fn init_control(base: &Path) -> (Arc<FakeOps>, Layout) {
         labels: Default::default(),
         admin: "admin".into(),
         ca: None,
+        import: None,
         show_token: true,
     };
     host::init(&*ops, &layout, &args).await.unwrap();
@@ -851,6 +852,7 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
         labels: Default::default(),
         admin: "admin".into(),
         ca: None,
+        import: None,
         show_token: true,
     };
     host::init(&*ops, &layout, &args).await.unwrap();
@@ -865,6 +867,65 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
     assert!(Config::load(&layout.config_file).unwrap().node().enrollment.is_some(), "the device node enrolls");
 }
 
+/// A control node's volume in `dir/volume` for `seiji cluster run-control`, as the image runs
+/// it: the CA files of a secret (no root key), free loopback ports, a base config with
+/// `admin_users` that listens on the HTTP port it returns, and the arguments of node `control-c`.
+fn control_volume(dir: &Path, admin_users: &[&str]) -> (Layout, seiji::container::RunArgs, u16) {
+    let secrets = dir.join("secrets");
+    ca::init(&secrets).unwrap();
+    std::fs::remove_file(secrets.join(ca::ROOT_KEY)).unwrap();
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut layout = seiji::container::layout(&dir.join("volume/etc/seiji.json"));
+    layout.bind = "127.0.0.1".into();
+    (layout.node_api_port, layout.enrollment_port, layout.rqlite_port, layout.raft_port) =
+        (free(), free(), free(), free());
+    layout.heartbeat_wait = Duration::from_secs(30);
+    let http = free();
+    let base = dir.join("base.json");
+    let base_config = json!({
+        "listen": { "host": "127.0.0.1", "port": http },
+        "dataDir": layout.data_dir,
+        "seats": 3,
+        "capacity": { "ios": 0, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "adminUsers": admin_users,
+    });
+    std::fs::write(&base, base_config.to_string()).unwrap();
+    let args = seiji::container::RunArgs {
+        node_id: Some("control-c".into()),
+        advertise: vec![format!("127.0.0.1:{}", layout.node_api_port)],
+        ca_dir: secrets,
+        base_config: Some(base),
+        admin: "admin".into(),
+        restore: None,
+        sha256: None,
+        import: None,
+    };
+    (layout, args, http)
+}
+
+/// Runs `seiji cluster run-control` on `layout` until the token is cancelled.
+fn start_control(
+    layout: &Layout,
+    args: seiji::container::RunArgs,
+) -> (tokio::task::JoinHandle<anyhow::Result<()>>, CancellationToken) {
+    use seiji::container::{self, ContainerOps};
+    let (layout, stop) = (layout.clone(), CancellationToken::new());
+    let ops = ContainerOps::new(env!("CARGO_BIN_EXE_seiji").into(), "rqlited".into());
+    let cancel = stop.clone();
+    let run = tokio::spawn(async move { container::run(&ops, &layout, &args, cancel.cancelled_owned()).await });
+    (run, stop)
+}
+
+async fn wait_healthy(http: u16) {
+    let until = Instant::now() + Duration::from_secs(90);
+    while reqwest::get(format!("http://127.0.0.1:{http}/healthz")).await.is_err() {
+        assert!(Instant::now() < until, "no /healthz");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// `seiji cluster run-control`, as the image runs it: the first start on an empty volume starts a
 /// cluster from the CA files of a secret (no root key), keeps the keys in the secret and serves;
 /// a later start on the same volume is the same node, with its data, and refuses another id.
@@ -872,57 +933,17 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
 /// runs; a start with `--restore` on Raft state is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
-    use seiji::container::{self, ContainerOps, RunArgs};
+    use seiji::container::RunArgs;
     if !db::rqlite_available() {
         eprintln!("skipped: run-control needs rqlited on PATH");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let secrets = dir.path().join("secrets");
-    ca::init(&secrets).unwrap();
-    std::fs::remove_file(secrets.join(ca::ROOT_KEY)).unwrap();
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let config_file = dir.path().join("volume/etc/seiji.json");
-    let mut layout = container::layout(&config_file);
+    let (layout, args, http) = control_volume(dir.path(), &[]);
+    let (secrets, config_file) = (args.ca_dir.clone(), layout.config_file.clone());
     assert_eq!(layout.data_dir, dir.path().join("volume/state"));
-    layout.bind = "127.0.0.1".into();
-    (layout.node_api_port, layout.enrollment_port, layout.rqlite_port, layout.raft_port) =
-        (free(), free(), free(), free());
-    layout.heartbeat_wait = Duration::from_secs(30);
-    let http = free();
-    let base = dir.path().join("base.json");
-    let base_config = json!({
-        "listen": { "host": "127.0.0.1", "port": http },
-        "dataDir": layout.data_dir,
-        "seats": 3,
-        "capacity": { "ios": 0, "android": 0 },
-        "defaultQuota": QUOTA,
-        "isolation": { "mode": "shared" }
-    });
-    std::fs::write(&base, base_config.to_string()).unwrap();
-    let args = RunArgs {
-        node_id: Some("control-c".into()),
-        advertise: vec![format!("127.0.0.1:{}", layout.node_api_port)],
-        ca_dir: secrets.clone(),
-        base_config: Some(base),
-        admin: "admin".into(),
-        restore: None,
-        sha256: None,
-    };
-    let start = |args: RunArgs| {
-        let (layout, stop) = (layout.clone(), CancellationToken::new());
-        let ops = ContainerOps::new(env!("CARGO_BIN_EXE_seiji").into(), "rqlited".into());
-        let cancel = stop.clone();
-        let run = tokio::spawn(async move { container::run(&ops, &layout, &args, cancel.cancelled_owned()).await });
-        (run, stop)
-    };
-    let healthy = || async {
-        let until = Instant::now() + Duration::from_secs(90);
-        while reqwest::get(format!("http://127.0.0.1:{http}/healthz")).await.is_err() {
-            assert!(Instant::now() < until, "no /healthz");
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
+    let start = |args: RunArgs| start_control(&layout, args);
+    let healthy = || wait_healthy(http);
 
     let (run, stop) = start(args.clone());
     healthy().await;
@@ -984,6 +1005,107 @@ async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
     assert!(err.contains("has Raft state"), "{err}");
     let (run, stop) = start(args);
     healthy().await;
+    stop.cancel();
+    run.await.unwrap().unwrap();
+}
+
+/// `seiji cluster run-control --import`: the first start loads a single host's `seiji.db` from
+/// the volume instead of adding the first admin. Its users keep their tokens, its leases and
+/// builds go to the node id it joins with (the control node's recovery leaves its active lease
+/// alone), and a later start that still sets the import is refused. A first start whose import
+/// fails leaves the volume as before it, so the next start imports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_container_first_start_imports_a_single_hosts_database() {
+    use seiji::config::Platform;
+    use seiji::container::RunArgs;
+    use seiji::host::Import;
+    use seiji::store::{Lease, LeaseStatus, Store};
+    if !db::rqlite_available() {
+        eprintln!("skipped: run-control needs rqlited on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (layout, args, http) = control_volume(dir.path(), &["alice"]);
+    let config_file = layout.config_file.clone();
+    // The single host's database, copied onto the volume: a user, an ended lease, a lease the
+    // host left active (it did not stop cleanly), and a build.
+    let file = dir.path().join("volume/import/seiji.db");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let single = Store::open_sqlite(&file).await.unwrap();
+    let (alice, token) = single.add_user("alice", None, QUOTA, 10).await.unwrap();
+    let t = seiji::store::now() - 600;
+    let lease = |id: &str, driver_port: u16| Lease {
+        id: id.into(),
+        user_id: alice.id,
+        platform: Platform::Ios,
+        model: "m".into(),
+        device_id: None,
+        driver_port,
+        console_port: None,
+        status: LeaseStatus::Booting,
+        started_at: t,
+        last_activity_at: t,
+        ended_at: None,
+        end_reason: None,
+        node_id: "local".into(),
+    };
+    single.admit(&lease("l_done", 1), 10).await.unwrap();
+    assert!(single.end_lease("l_done", "released", t + 120, true).await.unwrap());
+    single.admit(&lease("l_held", 2), 10).await.unwrap();
+    let app = seiji::store::App {
+        id: "a_0123456789ab".into(),
+        user_id: alice.id,
+        filename: "Demo.zip".into(),
+        path: "apps/1/Demo.zip".into(),
+        size: 4,
+        node_id: "local".into(),
+        object_key: None,
+    };
+    single.insert_app(&app).await.unwrap();
+    drop(single);
+    let import = |file: &Path| RunArgs {
+        import: Some(Import { file: file.to_path_buf(), node_id: "mac-1".into() }),
+        ..args.clone()
+    };
+
+    // A file with a users table that is not a whole Seiji database: the import fails, and the
+    // volume is as before the first start.
+    let broken = dir.path().join("volume/import/broken.db");
+    rusqlite::Connection::open(&broken).unwrap().execute("CREATE TABLE users (x INTEGER)", []).unwrap();
+    let err = format!("{:#}", start_control(&layout, import(&broken)).0.await.unwrap().unwrap_err());
+    assert!(err.contains("the volume is as before it"), "{err}");
+    let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+    assert!(config.get("cluster").is_none() && config.get("store").is_none(), "{config}");
+    assert!(!layout.cluster_dir.exists() && !layout.data_dir.join("rqlite").exists());
+
+    let (run, stop) = start_control(&layout, import(&file));
+    wait_healthy(http).await;
+    let config = Config::load(&config_file).unwrap();
+    assert_eq!((config.node().node_id.as_str(), config.admin_users.clone()), ("control-c", vec!["alice".to_string()]));
+    let store = Store::open(&config).await.unwrap();
+    let names: Vec<String> = store.users().await.unwrap().into_iter().map(|u| u.name).collect();
+    assert_eq!(names, ["alice"], "no first admin");
+    let me =
+        reqwest::Client::new().get(format!("http://127.0.0.1:{http}/v1/me")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(me.status(), StatusCode::OK, "the imported token works");
+    let held = |node: &'static str| {
+        let store = &store;
+        async move { store.active_leases_on(node).await.unwrap().into_iter().map(|l| l.id).collect::<Vec<_>>() }
+    };
+    assert_eq!(held("mac-1").await, ["l_held"], "the single host's active lease waits for its node");
+    assert!(held("local").await.is_empty() && held("control-c").await.is_empty());
+    let (from, to) = seiji::store::month_window(t);
+    assert_eq!(store.used_seconds(alice.id, from, to, t + 120).await.unwrap(), 120 + 120, "the ledger came along");
+    stop.cancel();
+    run.await.unwrap().unwrap();
+
+    // Left set, a later start is refused; without it, the node runs on the imported store.
+    let err = start_control(&layout, import(&file)).0.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("only at the first start"), "{err}");
+    let (run, stop) = start_control(&layout, args);
+    wait_healthy(http).await;
+    let builds = store.claim_expired_apps("mac-1", i64::MAX, false).await.unwrap();
+    assert_eq!(builds.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a_0123456789ab"]);
     stop.cancel();
     run.await.unwrap().unwrap();
 }

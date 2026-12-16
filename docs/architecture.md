@@ -577,7 +577,7 @@ The writes that are not sent again take an unknown outcome so (a strong read see
 | `seed_models`, `fail_running_runs` | an error, so `seiji serve` stops; the next start fills an empty catalog and fails the runs still `running`. Runs that the lost update already failed keep the manifest they had |
 | `/db/load` (`seiji cluster import`, `seiji cluster restore`) | an error; a second run says whether rqlite is still empty |
 
-`Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)); with a `cluster` section it then gives the single host's leases and builds to `cluster.nodeId` (`adopt_single_host`, one request).
+`Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)), from a copy in `<dataDir>/run`; it then gives the single host's leases and builds to the node of `--node`, or else of `cluster.nodeId` (`adopt_single_host`, one request). A control node in a container runs it at its first start with `--import`, for a host that joins later as that node.
 
 ### `users`
 
