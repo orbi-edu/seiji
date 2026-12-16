@@ -1,8 +1,7 @@
 //! Backups of the store and restores (`src/backup.rs`): nodes on one store (SQLite, or rqlite
 //! with `SEIJI_TEST_STORE=rqlite`). Restores go into a new SQLite file and, when `rqlited` is on
-//! `PATH`, into an empty rqlite. The tests with a bucket use an S3-compatible server
-//! ([`common::s3`]) and skip without one; the others always run, on a backup file that the
-//! store writes on this host.
+//! `PATH`, into an empty rqlite. The tests with a bucket use the in-process fake S3
+//! ([`common::s3`]); the others run on a backup file that the store writes on this host.
 
 mod common;
 
@@ -427,7 +426,7 @@ fn a_backup_on_request_has_part_of_its_claim_in_its_key() {
 
 #[tokio::test]
 async fn the_hourly_backup_restores_from_the_bucket() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(Some(&section)).await;
     let s = scene(&nodes).await;
@@ -442,7 +441,7 @@ async fn the_hourly_backup_restores_from_the_bucket() {
 
 #[tokio::test]
 async fn two_nodes_in_the_same_hour_upload_once() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(Some(&section)).await;
     let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
@@ -466,7 +465,7 @@ async fn two_nodes_in_the_same_hour_upload_once() {
 
 #[tokio::test]
 async fn backups_older_than_keep_days_are_deleted() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(Some(&section)).await;
     let a = &nodes.nodes[0];
@@ -488,7 +487,7 @@ async fn backups_older_than_keep_days_are_deleted() {
 
 #[tokio::test]
 async fn a_damaged_backup_in_the_bucket_is_refused() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(Some(&section)).await;
     nodes.nodes[0].pool.store.add_user("alice", None, ROOMY, 3).await.unwrap();
@@ -521,7 +520,7 @@ async fn done(store: &Store, key: &str) {
 /// upload replaced the first.
 #[tokio::test]
 async fn two_backups_on_request_at_once_keep_apart() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(Some(&section)).await;
     let a = &nodes.nodes[0].pool;
@@ -537,7 +536,7 @@ async fn two_backups_on_request_at_once_keep_apart() {
 
 #[tokio::test]
 async fn an_admin_takes_and_lists_backups_remotely() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(Some(&section)).await;
     let b = &nodes.nodes[1];

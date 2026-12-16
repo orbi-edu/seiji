@@ -1,98 +1,52 @@
-//! An S3-compatible server for the storage tests: the one at `SEIJI_TEST_S3_URL` (with the keys
-//! `SEIJI_TEST_S3_ACCESS_KEY` and `SEIJI_TEST_S3_SECRET_KEY`, `minioadmin` by default), else a
-//! `minio` from `PATH` on free loopback ports, one per test. Without either, a test skips.
+//! A fake S3 for the storage and backup tests: an in-process HTTP server that keeps objects in
+//! memory, one per test. It answers the requests Seiji makes (create a bucket, put, get with an
+//! optional `Range: bytes=-N`, delete) the way S3 does, and checks no signature: the tests check
+//! Seiji, not S3.
 
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use seiji::config;
 use seiji::storage::Storage;
 
-use super::free_port;
-
 const REGION: &str = "us-east-1";
+const KEY_ID: &str = "test-access-key";
+const SECRET: &str = "test-secret-key";
 
 pub fn access_key() -> String {
-    std::env::var("SEIJI_TEST_S3_ACCESS_KEY").unwrap_or_else(|_| "minioadmin".into())
+    KEY_ID.into()
 }
 
 pub fn secret_key() -> String {
-    std::env::var("SEIJI_TEST_S3_SECRET_KEY").unwrap_or_else(|_| "minioadmin".into())
+    SECRET.into()
 }
 
-/// `section`'s bucket with the test server's keys, as a node of the harness uses it.
+/// `section`'s bucket with the test keys, as a node of the harness uses it.
 pub fn storage(section: &config::Storage) -> Storage {
-    Storage::with_keys(section, &access_key(), &secret_key()).unwrap()
+    Storage::with_keys(section, KEY_ID, SECRET).unwrap()
 }
+
+/// Buckets by name; objects by their key as it appears in the request path.
+type Buckets = Arc<Mutex<HashMap<String, HashMap<String, Bytes>>>>;
 
 pub struct S3 {
     pub url: String,
-    minio: Option<Minio>,
-}
-
-struct Minio {
-    child: Child,
-    _dir: tempfile::TempDir,
-}
-
-impl Drop for Minio {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl S3 {
-    /// The test's server, or `None` (with a note on stderr) when there is none.
-    pub async fn start() -> Option<S3> {
-        if let Ok(url) = std::env::var("SEIJI_TEST_S3_URL") {
-            let s3 = S3 { url: url.trim_end_matches('/').to_string(), minio: None };
-            // Any answer will do: the server need not be MinIO.
-            assert!(reqwest::get(&s3.url).await.is_ok(), "SEIJI_TEST_S3_URL={url} does not answer");
-            return Some(s3);
-        }
-        if !Command::new("minio").arg("--version").output().is_ok_and(|o| o.status.success()) {
-            eprintln!("skipped: no S3-compatible server; set SEIJI_TEST_S3_URL or put minio on PATH");
-            return None;
-        }
-        // A free port can be taken before minio binds it; then minio exits and we try again.
-        for _ in 0..5 {
-            let dir = tempfile::tempdir().unwrap();
-            let (api, console) = (free_port(), free_port());
-            let log = std::fs::File::create(dir.path().join("minio.log")).unwrap();
-            let child = Command::new("minio")
-                .arg("server")
-                .arg(dir.path().join("data"))
-                .args(["--address", &format!("127.0.0.1:{api}"), "--console-address", &format!("127.0.0.1:{console}")])
-                .env("MINIO_ROOT_USER", access_key())
-                .env("MINIO_ROOT_PASSWORD", secret_key())
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().unwrap())
-                .stderr(log)
-                .spawn()
-                .expect("starting minio");
-            let mut s3 = S3 { url: format!("http://127.0.0.1:{api}"), minio: Some(Minio { child, _dir: dir }) };
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline {
-                if s3.minio.as_mut().unwrap().child.try_wait().unwrap().is_some() {
-                    break;
-                }
-                if s3.live().await {
-                    return Some(s3);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-        panic!("minio did not start");
-    }
-
-    /// Whether the `minio` this test started serves.
-    async fn live(&self) -> bool {
-        let res = reqwest::get(format!("{}/minio/health/live", self.url)).await;
-        res.is_ok_and(|r| r.status().is_success())
+    /// Starts the fake on a loopback port. It stops with the test's runtime.
+    pub async fn start() -> S3 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(answer).with_state(Buckets::default());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        S3 { url }
     }
 
     /// The `storage` section of a bucket with a new name, which does not exist yet.
@@ -103,19 +57,9 @@ impl S3 {
 
     /// Creates the bucket of `section`.
     pub async fn create(&self, section: &Value) {
-        let bucket = Bucket::new(
-            self.url.parse().unwrap(),
-            UrlStyle::Path,
-            section["bucket"].as_str().unwrap().to_string(),
-            REGION,
-        )
-        .unwrap();
-        let credentials = Credentials::new(access_key(), secret_key());
-        let create = bucket.create_bucket(&credentials);
-        let url = create.sign(Duration::from_secs(60));
-        // In `us-east-1` the request has no body (no location constraint).
-        let res = reqwest::Client::new().put(url).body(Vec::new()).send().await.unwrap();
-        assert!(res.status().is_success(), "creating the bucket: {}", res.text().await.unwrap());
+        let url = format!("{}/{}", self.url, section["bucket"].as_str().unwrap());
+        let res = reqwest::Client::new().put(url).send().await.unwrap();
+        assert!(res.status().is_success(), "creating the bucket: {}", res.status());
     }
 
     /// The `storage` section of a new, empty bucket.
@@ -124,6 +68,76 @@ impl S3 {
         self.create(&section).await;
         section
     }
+}
+
+/// One request, path style: `/<bucket>` creates the bucket, `/<bucket>/<key>` is an object.
+async fn answer(State(buckets): State<Buckets>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path().trim_start_matches('/').to_string();
+    let (bucket, key) = match path.split_once('/') {
+        Some((bucket, key)) if !key.is_empty() => (bucket.to_string(), Some(key.to_string())),
+        _ => (path.trim_end_matches('/').to_string(), None),
+    };
+    let Some(key) = key else {
+        if parts.method != Method::PUT {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        buckets.lock().unwrap().entry(bucket).or_default();
+        return StatusCode::OK.into_response();
+    };
+    // Read a body before taking the lock: the client streams it.
+    let body = if parts.method == Method::PUT {
+        match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(bytes) => Some(bytes),
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        }
+    } else {
+        None
+    };
+    let mut buckets = buckets.lock().unwrap();
+    let Some(objects) = buckets.get_mut(&bucket) else {
+        return error(StatusCode::NOT_FOUND, "NoSuchBucket");
+    };
+    match parts.method {
+        // S3 refuses a key longer than 1024 bytes, every time.
+        Method::PUT if key.len() > 1024 => error(StatusCode::BAD_REQUEST, "KeyTooLongError"),
+        Method::PUT => {
+            objects.insert(key, body.unwrap());
+            StatusCode::OK.into_response()
+        }
+        Method::GET => match objects.get(&key) {
+            Some(bytes) => object(bytes, &parts.headers),
+            None => error(StatusCode::NOT_FOUND, "NoSuchKey"),
+        },
+        Method::DELETE => {
+            objects.remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+/// An object's bytes, or its last N with `Range: bytes=-N`.
+fn object(bytes: &Bytes, headers: &HeaderMap) -> Response {
+    let tail = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes=-"))
+        .and_then(|n| n.parse::<usize>().ok());
+    match tail {
+        Some(n) => {
+            let start = bytes.len().saturating_sub(n);
+            let range = format!("bytes {start}-{}/{}", bytes.len().saturating_sub(1), bytes.len());
+            (StatusCode::PARTIAL_CONTENT, [(header::CONTENT_RANGE, range)], Body::from(bytes.slice(start..)))
+                .into_response()
+        }
+        None => (StatusCode::OK, Body::from(bytes.clone())).into_response(),
+    }
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code></Error>");
+    (status, [(header::CONTENT_TYPE, "application/xml")], xml).into_response()
 }
 
 /// The client of `section`'s bucket, for what a test does behind the nodes' backs.
