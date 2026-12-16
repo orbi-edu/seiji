@@ -32,9 +32,9 @@ jobs:
   linux:
     # Linux builds the Android path (the simulators' preferences table is left out), tests the root
     # helpers as root (the runner has passwordless sudo), runs the store on rqlite, with the
-    # rqlited version and checksum that the Dockerfile pins, and runs the storage tests against
-    # a MinIO build in a container (MinIO publishes no images of its own any more), pinned by
-    # digest.
+    # rqlited version and checksum that the Dockerfile pins, and runs the storage and backup tests
+    # against a MinIO build in a container (MinIO publishes no images of its own any more), pinned
+    # by digest.
     runs-on: ubuntu-latest
     env:
       RQLITE_VERSION: 10.10.2
@@ -66,6 +66,6 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Test on rqlite
-        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout --test storage
+        run: SEIJI_TEST_STORE=rqlite cargo test --locked --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout --test storage --test backup
       - name: Root helpers
         run: cargo build --locked --bin seiji && sudo scripts/ci-linux-root.sh target/debug/seiji

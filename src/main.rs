@@ -10,8 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use reqwest::Method;
 use seiji::admin::{
-    self, Done, JoinTokens, Model, Models, NewJoinToken, NewToken, Nodes, QuotaChange, RolloutChange, Rollouts,
-    TokenRequest, Usage, Users,
+    self, Backups, Done, JoinTokens, Model, Models, NewJoinToken, NewToken, Nodes, QuotaChange, RolloutChange,
+    Rollouts, TokenRequest, Usage, Users,
 };
 use seiji::client::AdminApi;
 use seiji::cluster::{self, ACTIVE, DRAINING, LOST, PENDING, REMOVED};
@@ -355,11 +355,38 @@ enum ClusterCmd {
         /// The rqlited binary.
         #[arg(long, value_name = "FILE", default_value = "/usr/local/bin/rqlited")]
         rqlited: PathBuf,
+        /// A backup to load into a new rqlite, on a volume whose config has a cluster section
+        /// but whose `<dataDir>/rqlite` is empty or missing: a key in the bucket of `storage`,
+        /// or a file in the container. Refused once the node has Raft state; remove it then.
+        #[arg(long, env = "SEIJI_RESTORE", value_name = "KEY|FILE")]
+        restore: Option<String>,
+        /// The backup's SHA-256; by default the one in the `.sha256` file beside it.
+        #[arg(long, env = "SEIJI_RESTORE_SHA256", value_name = "HEX", requires = "restore")]
+        sha256: Option<String>,
     },
     /// Load a single host's SQLite database into the empty rqlite that `store` names.
     Import {
         /// The SQLite file, `<dataDir>/seiji.db` of the host.
         db: PathBuf,
+    },
+    /// Backups of the store in the bucket of `storage`.
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
+    },
+    /// Load a backup of the store into an empty store: an rqlite with no table, or a new
+    /// SQLite file. Run as the daemon account, with every node stopped.
+    Restore {
+        /// The backup: a file on this host, or a key in the bucket of `storage`.
+        source: String,
+        /// The empty store: an rqlite URL (`http://` or `https://`, with the TLS files of
+        /// `store`), or the path of a new SQLite file.
+        #[arg(long, value_name = "URL|PATH")]
+        into: String,
+        /// The backup's SHA-256, from `seiji cluster backup list`; by default the one in the
+        /// `.sha256` file beside it.
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
     },
     /// The nodes: role, state, devices in use, commit, heartbeat age, models.
     Nodes,
@@ -414,6 +441,14 @@ enum ClusterCmd {
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Take a backup now, whatever the hour.
+    Now,
+    /// The backups, the newest first: key, node, state, size, SHA-256.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -876,10 +911,14 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Approve { node } => cluster_node_change(&target().await?, &node, false).await,
         ClusterCmd::Remove { node } => cluster_node_change(&target().await?, &node, true).await,
         ClusterCmd::Update { cmd } => cluster_update(&target().await?, cmd).await,
+        ClusterCmd::Backup { cmd } => cluster_backup(&target().await?, cmd).await,
         _ if remote.remote => {
             bail!(
-                "--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`; the others run only on the host"
+                "--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove`, `update` and `backup`; the others run only on the host"
             )
+        }
+        ClusterCmd::Restore { source, into, sha256 } => {
+            cluster_restore(&Config::load(&config.config)?, &source, &into, sha256.as_deref()).await
         }
         ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
         ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
@@ -921,7 +960,7 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
             let ops = seiji::host::SystemOps { rqlited: node.rqlited };
             seiji::host::init(&ops, &seiji::host::Layout::for_config(&config.config), &args).await
         }
-        ClusterCmd::RunControl { node_id, advertise, ca_dir, base_config, admin, rqlited } => {
+        ClusterCmd::RunControl { node_id, advertise, ca_dir, base_config, admin, rqlited, restore, sha256 } => {
             use tokio::signal::unix::{SignalKind, signal};
             // Before the children start: a stop during the first start waits for it.
             let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
@@ -933,7 +972,7 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
             };
             let seiji = std::env::current_exe().context("finding the seiji binary")?;
             let ops = seiji::container::ContainerOps::new(seiji, rqlited);
-            let args = seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin };
+            let args = seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin, restore, sha256 };
             seiji::container::run(&ops, &seiji::container::layout(&config.config), &args, shutdown).await
         }
     }
@@ -1148,6 +1187,104 @@ async fn cluster_node_change(at: &Target, node: &str, remove: bool) -> Result<()
     Ok(())
 }
 
+async fn cluster_backup(at: &Target, cmd: BackupCmd) -> Result<()> {
+    match cmd {
+        BackupCmd::Now => match at {
+            Target::Local { config, store } => {
+                let storage = config.storage.as_ref().map(seiji::storage::Storage::new).transpose()?;
+                let taken = admin::backup_now(config, store, storage.as_ref()).await?;
+                println!("backed up the store to {}: {} bytes, sha256 {}", taken.key, taken.size, taken.sha256);
+                if taken.pruned > 0 {
+                    println!("deleted {} backups older than backup.keepDays", taken.pruned);
+                }
+            }
+            Target::Remote(api) => {
+                let started: seiji::backup::Started = api.call(Method::POST, "/v1/admin/backups", None).await?;
+                println!(
+                    "node {} is backing up the store to {}; `seiji cluster backup list --remote` shows when it is done",
+                    started.node, started.key
+                );
+            }
+        },
+        BackupCmd::List => {
+            let list: Backups = match at {
+                Target::Local { config, store } => admin::backups(config, store).await?,
+                Target::Remote(api) => api.call(Method::GET, "/v1/admin/backups", None).await?,
+            };
+            println!("{:<21} {:<16} {:<10} {:>10}  {:<64}  key", "taken", "node", "state", "bytes", "sha256");
+            for b in &list.backups {
+                println!(
+                    "{:<21} {:<16} {:<10} {:>10}  {:<64}  {}",
+                    utc(b.claimed_at),
+                    b.node,
+                    b.state,
+                    b.size.map_or("-".to_string(), |s| s.to_string()),
+                    b.sha256.as_deref().unwrap_or("-"),
+                    b.key
+                );
+                if let Some(error) = &b.error {
+                    println!("  {error}");
+                }
+            }
+            if list.backups.is_empty() {
+                println!("no backup yet; nodes with a storage section take one every hour");
+            }
+            println!("kept {} days (backup.keepDays)", list.keep_days);
+        }
+    }
+    Ok(())
+}
+
+/// `seiji cluster restore`: loads the backup, then says what it brought back and what is left
+/// to do.
+async fn cluster_restore(config: &Config, source: &str, into: &str, sha256: Option<&str>) -> Result<()> {
+    use seiji::backup::Target as Dest;
+    let storage = config.storage.as_ref().map(seiji::storage::Storage::new).transpose()?;
+    let target = Dest::parse(into, &config.store);
+    let restored = seiji::backup::restore(storage.as_ref(), source, sha256, &target, &std::env::temp_dir()).await?;
+    let store = &restored.store;
+    let at = match &target {
+        Dest::Rqlite(_) => format!("rqlite at {into}"),
+        Dest::Sqlite(path) => path.display().to_string(),
+    };
+    let users = store.users().await?.len();
+    let active = store.active_leases().await?;
+    let nodes = store.nodes().await?;
+    let tokens =
+        store.join_tokens().await?.into_iter().filter(|t| t.uses_left > 0 && t.expires_at > seiji::store::now());
+    let revoked = store.revoked_certs().await?.len();
+    println!("restored {source} (sha256 {}) into {at}", restored.sha256);
+    println!(
+        "schema version {}, {users} users, {} leases active at the backup",
+        store.schema_version().await?,
+        active.len()
+    );
+    let names: Vec<String> = nodes.iter().map(|n| format!("{} ({})", n.id, n.state)).collect();
+    println!("nodes: {}", if names.is_empty() { "-".to_string() } else { names.join(", ") });
+    println!();
+    println!("The store is as it was when the backup was taken; everything written later is gone. Next:");
+    println!("1. Point the store section of every node at this store, then start the nodes.");
+    println!(
+        "2. The {} leases active at the backup end at their node's first start (server_restart), or as worker_lost when their node does not come back; both are billed up to their last activity in the backup.",
+        active.len()
+    );
+    println!(
+        "3. Users: add again those added after the backup, remove again those removed after it, and rotate the token of any user whose token changed after it: the backup's token works again."
+    );
+    println!(
+        "4. Nodes: a host that joined after the backup leaves and joins again (`seiji node leave`, a new token, `seiji node join`). Remove again any node removed after it (`seiji cluster remove`): the deny list is the backup's ({revoked} certificates)."
+    );
+    println!(
+        "5. Join tokens: {} were still usable at the backup, also those used since; revoke the ones you do not want (`seiji cluster token list`, `seiji cluster token revoke`).",
+        tokens.count()
+    );
+    println!(
+        "6. A new cluster CA (`seiji cluster ca init` again) means new node certificates: join every node again. With the same CA, the nodes keep theirs."
+    );
+    println!("7. Check `seiji cluster update status` and `seiji cluster nodes` before new leases.");
+    Ok(())
+}
+
 /// A unix time as `YYYY-MM-DD HH:MM UTC`.
 fn utc(ts: i64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(ts) {
@@ -1266,6 +1403,7 @@ async fn serve(config: Config) -> Result<()> {
     seiji::join::start_renewal(&pool, shutdown.clone());
     pool.spawn_reaper(shutdown.clone());
     cluster::spawn_jobs(&pool, shutdown.clone());
+    seiji::backup::spawn(&pool, shutdown.clone());
     let app = http::router(pool.clone(), shutdown.child_token());
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("binding {addr}"))?;
     // No Nagle: a viewer's small messages (pongs, replies) and the tail of each frame go out at

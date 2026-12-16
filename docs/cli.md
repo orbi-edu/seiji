@@ -29,7 +29,7 @@
 
 - `--config PATH` (`-c PATH`) selects the config file. It is a global flag, so it may come before or after the subcommand: `seiji user add alice -c /path/seiji.json` and `seiji user -c /path/seiji.json add alice` are the same. The default is `/usr/local/etc/seiji/seiji.json`, or `$SEIJI_CONFIG` when it is set. `sudo` drops `SEIJI_CONFIG`, so pass `-c` with `sudo` when the file is somewhere else.
 - The root helpers (`exec-as`, `exec-drop`, `kill-as`) take no `--config` and never read the config. The client commands (`login`, `logout`, `token print`, `update`, `forward`) and `seiji release` do not read it either. `seiji updater` reads only its own [`updater.json`](configuration.md#the-updater-config); its `--config` names that file and has no `-c` and no `SEIJI_CONFIG`.
-- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove|update` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
+- `--remote` makes `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove|update|backup` call the server's admin API instead of opening the store; they then read no config. See [Remote mode](#remote-mode).
 - User names have 1 to 32 characters of `[a-z0-9-]`. Other names fail with `user names must be 1-32 chars of [a-z0-9-]`.
 - `seiji --help` and `seiji <command> --help` print the usage. `seiji --version` prints `seiji <version> (<commit>)`: the first 10 characters of the git commit the binary is built from. Outside a git checkout the build takes the commit from the `SEIJI_COMMIT` environment variable (the [container image](install.md#container-image) build sets it); without it, `seiji --version` prints `seiji <version>`.
 
@@ -45,7 +45,7 @@
 | `seiji cluster init`, `seiji node join`, `seiji node leave` | root: `sudo seiji …`; not in sudoers | They write the node's files, install and remove the services and create tenant accounts. What needs the store runs as the daemon account, in a `seiji` child process. See [security.md](security.md#the-root-commands-of-a-node). |
 | `seiji updater` | root, started by launchd (`dev.seiji.updater`) or systemd (`seiji-updater.timer`); not in sudoers | It replaces `/usr/local/bin/seiji`, which only root may write. See [`seiji updater`](#seiji-updater). |
 | `seiji exec-as`, `seiji exec-drop`, `seiji kill-as` | root, reached only by the daemon through sudo | Internal. See [Root helpers](#root-helpers-internal). |
-| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
+| `seiji login`, `seiji logout`, `seiji token print`, `seiji update`, `seiji forward`, and `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove`, `update` and `backup` with `--remote` | yourself, on a developer's Mac, not on the server | Client commands. They use your login keychain and your `~/Library/Application Support/seiji/`. On Linux there is no keychain: `seiji login` refuses, and the other commands need `SEIJI_URL` and `SEIJI_TOKEN`. |
 | `seiji --help`, `seiji --version` | any account | They read nothing. |
 | `seiji release …` | any account | It reads only the files you name. |
 
@@ -329,6 +329,69 @@ The turn shows as `next: <node>`, `<node> drains`, `<node> restarts`, `<node> is
 
 A rollout in another state fails with `the rollout of <version> is <state>; <command> takes a rollout that is <states>`; an unknown version with `no rollout of "<version>"; see seiji cluster update status`. `pause` and `abort` record who asked (`paused by <admin>`, `local` on the store's host).
 
+### `seiji cluster backup`
+
+```sh
+seiji cluster backup now [-c PATH | --remote]
+seiji cluster backup list [-c PATH | --remote]
+```
+
+Backups of the store go into the bucket of [`storage`](configuration.md#storage). Every node with `storage` and [`backup.enabled`](configuration.md#backup) runs the hourly backup, and one node per hour takes it ([architecture.md](architecture.md#backups-of-the-store)). These commands need no running node on the store's host.
+
+`now` takes a backup at once, whatever the hour. On the store's host, with the config's `storage` section and the daemon account's AWS credentials, it returns once the backup is uploaded, and prints the key, the size and the SHA-256, and how many backups older than `backup.keepDays` it deleted. A config without `storage` fails with ``this node has no storage section: backups go into the bucket of `storage` ``.
+
+```text
+backed up the store to seiji/backups/2026/12/15/093012-mac-a-0f3a9c1e.sqlite.gz: 48211 bytes, sha256 3b7e…
+```
+
+With `--remote`, the node that answers claims the backup and returns its key at once; it writes and uploads it on its own task, so no client timeout and no dropped connection stops it midway. `list` shows when it is `done`, or why it `failed`.
+
+```text
+node mac-a is backing up the store to seiji/backups/2026/12/15/093012-mac-a-0f3a9c1e.sqlite.gz; `seiji cluster backup list --remote` shows when it is done
+```
+
+The key of a backup on request ends in the first characters of its claim, so two in the same second on one node do not share a key.
+
+`list` prints every backup the store knows, the newest first: when it was claimed, the node, its state, its size and SHA-256, and its key; a failed one has its error on the next line. The states are `done`, `failed`, `taking` (claimed in the last 30 minutes) and `unfinished` (its node stopped midway; in a store restored from a backup, that backup's own claim shows so too).
+
+```text
+taken                 node             state           bytes  sha256                                                            key
+2026-12-15 09:00 UTC  mac-a            done            48211  3b7e…                                                             seiji/backups/2026/12/15/09-mac-a.sqlite.gz
+2026-12-15 08:00 UTC  control-1        failed              -  -                                                                 seiji/backups/2026/12/15/08-control-1.sqlite.gz
+  storage answered 403 Forbidden (AccessDenied) to writing seiji/backups/2026/12/15/08-control-1.sqlite.gz
+kept 30 days (backup.keepDays)
+```
+
+### `seiji cluster restore`
+
+```sh
+sudo -u seiji seiji cluster restore [-c PATH] <backup> --into <url | path> [--sha256 <hex>]
+```
+
+Loads a backup into an empty store: the way back after the store is lost ([install.md](install.md#restore-the-store-from-a-backup) has the runbook). Run it as the daemon account, with every node stopped.
+
+- `<backup>` is a file on this host when there is one (a backup copied out of the bucket), else a key in the bucket of the config's `storage`, as `seiji cluster backup list` shows it.
+- `--into` is the empty store: an rqlite URL (`http://` or `https://`, reached with the TLS files of the config's `store` section), or the path of a new SQLite file. It refuses an rqlite that holds any table or index (`rqlite at <url> is not empty: it holds <n> tables and indexes; restore only into an empty rqlite`), an `rqlited` without `-fk`, and a path that exists, or that has a `-wal`, `-shm` or `-journal` file beside it, which SQLite would replay into the restored file (`<file> exists; restore only into a new SQLite file, with no -wal, -shm or -journal file beside it`).
+- The backup's SHA-256 must be `--sha256`, else the one in `<backup>.sha256` beside it (the node writes it next to every backup). Without either it fails with `no checksum for <backup>: give --sha256, or keep <backup>.sha256 beside it`; a file that does not match with `<backup> does not match its checksum: its SHA-256 is <hex>, the checksum says <hex>`. The checksum finds a damaged file, not a forged one: whoever can write the bucket can write both.
+- It refuses a file that is not a whole Seiji database, and one with a newer schema than this `seiji` knows. A new SQLite file takes only a single host's backup: a cluster's backup names nodes other than `local`, whose leases a single host would never end, and is refused (`the backup is a cluster's (nodes <ids>): restore it into an empty rqlite; …`). Then it loads the file (`/db/load`, streamed from the file for up to 10 minutes, or a new SQLite file), and applies the migrations it lacks.
+
+The download and the decompressed database go into a new directory in `$TMPDIR`, deleted after.
+
+Every row is as the backup has it. It prints what it restored and what is left to do:
+
+```text
+restored seiji/backups/2026/12/15/09-mac-a.sqlite.gz (sha256 3b7e…) into rqlite at https://127.0.0.1:4001
+schema version 10, 12 users, 3 leases active at the backup
+nodes: control-1 (active), mac-a (active), linux-a (draining)
+
+The store is as it was when the backup was taken; everything written later is gone. Next:
+1. Point the store section of every node at this store, then start the nodes.
+2. The 3 leases active at the backup end at their node's first start (server_restart), …
+…
+```
+
+`--remote` does not take it.
+
 ### `seiji cluster store-cert`
 
 ```sh
@@ -377,7 +440,7 @@ It refuses a `seiji.json` that has a `cluster` section, and an existing `cluster
 ### `seiji cluster run-control`
 
 ```sh
-seiji cluster run-control [-c PATH] [--node-id <id>] [--advertise <host:port>]… [--ca-dir <dir>] [--base-config <file>] [--admin <name>] [--rqlited <path>]
+seiji cluster run-control [-c PATH] [--node-id <id>] [--advertise <host:port>]… [--ca-dir <dir>] [--base-config <file>] [--admin <name>] [--rqlited <path>] [--restore <key | file> [--sha256 <hex>]]
 ```
 
 The control node in a container: the command of the image in [`compose.yaml`](../compose.yaml) and [`deploy/k8s/`](../deploy/k8s/) ([install.md](install.md#the-control-node-in-a-container)). It runs as the image's user, not root, and installs no service: it starts `rqlited` and `seiji serve` as its own children. On `SIGTERM` or `SIGINT` it stops the daemon first (it releases its leases through the store, up to 120 s), then `rqlited` (20 s). When either child ends, it stops the other and exits 1, for the runtime to start the container again.
@@ -391,6 +454,8 @@ The control node in a container: the command of the image in [`compose.yaml`](..
 | `--base-config` | `SEIJI_BASE_CONFIG` | none | The `seiji.json` the first start begins with (seats, quotas, `publicUrl`), without `cluster`, `store`, `ios` or `android`. Without it, the config of [`cluster init`](#seiji-cluster-init) for a new control node, listening on `0.0.0.0:4780`. Read only at the first start. |
 | `--admin` | | `admin` | The first admin user. |
 | `--rqlited` | | `/usr/local/bin/rqlited` | The `rqlited` binary. |
+| `--restore` | `SEIJI_RESTORE` | none | A backup to load into a new rqlite on a later start whose `<dataDir>/rqlite` is empty or missing: a key in the bucket of the config's `storage`, or a file on the volume. Set it for one start, then remove it. |
+| `--sha256` | `SEIJI_RESTORE_SHA256` | the `.sha256` beside the backup | The backup's SHA-256, with `--restore`. |
 
 The first start (no config, or one without a `cluster` section) runs the steps of [`seiji cluster init --role control`](#seiji-cluster-init) with these differences: the CA comes from `--ca-dir` instead of a new one; the enrollment CA and both keys are read where they are and never copied to the volume (`cluster.enrollment.caCertFile`, `caKeyFile` and `storeCaKeyFile` name them, so a replaced enrollment CA in the secret takes effect at the next signing), while the root and the store CA's certificates are copied into `cluster/`; there is no service and no account; the first admin's token is not shown, since a container's log is kept. Get one in the container, where only your terminal sees it:
 
@@ -400,7 +465,9 @@ kubectl exec seiji-control-0 -- seiji user rotate-token admin
 
 A first start that stopped before it wrote the config's `cluster` section is started over: the next start deletes the `cluster/` and `<dataDir>/rqlite` it left (they hold nothing yet), but only directories of the container's own user, never through a symlink. A base config's `dataDir` must be under the volume (the directory of the config's directory, `/data`).
 
-A later start (a config with `cluster`) runs the node as its config says: `rqlited` with the same node id, addresses and data, then `seiji serve`. It refuses a `--node-id` or `--advertise` other than the config's: a volume keeps one Raft identity. It also refuses a `<dataDir>/rqlite` without Raft state (`raft.db`), where `rqlited` would start a new, empty cluster under the old node id: restore the data from a backup, or give a new cluster an empty volume.
+A later start (a config with `cluster`) runs the node as its config says: `rqlited` with the same node id, addresses and data, then `seiji serve`. It refuses a `--node-id` or `--advertise` other than the config's: a volume keeps one Raft identity. It also refuses a `<dataDir>/rqlite` without Raft state (`raft.db`), where `rqlited` would start a new, empty cluster under the old node id: restore a backup there with `--restore`, or give a new cluster an empty volume.
+
+With `--restore`, a later start whose `<dataDir>/rqlite` is empty or missing starts `rqlited` alone as a new single voter with the config's node id and addresses, loads the backup into it as [`seiji cluster restore`](#seiji-cluster-restore) does (into an empty rqlite only, the checksum checked), then starts `seiji serve`. A key is read with the config's `storage` section and the container's AWS credentials. The download and the decompressed database go into `<dataDir>/run/`, on the volume. When the restore fails, it stops `rqlited` and deletes `<dataDir>/rqlite` again, so the next start tries again from nothing. It refuses `--restore` on a node that has Raft state (`node <id>: <dir> has Raft state (raft.db): --restore (SEIJI_RESTORE) loads a backup only into a node whose rqlite is empty. …`), on a `<dataDir>/rqlite` that holds other files, and on a first start (`--restore (SEIJI_RESTORE) needs a volume whose config has a cluster section: …`). So remove it once the line `restored <backup> (sha256 <hex>): …` is in the log. [install.md](install.md#a-first-node-in-a-container-or-in-kubernetes) has the steps.
 
 ## Remote mode
 
@@ -410,16 +477,16 @@ seiji user add carol --monthly-minutes 600 --remote
 seiji cluster drain mac-b --remote
 ```
 
-With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
+With `--remote`, `seiji user …`, `seiji usage` and `seiji cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove`, `update` and `backup` act on the server you signed in to with [`seiji login`](#seiji-login), through its [admin API](mcp.md#the-admin-api-of-the-cli), instead of on the store of a config. The flag goes before or after the subcommand. The token comes from the keychain, as for `seiji token print`; `SEIJI_URL` and `SEIJI_TOKEN`, when both are set, take its place. The token's user must be in the server's `adminUsers`.
 
-The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji user add` and `seiji user rotate-token` print the new token once, and `seiji cluster token create` the new join token; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
+The commands take the same arguments and print the same lines as on the store's host: the server runs the same code. `seiji cluster backup now` is the exception: it returns once the node has claimed the backup, and the node takes it on its own task. `seiji user add` and `seiji user rotate-token` print the new token once, and `seiji cluster token create` the new join token; no other command prints a token. A refusal prints the server's message, such as `no user "carol"`, and exits 1. Other errors:
 
 | Message | Cause |
 |---|---|
 | ``You are not signed in. Run `seiji login --url <server>`.`` | No credential: run `seiji login` |
 | ``the server refused the token; run `seiji login --url <server>` `` | The token is wrong, or its user is disabled or removed |
 | `admin access required` | The token's user is not in `adminUsers` |
-| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove` and `update`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import` and `seiji cluster ca init` have no remote mode |
+| ``--remote takes `cluster nodes`, `drain`, `undrain`, `models`, `token`, `approve`, `remove`, `update` and `backup`; the others run only on the host`` | `seiji cluster status`, `seiji cluster import`, `seiji cluster restore`, `seiji cluster store-cert` and `seiji cluster ca init` have no remote mode |
 
 `seiji user remove --remote` deletes the user's builds and runs in the server's `dataDir`.
 

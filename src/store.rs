@@ -2,7 +2,7 @@
 //! in a SQLite file or in rqlite. Both backends run the same statements.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,39 @@ pub struct RevokedCert {
     pub serial: String,
     pub node_id: String,
     pub revoked_at: i64,
+}
+
+/// A row of `backups`: one backup of the store in the bucket, or the claim of one.
+#[derive(Debug, Clone)]
+pub struct BackupRow {
+    /// `hourly-<unix hour>` for the hourly backup, a UUID for `seiji cluster backup now`.
+    pub id: String,
+    /// The node that took it, or takes it.
+    pub node_id: String,
+    pub object_key: String,
+    pub claimed_at: i64,
+    /// Bytes of the compressed file, once uploaded.
+    pub size: Option<i64>,
+    /// SHA-256 of the compressed file, once uploaded.
+    pub sha256: Option<String>,
+    pub done_at: Option<i64>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+const BACKUP_COLS: &str = "id, node_id, object_key, claimed_at, size, sha256, done_at, error";
+
+fn backup_row(r: &Row) -> Result<BackupRow> {
+    Ok(BackupRow {
+        id: text_at(r, 0)?,
+        node_id: text_at(r, 1)?,
+        object_key: text_at(r, 2)?,
+        claimed_at: i64_at(r, 3)?,
+        size: opt_i64_at(r, 4)?,
+        sha256: opt_text_at(r, 5)?,
+        done_at: opt_i64_at(r, 6)?,
+        error: opt_text_at(r, 7)?,
+    })
 }
 
 /// The start of every join token: `sjn_<id>_<secret>`.
@@ -370,9 +403,11 @@ fn assertion(name: &str, cond: &str, params: Vec<Value>) -> Vec<Stmt> {
     ]
 }
 
-/// The SQLite backend: one connection behind a mutex, used only on blocking threads.
+/// The SQLite backend: one connection behind a mutex, used only on blocking threads, and the
+/// database file's path, for a backup on a connection of its own.
 struct Sqlite {
     conn: Arc<Mutex<Connection>>,
+    path: PathBuf,
 }
 
 impl rusqlite::ToSql for Value {
@@ -499,6 +534,12 @@ enum Retry {
 
 /// Long enough for a Raft election.
 const RQLITE_RETRY_FOR: Duration = Duration::from_secs(5);
+
+/// The longest an rqlite backup may take to download.
+const BACKUP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The longest `/db/load` may take: the upload of the whole file, then rqlite loading it.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How current a read must be: rqlite's read consistency level.
 #[derive(Clone, Copy)]
@@ -740,9 +781,17 @@ impl Rqlite {
         Ok(out)
     }
 
-    /// Replaces rqlite's whole database with the SQLite database file `image` (`/db/load`).
-    async fn load(&self, image: Vec<u8>) -> Result<()> {
-        for mut result in self.post("/db/load", "application/octet-stream", image, Retry::Write).await? {
+    /// Replaces rqlite's whole database with the SQLite database file `image` (`/db/load`),
+    /// streamed from the file, for up to [`LOAD_TIMEOUT`].
+    async fn load(&self, image: &Path) -> Result<()> {
+        let body = |req: reqwest::RequestBuilder| -> Result<reqwest::RequestBuilder> {
+            let file = std::fs::File::open(image).with_context(|| format!("opening {}", image.display()))?;
+            let len = file.metadata().with_context(|| format!("reading {}", image.display()))?.len();
+            let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+            Ok(req.header(reqwest::header::CONTENT_LENGTH, len).body(reqwest::Body::wrap_stream(stream)))
+        };
+        let results = self.send("/db/load", "application/octet-stream", body, Retry::Write, Some(LOAD_TIMEOUT)).await?;
+        for mut result in results {
             result.check()?;
         }
         Ok(())
@@ -759,13 +808,29 @@ impl Rqlite {
         retry: Retry,
     ) -> Result<Vec<RqliteResult>> {
         let body = bytes::Bytes::from(body);
+        self.send(path, content_type, |req| Ok(req.body(body.clone())), retry, None).await
+    }
+
+    /// Like [`Rqlite::post`], with the body that `body` puts on each attempt, and `timeout`
+    /// instead of the client's.
+    async fn send(
+        &self,
+        path: &str,
+        content_type: &'static str,
+        body: impl Fn(reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder>,
+        retry: Retry,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<RqliteResult>> {
         let url = format!("{}{path}", self.url);
         let deadline = Instant::now() + RQLITE_RETRY_FOR;
         let mut pause = Duration::from_millis(50);
         let mut in_doubt = false;
         loop {
-            let sent =
-                self.http().post(&url).header(reqwest::header::CONTENT_TYPE, content_type).body(body.clone()).send();
+            let mut req = body(self.http().post(&url).header(reqwest::header::CONTENT_TYPE, content_type))?;
+            if let Some(timeout) = timeout {
+                req = req.timeout(timeout);
+            }
+            let sent = req.send();
             let reaching = |e: reqwest::Error| format!("reaching rqlite at {}: {:#}", self.url, anyhow!(e));
             let attempt = match sent.await {
                 Ok(res) => {
@@ -821,6 +886,29 @@ impl Rqlite {
         let answer = answer.with_context(|| format!("asking rqlite at {} for its nodes", self.url))?;
         let body = answer.bytes().await.context("reading rqlite's nodes")?;
         Ok(serde_json::from_slice::<Nodes>(&body).context("reading rqlite's nodes")?.nodes)
+    }
+
+    /// Writes this node's copy of the database (`noleader`), gzip-compressed, to the new file
+    /// `dest`, as rqlite streams it, for up to [`BACKUP_TIMEOUT`].
+    async fn backup(&self, dest: &Path) -> Result<()> {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let url = format!("{}/db/backup?compress&noleader", self.url);
+        let sent = self.http().get(&url).timeout(BACKUP_TIMEOUT).send().await;
+        let res = sent.with_context(|| format!("asking rqlite at {} for a backup", self.url))?;
+        let status = res.status();
+        if !status.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            bail!("rqlite at {} refused the backup: {status}: {}", self.url, text.trim());
+        }
+        let mut file = tokio::fs::File::create(dest).await.with_context(|| format!("creating {}", dest.display()))?;
+        let mut body = res.bytes_stream();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.with_context(|| format!("reading the backup from rqlite at {}", self.url))?;
+            file.write_all(&chunk).await?;
+        }
+        file.sync_all().await?;
+        Ok(())
     }
 }
 
@@ -888,8 +976,9 @@ async fn require_foreign_keys(db: &Rqlite) -> Result<()> {
     Ok(())
 }
 
-/// A consistent copy of the SQLite database `file`, with what its WAL holds, as one file.
-fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
+/// A consistent copy of the SQLite database `file`, with what its WAL holds, as the new file
+/// `copy`.
+fn sqlite_image(file: &Path, copy: &Path) -> Result<()> {
     let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("opening {}", file.display()))?;
     let seiji: bool = conn
@@ -900,13 +989,9 @@ fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
     if !seiji {
         bail!("{} is not a Seiji database: it has no users table", file.display());
     }
-    let copy = std::env::temp_dir().join(format!("seiji-import-{}.db", uuid::Uuid::new_v4().simple()));
-    let image = conn
-        .execute("VACUUM INTO ?1", [copy.to_str().context("the temporary directory is not UTF-8")?])
-        .with_context(|| format!("copying {}", file.display()))
-        .and_then(|_| std::fs::read(&copy).with_context(|| format!("reading {}", copy.display())));
-    let _ = std::fs::remove_file(&copy);
-    image
+    conn.execute("VACUUM INTO ?1", [copy.to_str().context("the temporary directory is not UTF-8")?])
+        .with_context(|| format!("copying {}", file.display()))?;
+    Ok(())
 }
 
 /// `seiji cluster import`: loads the SQLite database `file` into the empty rqlite that `cfg`
@@ -916,19 +1001,16 @@ fn sqlite_image(file: &Path) -> Result<Vec<u8>> {
 /// node `node_id` (`cluster.nodeId`), whose disk holds their files, so its retention finds them
 /// and its recovery ends what was active.
 pub async fn import_sqlite(file: &Path, cfg: &config::Store, node_id: &str) -> Result<Store> {
-    let image = sqlite_image(file)?;
-    let db = Rqlite::connect(cfg)?;
-    require_foreign_keys(&db).await?;
-    let rows = db.query(Stmt::new("SELECT COUNT(*) FROM sqlite_master", vec![]), Level::Weak).await?;
-    let objects = first(rows, |r| i64_at(r, 0))?.unwrap_or(0);
-    if objects > 0 {
-        bail!(
-            "rqlite at {} is not empty: it holds {objects} tables and indexes; import only into an empty rqlite",
-            db.url
-        );
-    }
-    db.load(image).await.with_context(|| format!("loading {} into rqlite at {}", file.display(), db.url))?;
-    let store = Store { db: Backend::Rqlite(db) };
+    let copy = std::env::temp_dir().join(format!("seiji-import-{}.db", uuid::Uuid::new_v4().simple()));
+    let loaded = async {
+        sqlite_image(file, &copy)?;
+        let db = empty_rqlite(cfg, "import").await?;
+        db.load(&copy).await.with_context(|| format!("loading {} into rqlite at {}", file.display(), db.url))?;
+        anyhow::Ok(db)
+    };
+    let loaded = loaded.await;
+    let _ = std::fs::remove_file(&copy);
+    let store = Store { db: Backend::Rqlite(loaded?) };
     store.migrate().await?;
     if node_id != config::LOCAL_NODE {
         store
@@ -937,6 +1019,137 @@ pub async fn import_sqlite(file: &Path, cfg: &config::Store, node_id: &str) -> R
             .with_context(|| format!("giving the imported rows to node {node_id}"))?;
     }
     Ok(store)
+}
+
+/// The rqlite that `cfg` names, with foreign keys on; refused when it holds any table or index.
+/// `verb` is what the caller does with it.
+async fn empty_rqlite(cfg: &config::Store, verb: &str) -> Result<Rqlite> {
+    let db = Rqlite::connect(cfg)?;
+    require_foreign_keys(&db).await?;
+    let rows = db.query(Stmt::new("SELECT COUNT(*) FROM sqlite_master", vec![]), Level::Weak).await?;
+    let objects = first(rows, |r| i64_at(r, 0))?.unwrap_or(0);
+    if objects > 0 {
+        bail!(
+            "rqlite at {} is not empty: it holds {objects} tables and indexes; {verb} only into an empty rqlite",
+            db.url
+        );
+    }
+    Ok(db)
+}
+
+/// Fails unless the rqlite that `cfg` names is empty and runs with foreign keys: the check
+/// [`restore_rqlite`] makes again right before it loads.
+pub async fn require_empty_rqlite(cfg: &config::Store) -> Result<()> {
+    empty_rqlite(cfg, "restore").await.map(drop)
+}
+
+/// Fails unless the SQLite file `image` is a whole Seiji database whose schema this build knows.
+fn check_backup_image(image: &Path) -> Result<()> {
+    let conn = Connection::open_with_flags(image, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", image.display()))?;
+    let has = |table: &str| -> rusqlite::Result<bool> {
+        conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |r| {
+            r.get(0)
+        })
+    };
+    let read = || format!("reading {}", image.display());
+    if !has("users").with_context(read)? || !has("meta").with_context(read)? {
+        bail!("{} is not a Seiji database: it has no users or meta table", image.display());
+    }
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0)).with_context(read)?;
+    if check != "ok" {
+        bail!("{} is damaged: {check}", image.display());
+    }
+    let version: i64 =
+        conn.query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0)).with_context(read)?;
+    if version > SCHEMA_VERSION {
+        bail!(
+            "{} has schema version {version}, newer than this seiji's {SCHEMA_VERSION}: restore it with the seiji that took it",
+            image.display()
+        );
+    }
+    Ok(())
+}
+
+/// The nodes other than the single host's that the backup `image` names: in `nodes`, or as the
+/// node of a lease or a build. A cluster's backup names its nodes.
+fn cluster_nodes(image: &Path) -> Result<Vec<String>> {
+    let read = || format!("reading {}", image.display());
+    let conn = Connection::open_with_flags(image, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(read)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id FROM nodes WHERE id != ?1 UNION SELECT node_id FROM leases WHERE node_id != ?1
+             UNION SELECT node_id FROM apps WHERE node_id != ?1 ORDER BY 1",
+        )
+        .with_context(read)?;
+    let nodes = stmt.query_map([config::LOCAL_NODE], |r| r.get(0)).and_then(|rows| rows.collect());
+    nodes.with_context(read)
+}
+
+/// Fails when the SQLite file `path` is there, or a `-wal`, `-shm` or `-journal` file beside
+/// it: SQLite would replay an old WAL or journal into a restored file.
+pub fn require_new_sqlite(path: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let file = PathBuf::from(name);
+        if file.symlink_metadata().is_ok() {
+            bail!(
+                "{} exists; restore only into a new SQLite file, with no -wal, -shm or -journal file beside it",
+                file.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `seiji cluster restore` into rqlite: loads the SQLite database `image` (an uncompressed
+/// backup) into the empty rqlite that `cfg` names, then brings its schema up to date. Every row
+/// stays as the backup has it.
+pub async fn restore_rqlite(image: &Path, cfg: &config::Store) -> Result<Store> {
+    check_backup_image(image)?;
+    let db = empty_rqlite(cfg, "restore").await?;
+    db.load(image).await.with_context(|| format!("loading the backup into rqlite at {}", db.url))?;
+    let store = Store { db: Backend::Rqlite(db) };
+    store.migrate().await?;
+    Ok(store)
+}
+
+/// `seiji cluster restore` into SQLite: the database `image` (an uncompressed backup) becomes the
+/// new file `path`, with its schema brought up to date. `path` and the `-wal`, `-shm` and
+/// `-journal` files beside it must not exist. Only a single host's backup goes into SQLite: a
+/// single host never ends the leases of a cluster's nodes, so they would stay active.
+pub async fn restore_sqlite(image: &Path, path: &Path) -> Result<Store> {
+    check_backup_image(image)?;
+    let nodes = cluster_nodes(image)?;
+    if !nodes.is_empty() {
+        bail!(
+            "the backup is a cluster's (nodes {}): restore it into an empty rqlite; a new SQLite file takes only a single host's backup, since a single host would never end the leases of those nodes",
+            nodes.join(", ")
+        );
+    }
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // A copy beside `path`, then a hard link, which never replaces a file that is there.
+    let copy = dir.join(format!(".seiji-restore-{}.db", uuid::Uuid::new_v4().simple()));
+    let linked = std::fs::copy(image, &copy)
+        .with_context(|| format!("writing {}", copy.display()))
+        .and_then(|_| require_new_sqlite(path))
+        .and_then(|_| std::fs::hard_link(&copy, path).with_context(|| format!("creating {}", path.display())));
+    let _ = std::fs::remove_file(&copy);
+    linked?;
+    Store::open_sqlite(path).await
+}
+
+/// Compresses the file `src` into the new gzip file `dest`.
+fn gzip(src: &Path, dest: &Path) -> Result<()> {
+    let mut input = std::fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
+    let out = std::fs::File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut gz = flate2::write::GzEncoder::new(std::io::BufWriter::new(out), flate2::Compression::default());
+    std::io::copy(&mut input, &mut gz).with_context(|| format!("compressing {}", src.display()))?;
+    let out = gz.finish()?.into_inner().map_err(|e| e.into_error())?;
+    out.sync_all()?;
+    Ok(())
 }
 
 /// The tables of the first release. Later changes are [`MIGRATIONS`].
@@ -1082,6 +1295,17 @@ const MIGRATIONS: &[&[&str]] = &[
 )"],
     // The place of builds and run files in the bucket (`storage`).
     &["ALTER TABLE apps ADD COLUMN object_key TEXT", "ALTER TABLE runs ADD COLUMN object_key TEXT"],
+    // Backups of the store in the bucket: who takes each one, and what it uploaded.
+    &["CREATE TABLE backups (
+  id TEXT PRIMARY KEY,
+  node_id TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  claimed_at INTEGER NOT NULL,
+  size INTEGER,
+  sha256 TEXT,
+  done_at INTEGER,
+  error TEXT
+)"],
 ];
 
 /// The schema version this build migrates a database to: the number of [`MIGRATIONS`].
@@ -1301,7 +1525,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let store = Self { db: Backend::Sqlite(Sqlite { conn: Arc::new(Mutex::new(conn)) }) };
+        let store = Self { db: Backend::Sqlite(Sqlite { conn: Arc::new(Mutex::new(conn)), path: path.to_owned() }) };
         store.migrate().await?;
         Ok(store)
     }
@@ -2804,6 +3028,102 @@ impl Store {
         );
         Ok(out.await?.rows_affected > 0)
     }
+
+    // ---- backups ----
+
+    /// Writes the whole store, gzip-compressed, to the new file `dest`, as one consistent SQLite
+    /// database: rqlite's backup of this node's copy, or SQLite's `VACUUM INTO` a file beside
+    /// `dest`, then compressed. On SQLite the copy runs on a read-only connection of its own, so
+    /// the store's connection stays free for the reaper and admission (WAL lets them write
+    /// meanwhile).
+    pub async fn write_backup(&self, dest: &Path) -> Result<()> {
+        match &self.db {
+            Backend::Rqlite(db) => db.backup(dest).await,
+            Backend::Sqlite(db) => {
+                let copy = dest.with_extension("copy");
+                let into = copy.to_str().context("the backup's directory is not UTF-8")?.to_owned();
+                let file = db.path.clone();
+                let vacuum = move || -> Result<()> {
+                    let conn = Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .with_context(|| format!("opening {}", file.display()))?;
+                    conn.busy_timeout(Duration::from_secs(5))?;
+                    conn.execute("VACUUM INTO ?1", [into]).with_context(|| format!("copying {}", file.display()))?;
+                    Ok(())
+                };
+                tokio::task::spawn_blocking(vacuum).await.context("copying the store failed")??;
+                let (src, out) = (copy.clone(), dest.to_owned());
+                let packed = tokio::task::spawn_blocking(move || gzip(&src, &out)).await.context("compressing failed");
+                let _ = std::fs::remove_file(&copy);
+                packed?
+            }
+        }
+    }
+
+    /// Claims backup `id` for node `node_id` at `at`, to upload it as `key`: a new id, or one
+    /// whose claim is older than `takeover` seconds and neither done nor failed, because its node
+    /// stopped midway. Returns whether this node has it; sent again, a claim that applied returns
+    /// true again.
+    pub async fn claim_backup(&self, id: &str, node_id: &str, key: &str, at: i64, takeover: i64) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "INSERT INTO backups (id, node_id, object_key, claimed_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET node_id = excluded.node_id, object_key = excluded.object_key,
+               claimed_at = excluded.claimed_at
+             WHERE (backups.node_id = excluded.node_id AND backups.claimed_at = excluded.claimed_at)
+                OR (backups.done_at IS NULL AND backups.error IS NULL AND backups.claimed_at < excluded.claimed_at - ?5)
+             RETURNING id",
+            vec![id.into(), node_id.into(), key.into(), at.into(), takeover.into()],
+        );
+        Ok(!out.await?.returning.rows.is_empty())
+    }
+
+    /// Records the upload of backup `id`, claimed by `node_id` at `claimed_at`. Returns false when
+    /// the claim is no longer this one: another node took it over.
+    pub async fn finish_backup(
+        &self,
+        id: &str,
+        node_id: &str,
+        claimed_at: i64,
+        size: i64,
+        sha256: &str,
+        at: i64,
+    ) -> Result<bool> {
+        let out = self.execute_idempotent(
+            "UPDATE backups SET size = ?4, sha256 = ?5, done_at = ?6
+             WHERE id = ?1 AND node_id = ?2 AND claimed_at = ?3 AND error IS NULL AND (done_at IS NULL OR done_at = ?6)",
+            vec![id.into(), node_id.into(), claimed_at.into(), size.into(), sha256.into(), at.into()],
+        );
+        Ok(out.await?.rows_affected > 0)
+    }
+
+    /// Records why backup `id`, claimed by `node_id` at `claimed_at`, failed. No node takes a
+    /// failed backup over; the next one is the next hour's.
+    pub async fn fail_backup(&self, id: &str, node_id: &str, claimed_at: i64, error: &str) -> Result<()> {
+        self.execute_idempotent(
+            "UPDATE backups SET error = ?4 WHERE id = ?1 AND node_id = ?2 AND claimed_at = ?3 AND done_at IS NULL",
+            vec![id.into(), node_id.into(), claimed_at.into(), error.into()],
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Every backup, the newest first.
+    pub async fn backups(&self) -> Result<Vec<BackupRow>> {
+        let rows = self.query(format!("SELECT {BACKUP_COLS} FROM backups ORDER BY claimed_at DESC, id"), vec![]);
+        decode(rows.await?, backup_row)
+    }
+
+    /// The backups claimed before `before`, whatever their state.
+    pub async fn backups_before(&self, before: i64) -> Result<Vec<BackupRow>> {
+        let rows = self.query(format!("SELECT {BACKUP_COLS} FROM backups WHERE claimed_at < ?1"), vec![before.into()]);
+        decode(rows.await?, backup_row)
+    }
+
+    /// Deletes the row of backup `id` when it was claimed before `before`.
+    pub async fn delete_backup(&self, id: &str, before: i64) -> Result<()> {
+        self.execute_idempotent("DELETE FROM backups WHERE id = ?1 AND claimed_at < ?2", vec![id.into(), before.into()])
+            .await
+            .map(drop)
+    }
 }
 
 /// A recorded run. Its files live in `<dataDir>/runs/<user id>/<run id>/` on the home node of
@@ -2897,5 +3217,29 @@ mod tests {
             assert_eq!(write(answer(400, "bad request")), Some(Failure::Final));
             assert_eq!(write(answer(401, "remote Execute not authorized")), Some(Failure::Final));
         }
+    }
+
+    /// Before the fix, the backup ran `VACUUM INTO` on the store's only connection, so the
+    /// reaper and admission waited for the whole copy.
+    #[tokio::test]
+    async fn a_sqlite_backup_does_not_hold_the_stores_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_sqlite(&dir.path().join("seiji.db")).await.unwrap();
+        let Backend::Sqlite(db) = &store.db else { unreachable!() };
+        // Another thread holds the store's connection, as a long write would.
+        let (conn, (held, locked), (release, done)) =
+            (db.conn.clone(), std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock().unwrap();
+            held.send(()).unwrap();
+            done.recv().unwrap_or(())
+        });
+        locked.recv().unwrap();
+        let dest = dir.path().join("backup.sqlite.gz");
+        let backup = tokio::time::timeout(Duration::from_secs(10), store.write_backup(&dest)).await;
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        backup.expect("the backup waited for the store's connection").unwrap();
+        assert!(dest.exists());
     }
 }

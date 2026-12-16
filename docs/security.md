@@ -17,6 +17,7 @@ This document describes the trust boundaries of Seiji, the path of each credenti
 - [Simulators share one preferences table](#simulators-share-one-preferences-table)
 - [Uploads and downloads](#uploads-and-downloads)
 - [Builds and run files in storage](#builds-and-run-files-in-storage)
+- [Backups of the store](#backups-of-the-store)
 - [The viewer](#the-viewer)
 - [Tunnels (`seiji forward`)](#tunnels-seiji-forward)
 - [The cluster CA and the node API](#the-cluster-ca-and-the-node-api)
@@ -105,7 +106,7 @@ Tokens:
 
 ## The admin API
 
-The admin API is the `/v1/admin/...` routes ([mcp.md](mcp.md#the-admin-api-of-the-cli)). `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models` call it with `--remote` and the token of `seiji login` ([cli.md](cli.md#remote-mode)). Only a user whose name is in `adminUsers` may call it; `adminUsers` changes only in the config and with a restart, and no route changes it. Over the network, an admin token can:
+The admin API is the `/v1/admin/...` routes ([mcp.md](mcp.md#the-admin-api-of-the-cli)). `seiji user …`, `seiji usage` and `seiji cluster nodes|drain|undrain|models|token|approve|remove|update|backup` call it with `--remote` and the token of `seiji login` ([cli.md](cli.md#remote-mode)). Only a user whose name is in `adminUsers` may call it; `adminUsers` changes only in the config and with a restart, and no route changes it. Over the network, an admin token can:
 
 - add users, up to `seats`, and receive each new token once; rotate any user's token, and receive the new one once;
 - disable, enable and remove any user, the admin included. Removing deletes the user's usage history, builds and runs; it refuses while the user holds devices;
@@ -113,9 +114,10 @@ The admin API is the `/v1/admin/...` routes ([mcp.md](mcp.md#the-admin-api-of-th
 - read every user's usage, quotas and active leases, and watch or drive any user's iOS screen ([The viewer](#the-viewer));
 - drain and undrain nodes, and add, change and remove catalog models;
 - make join tokens and receive each once, list and revoke them, approve pending nodes and remove nodes ([Joining a cluster](#joining-a-cluster)): an admin token can let a new host into the cluster;
+- take a backup of the store and list the backups ([Backups of the store](#backups-of-the-store)), but not download or restore one;
 - change the viewer settings of `PUT /v1/admin/viewer` and read the viewer trace, diagnosis and recordings.
 
-It cannot read a stored token (the store has only their SHA-256s), make a user an admin, change `seats`, capacity or any other config key, create or change tenant accounts (`seiji tenant provision` stays root on the host), reach the root helpers, or run `seiji cluster status` or `import`. A token returned by `add` or `rotate-token` is in that one answer only: the server does not log it, and a later list never carries it. Treat an admin token like the database itself: whoever holds it controls every user and every node's admission. Keep `adminUsers` short, and rotate an admin token that may have leaked.
+It cannot read a stored token (the store has only their SHA-256s), make a user an admin, change `seats`, capacity or any other config key, create or change tenant accounts (`seiji tenant provision` stays root on the host), reach the root helpers, or run `seiji cluster status`, `import` or `restore`. A token returned by `add` or `rotate-token` is in that one answer only: the server does not log it, and a later list never carries it. Treat an admin token like the database itself: whoever holds it controls every user and every node's admission. Keep `adminUsers` short, and rotate an admin token that may have leaked.
 
 ## Root helper invariants
 
@@ -361,13 +363,26 @@ The policy a node's role needs, and nothing more (`<prefix>` is `storage.prefix`
 }
 ```
 
-Keep the bucket's public access blocked and its objects owned by the bucket owner (ACLs off), with server-side encryption on. Add a lifecycle rule that deletes objects older than the longest retention (`appRetentionHours`, `evidence.retentionHours`) plus a margin: it catches objects that no node deleted, such as those of a removed user.
+Keep the bucket's public access blocked and its objects owned by the bucket owner (ACLs off), with server-side encryption on. Add a lifecycle rule that deletes objects under `<prefix>apps/` and `<prefix>runs/` older than the longest retention (`appRetentionHours`, `evidence.retentionHours`) plus a margin: it catches objects that no node deleted, such as those of a removed user. Backups need their own, longer rule ([Backups of the store](#backups-of-the-store)).
 
 Limits:
 
 - **Every node reads every object.** Any node of the cluster can read every user's builds and evidence, as it already reads every row of the store. A node's root account or daemon account holds its credentials.
 - **No per-user isolation in the bucket.** The policy is per node, not per user; the owner check is Seiji's.
 - **A removed user's objects stay** until the lifecycle rule.
+
+## Backups of the store
+
+With `storage`, the nodes put a backup of the whole store into the bucket every hour ([`backup`](configuration.md#backup)): `<prefix>backups/…/<hh>-<node>.sqlite.gz`, the SQLite database compressed with gzip, and its SHA-256 beside it.
+
+| Concern | Control |
+|---|---|
+| What a backup holds | Every row of the store: the users with their token SHA-256s, the whole usage ledger, the runs' index, the nodes, the join tokens' secret SHA-256s, the certificates issued to nodes and the deny list, the rollouts. No plaintext token, no private key (the CA and node keys are files on the hosts, never in the store), no build or evidence file. A token hash cannot log in, but it lets whoever reads it test guesses offline; with 256-bit random tokens that is not practical, so a leaked backup is a leak of the ledger and of who the users are, not of their tokens. Treat a backup like the database: whoever reads one reads every user's usage. |
+| Who reads them | The nodes, with the policy of [Builds and run files in storage](#builds-and-run-files-in-storage); the bucket stays private (public access blocked, ACLs off). No route serves a backup: `GET /v1/admin/backups` lists keys, sizes and SHA-256s only. Give an operator's restore credentials `s3:GetObject` on `<prefix>backups/*` only, and only for a restore. |
+| At rest | Server-side encryption of the bucket (SSE-S3, or SSE-KMS with a key whose policy admits only the nodes' role and the restore role). Seiji does not encrypt the file itself. |
+| Integrity | The SHA-256 beside each backup, and the row in `backups`, let `seiji cluster restore` refuse a damaged file. The checksum is no signature: whoever can write the bucket can replace both. A node checks that a backup decompresses into a whole SQLite database before it uploads it. |
+| Deletion | The node that took a backup deletes those older than `backup.keepDays` (object, checksum, row). A restore brings back the backups' rows of the restored store only; later backups stay until a lifecycle rule on `<prefix>backups/`, longer than `backup.keepDays`, deletes them. To keep backups that a compromised node cannot delete, turn on S3 Versioning with a noncurrent-version expiry, or Object Lock, on the bucket. |
+| Restore | `seiji cluster restore` runs only on a host, as the daemon account, never through the admin API; `seiji cluster run-control --restore` runs it in the control node's container, from the container's environment or arguments, which only who can change the workload sets. It loads only into an empty store, so it never overwrites one. The restored store has the backup's state: a token rotated after the backup works again, a node removed after it is off the deny list, and a join token used after it can be used again ([install.md](install.md#restore-the-store-from-a-backup) says what to do about each). |
 
 ## The viewer
 
@@ -715,6 +730,7 @@ Tests: `tests/updater.rs` runs the updater against a release server in the test,
 - **Tunnels use the shared loopback.** Any local process can connect to an open tunnel's port on the host while it is open, and so reach the developer's dev server. See [Tunnels (`seiji forward`)](#tunnels-seiji-forward).
 - **No audit log.** The `leases` table records who held which device and when, and the `runs` table records each run until retention. The log at `/usr/local/var/log/seiji.log` (from the launchd plist) records lease, release and run events.
 - **Storage is readable by every node.** See [Builds and run files in storage](#builds-and-run-files-in-storage).
+- **A backup holds the whole ledger and the token hashes.** Whoever reads the bucket's `backups/` reads every user's usage. A restore brings back the backup's tokens, deny list and join tokens. See [Backups of the store](#backups-of-the-store).
 - **Revocation takes a handshake.** A revoked node certificate is refused at its next TLS handshake, within 5 s of the deny list reaching a node; a node API connection that is already open stays open until it closes, but its lease requests are refused from then on. A node certificate is valid 30 days.
 - **A join token is pasted on the new host.** `seiji node join --token -` reads it from stdin; it is never on a command line. Whoever can read that terminal can see it; it is short-lived and single-use by default.
 - **The root commands of a node are verified on Linux only.** CI runs `cluster init` and `node join` with systemd on a Linux runner; launchd, the root-owned files on macOS and `node leave` on a real host are not verified. Run them on a test Mac, then `sudo -u seiji seiji doctor --cluster`, before production ([The root commands of a node](#the-root-commands-of-a-node)).
@@ -764,7 +780,7 @@ Tests: `tests/updater.rs` runs the updater against a release server in the test,
 13. Leave out Android, or set `capacity.android` to `0`, if users must not reach each other's emulators.
 14. Set `forward.enabled` to `false` if tenants must not share the host's loopback: an open tunnel's port is open to every local account ([Tunnels](#tunnels-seiji-forward)).
 15. When a token leaks, run `seiji user rotate-token`. To stop a user at once, run `seiji user disable`.
-16. Back up `<dataDir>/seiji.db`. It holds the users, the token hashes, the usage ledger and the run index. The evidence itself is in `<dataDir>/runs`.
+16. Back up the store. With `storage`, the nodes do it every hour ([`backup`](configuration.md#backup)); keep the bucket private and encrypted, and give `<prefix>backups/` a lifecycle rule longer than `backup.keepDays`. Without it, back up `<dataDir>/seiji.db`. It holds the users, the token hashes, the usage ledger and the run index. The evidence itself is in `<dataDir>/runs` or the bucket.
 17. Set up release signing before the first signed release, and keep the secret key only in the `release` environment and an offline copy ([Release signing](#release-signing)).
 18. If you turn on the root updater, keep `/usr/local/etc/seiji/updater.json`, its directory, `/usr/local/libexec/seiji` and `/usr/local/bin` owned by root and writable only by root ([install.md](install.md#automatic-updates-with-the-root-updater)).
 

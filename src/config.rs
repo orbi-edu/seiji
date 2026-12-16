@@ -719,6 +719,22 @@ impl Storage {
     }
 }
 
+/// The hourly backup of the store into the bucket of `storage` ([`crate::backup`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct Backup {
+    /// Takes the hourly backup when the config has `storage`; false: no node of this config does.
+    pub enabled: bool,
+    /// Backups are deleted this many days after they were taken.
+    pub keep_days: i64,
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Self { enabled: true, keep_days: 30 }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -728,8 +744,11 @@ pub struct Config {
     pub data_dir: PathBuf,
     #[serde(default)]
     pub store: Store,
-    /// The S3 bucket of builds and run files; absent: they stay in `dataDir`.
+    /// The S3 bucket of builds, run files and backups; absent: builds and run files stay in
+    /// `dataDir`, and no backup is taken.
     pub storage: Option<Storage>,
+    #[serde(default)]
+    pub backup: Backup,
     /// Maximum number of Seiji users (seats).
     pub seats: i64,
     /// Price of one device-hour, used to estimate spend.
@@ -900,6 +919,9 @@ impl Config {
                     "with storage, maxUploadBytes and evidence.maxRunBytes must be at most {MAX_OBJECT_BYTES} (5 GiB)"
                 );
             }
+        }
+        if !(1..=3650).contains(&config.backup.keep_days) {
+            bail!("backup.keepDays must be 1-3650");
         }
         if let Some(c) = &config.cluster {
             let id = &c.node_id;

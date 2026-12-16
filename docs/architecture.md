@@ -14,6 +14,7 @@ This document describes the components of Seiji, how a request flows through the
 - [Viewer sequence](#viewer-sequence)
 - [Evidence data flow](#evidence-data-flow)
 - [Builds and run files in storage](#builds-and-run-files-in-storage)
+- [Backups of the store](#backups-of-the-store)
 - [Privilege chain](#privilege-chain)
 - [Process groups and killing](#process-groups-and-killing)
 - [Nodes and the heartbeat](#nodes-and-the-heartbeat)
@@ -437,6 +438,20 @@ A run in progress is refused on every node, as before (`run <run id> is still ru
 
 **The budget.** `runs.bytes` is the size of the run dir at the end, the same bytes the bucket keeps (the files and `manifest.json`), so `evidence.maxBytesPerUser` counts every kept byte, wherever it is. `evidence.zip` is not kept: it is built at each request.
 
+## Backups of the store
+
+With `storage` and [`backup.enabled`](configuration.md#backup), `seiji serve` runs the hourly backup on its own task (`backup::spawn`), never on the reaper's path: at start, then within the first two minutes of each hour. It is a cluster job with no leader, like retention:
+
+1. **Claim.** `Store::claim_backup` inserts the row `hourly-<unix hour>` of `backups` with this node, the key and the time, in one conditional write. The row exists already when another node claimed the hour: the write changes nothing, unless that claim is older than 30 minutes (`TAKEOVER_SECONDS`) and neither done nor failed, because its node stopped midway; then this node takes it over. Sent again, a claim that applied still holds (same node, same time), so it is an idempotent write. A node that lost the claim looks again after 30 minutes.
+2. **Write.** `Store::write_backup` writes the whole store into `<dataDir>/run/backup-<uuid>/seiji.sqlite.gz`: on rqlite, `GET /db/backup?compress&noleader` (the node's own `rqlited`, which applied every write the claim saw) streamed to the file; on SQLite, `VACUUM INTO` a file beside it from a read-only connection of its own, so the store's connection stays free for the reaper and admission (WAL lets them write meanwhile), then gzip. The node checks that the file decompresses whole into a SQLite database, and takes its size and SHA-256. The directory goes when the backup ends, however it ends: a guard deletes it also when the task is dropped midway (a shutdown).
+3. **Upload.** `Storage::put_file` sends the file as `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node id>.sqlite.gz` and then `<key>.sha256` (`<hex>  <file name>`, as `sha256sum` writes it).
+4. **Record.** `Store::finish_backup` writes the size, the SHA-256 and the time, only while the claim is still this node's. When another node took it over meanwhile, this node deletes what it uploaded: one backup per hour stays.
+5. **Prune.** Only after a backup that went through, the node deletes the backups claimed more than `backup.keepDays` ago: both objects, then the row. A missing object counts as deleted.
+
+A failure in steps 2 to 4 is logged and written into the row's `error`; no node takes a failed hour over, and the next hour tries again. `seiji cluster backup now` runs the same steps under a new UUID, with `<hh><mm><ss>-<node>-<first 8 hex of the UUID>` as the key's name, so two in one second on one node keep apart. `POST /v1/admin/backups` (`backup::start_now`) claims the backup, answers `202` with its key, and runs steps 2 to 5 on a task of its own: no client timeout and no dropped connection cuts the upload short.
+
+**Restore.** `seiji cluster restore` (`backup::restore`) reads a file or a key, checks its SHA-256 against `--sha256` or the `.sha256` beside it, decompresses it into a new directory in the given scratch directory (`$TMPDIR` for the CLI, `<dataDir>/run` for `seiji cluster run-control --restore`), and checks that it is a whole Seiji database whose schema this build knows. Then `store::restore_rqlite` streams it to `/db/load` (its own 10-minute timeout) into an rqlite that holds no table, or `store::restore_sqlite` links a copy to a SQLite path where neither the file nor a `-wal`, `-shm` or `-journal` beside it exists (checked before the download and again right before the link); both apply the migrations it lacks. `restore_sqlite` refuses a cluster's backup, one that names a node other than `local` in `nodes`, `leases` or `apps`: a single host's recovery and retention touch only `local`, and a single host runs no lost-node job, so those nodes' active leases would stay active, billed up to now. No row changes: a lease that was active at the backup ends at its node's first start (`Pool::recover`, `server_restart`) or through the lost-node job (`worker_lost`), both billed up to its written activity ([install.md](install.md#restore-the-store-from-a-backup)).
+
 ## Privilege chain
 
 With `isolation.mode: "os_user"`, the daemon account never runs a device command itself. Each command goes through this chain:
@@ -560,7 +575,7 @@ The writes that are not sent again take an unknown outcome so (a strong read see
 | `remove_model` | a model that is gone counts as removed |
 | `remove_user`, `take_app` | an error. If the delete applied, a second `seiji user remove` says `no user`, and the files of the deleted rows stay on disk |
 | `seed_models`, `fail_running_runs` | an error, so `seiji serve` stops; the next start fills an empty catalog and fails the runs still `running`. Runs that the lost update already failed keep the manifest they had |
-| `/db/load` (`seiji cluster import`) | an error; a second import says whether rqlite is still empty |
+| `/db/load` (`seiji cluster import`, `seiji cluster restore`) | an error; a second run says whether rqlite is still empty |
 
 `Store::open` refuses an rqlite that runs without foreign keys (`rqlited -fk`). `seiji cluster import` copies a single host's SQLite file into an empty rqlite with `/db/load` ([cli.md](cli.md#seiji-cluster-import)); with a `cluster` section it then gives the single host's leases and builds to `cluster.nodeId` (`adopt_single_host`, one request).
 
@@ -703,6 +718,21 @@ The deny list. `Store::revoke_cert` adds a serial once; `Store::remove_node` add
 | `issued_at` | INTEGER NOT NULL | When it was issued. |
 
 Every certificate the enrollment endpoint or a renewal issues, so that `seiji cluster remove` revokes them all.
+
+### `backups`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | TEXT PRIMARY KEY | `hourly-<unix hour>` for the hourly backup, which makes the claim of an hour unique; a UUID (32 hex) for `seiji cluster backup now`. |
+| `node_id` | TEXT NOT NULL | The node that took it, or takes it. |
+| `object_key` | TEXT NOT NULL | Its key in the bucket; the SHA-256 file is `<key>.sha256`. |
+| `claimed_at` | INTEGER NOT NULL | When the node claimed it. Pruning goes by it. |
+| `size` | INTEGER | Bytes of the compressed file, once uploaded. |
+| `sha256` | TEXT | SHA-256 of the compressed file, once uploaded. |
+| `done_at` | INTEGER | When the upload went through; NULL while it runs, or when it failed. |
+| `error` | TEXT | Why it failed. A failed backup is not taken over. |
+
+[Backups of the store](#backups-of-the-store) has the claim. A backup holds its own row as a claim not yet done, so a restored store lists it as `unfinished`.
 
 ### `meta`
 

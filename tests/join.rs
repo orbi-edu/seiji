@@ -868,6 +868,8 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
 /// `seiji cluster run-control`, as the image runs it: the first start on an empty volume starts a
 /// cluster from the CA files of a secret (no root key), keeps the keys in the secret and serves;
 /// a later start on the same volume is the same node, with its data, and refuses another id.
+/// With `--restore`, a start whose rqlite is gone loads a backup into a new rqlite, and then
+/// runs; a start with `--restore` on Raft state is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
     use seiji::container::{self, ContainerOps, RunArgs};
@@ -904,6 +906,8 @@ async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
         ca_dir: secrets.clone(),
         base_config: Some(base),
         admin: "admin".into(),
+        restore: None,
+        sha256: None,
     };
     let start = |args: RunArgs| {
         let (layout, stop) = (layout.clone(), CancellationToken::new());
@@ -945,12 +949,41 @@ async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
     let err = start(other).0.await.unwrap().unwrap_err().to_string();
     assert!(err.contains("this volume is node control-c"), "{err}");
 
-    let (run, stop) = start(args);
+    let (run, stop) = start(args.clone());
     healthy().await;
     let users = cli(&config_file, &["user", "list"]).unwrap();
     assert!(users.contains("marker"), "the data survives: {users}");
     let nodes = cli(&config_file, &["cluster", "nodes"]).unwrap();
     assert!(nodes.contains("control-c") && nodes.lines().count() == 2, "one node: {nodes}");
+    // A backup on the volume, then a user it does not have.
+    let backup = dir.path().join("volume/backup.sqlite.gz");
+    let config = Config::load(&config_file).unwrap();
+    seiji::store::Store::open(&config).await.unwrap().write_backup(&backup).await.unwrap();
+    let (_, sha) = seiji::evidence::sha256_file(&backup).unwrap();
+    cli(&config_file, &["user", "add", "late"]).unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+
+    // The store is gone: the next start loads the backup into a new rqlite, then runs.
+    let rqlite = layout.data_dir.join("rqlite");
+    std::fs::rename(&rqlite, dir.path().join("rqlite.before-restore")).unwrap();
+    let restore = RunArgs { restore: Some(backup.to_string_lossy().into()), sha256: Some(sha), ..args.clone() };
+    let (run, stop) = start(restore.clone());
+    healthy().await;
+    let users = cli(&config_file, &["user", "list"]).unwrap();
+    assert!(users.contains("marker") && !users.contains("late"), "the backup's users: {users}");
+    assert!(
+        !std::fs::read_dir(layout.data_dir.join("run"))
+            .unwrap()
+            .any(|e| { e.unwrap().file_name().to_string_lossy().starts_with("seiji-restore-") })
+    );
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    // Left set, it is refused on the new Raft state; without it, the node runs.
+    let err = start(restore).0.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("has Raft state"), "{err}");
+    let (run, stop) = start(args);
+    healthy().await;
     stop.cancel();
     run.await.unwrap().unwrap();
 }
