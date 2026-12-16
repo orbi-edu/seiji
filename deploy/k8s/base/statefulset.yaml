@@ -43,7 +43,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: seiji
-          image: ghcr.io/wiljafor1/seiji
+          image: ghcr.io/orbi-edu/seiji
           command: ["seiji", "cluster", "run-control"]
           env:
             - name: POD_NAME

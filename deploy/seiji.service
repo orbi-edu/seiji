@@ -12,7 +12,7 @@
 # No ProtectHome= either: tenant homes are under /home, and the emulators write there.
 [Unit]
 Description=Seiji: iOS simulators and Android emulators for AI agents
-Documentation=https://github.com/wiljafor1/seiji/blob/main/docs/install.md
+Documentation=https://github.com/orbi-edu/seiji/blob/main/docs/install.md
 Wants=network-online.target
 After=network-online.target
 

@@ -9,7 +9,8 @@ name: Release
 #   release-manifest.json                    versions, schema range, host requirements, artifacts
 #   release-manifest.json.minisig            its minisign signature, made in the `release` environment
 # It also builds the container image (Dockerfile) for linux/amd64 and linux/arm64 and pushes it to
-# ghcr.io/<owner>/<repo>:<tag> and :latest.
+# ghcr.io/<owner>/<repo>:<tag> and :latest, and, once the release is signed, copies the :<tag>
+# image to an optional AWS ECR mirror (the `mirror` job).
 # The tag, Cargo.toml and tern-plugin/plugin.toml must carry the same version.
 # Run it by hand (workflow_dispatch) on an existing tag to test it: with dry_run (the default) it
 # builds everything, signs the manifest with a key made for the run, keeps the files as workflow
@@ -304,3 +305,57 @@ jobs:
             ghcr.io/${{ github.repository }}:${{ env.TAG }}
             ghcr.io/${{ github.repository }}:latest
           push: ${{ env.PUSH == 'true' }}
+
+  # Copies the image's version tag (not :latest) to a second registry that takes pushes only
+  # through cloud credentials, for clusters that cannot pull from GHCR ("Mirror the image to ECR"
+  # in docs/install.md). Today: AWS ECR through GitHub OIDC. It runs after `sign`, so only a
+  # release a reviewer approved reaches the mirror, never on a dry run, and does nothing unless
+  # the repository secrets MIRROR_REGISTRY (`<account>.dkr.ecr.<region>.amazonaws.com`),
+  # MIRROR_AWS_ROLE_ARN and MIRROR_AWS_REGION are set: secrets keep them masked in the logs of
+  # this public repository. `imagetools create` copies the index as it is, so the digest stays
+  # the same; a tag the mirror already has is skipped, so the repository may use immutable tags.
+  mirror:
+    needs: [image, sign]
+    if: github.event_name == 'release' || !inputs.dry_run
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    steps:
+      - name: Mirror configuration
+        id: mirror
+        env:
+          MIRROR_REGISTRY: ${{ secrets.MIRROR_REGISTRY }}
+        run: |
+          if [ -n "$MIRROR_REGISTRY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "no MIRROR_REGISTRY secret: nothing to mirror"
+          fi
+      - uses: docker/setup-buildx-action@v3
+        if: steps.mirror.outputs.enabled == 'true'
+      - uses: docker/login-action@v3
+        if: steps.mirror.outputs.enabled == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.mirror.outputs.enabled == 'true'
+        with:
+          role-to-assume: ${{ secrets.MIRROR_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.MIRROR_AWS_REGION }}
+      - name: Copy the version tag
+        if: steps.mirror.outputs.enabled == 'true'
+        env:
+          MIRROR_REGISTRY: ${{ secrets.MIRROR_REGISTRY }}
+        run: |
+          name="${GITHUB_REPOSITORY#*/}"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$MIRROR_REGISTRY"
+          if aws ecr describe-images --repository-name "$name" --image-ids "imageTag=$TAG" >/dev/null 2>&1; then
+            echo "$name:$TAG is already in the mirror"
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$MIRROR_REGISTRY/$name:$TAG" "ghcr.io/$GITHUB_REPOSITORY:$TAG"
+          echo "mirrored $name:$TAG"

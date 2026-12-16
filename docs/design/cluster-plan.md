@@ -1167,7 +1167,12 @@ milestone graph, C6 is done when both are.
     and quotas through `SEIJI_BASE_CONFIG` before it (a ConfigMap), since the image has no editor;
     a later change means a new volume or a write through `kubectl exec` with a tool the image
     lacks (not built). Not built either: a CA rotation in the container. Backups (K3) restore
-    into a container's first node with `run-control --restore` (`SEIJI_RESTORE`; see K3).
+    into a container's first node with `run-control --restore` (`SEIJI_RESTORE`; see K3). The
+    org's GHCR package is private, so a cluster without a GHCR credential pulls from the ECR
+    mirror ([install.md](../install.md#mirror-the-image-to-ecr)): an ECR repository `seiji`, an
+    OIDC role for `v*` tags of this repository, and the repository secrets `MIRROR_REGISTRY`,
+    `MIRROR_AWS_ROLE_ARN`, `MIRROR_AWS_REGION`. Releases before the setup (v0.6.0) are copied by
+    hand once.
 
 ### K3. Backups
 

@@ -96,7 +96,7 @@ document in the same commit.
 | `deploy/` | Example config, sudoers rule, launchd plists and systemd units of the daemon and the root updater; `deploy/k8s/`, the control node in Kubernetes (a kustomize base and the `tailscale`, `mesh` and `lan` overlays). |
 | `scripts/` | `ci-linux-root.sh`: the root test of the Linux root helpers (CI runs it with sudo). `release-manifest.sh`: writes a release's `release-manifest.json` (the release workflow runs it). |
 | `Dockerfile`, `.dockerignore`, `compose.yaml` | The control node image: `seiji` and a pinned `rqlited`, non-root, read-only root filesystem ([docs/install.md](docs/install.md#container-image)); the control node with Docker Compose. |
-| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, the `seiji-sim` build on macOS, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`, then `.github/control-smoke.sh` on a plain host and in kind, with `.github/kind/`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, the release manifest signed in the `release` environment, and the image on GHCR). |
+| `.github/workflows/` | `ci.yml` (fmt, clippy, tests on macOS and Linux, the `seiji-sim` build on macOS, and the Linux root test); `image.yml` (builds the image and runs `.github/image-smoke.sh`, then `.github/control-smoke.sh` on a plain host and in kind, with `.github/kind/`); `release.yml` (on each published release: `seiji` for macOS and Linux, `seiji-sim`, the Tern plugin, with SHA-256 files, the release manifest signed in the `release` environment, the image on GHCR, and its copy in an optional ECR mirror). |
 | `docs/` | User and operator documentation. |
 
 ## 3. Commands

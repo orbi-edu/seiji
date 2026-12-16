@@ -62,7 +62,7 @@ You need macOS with Xcode and an iOS simulator runtime, Rust 1.89 or later, and 
 
 1. Get the code:
    ```sh
-   git clone https://github.com/wiljafor1/seiji && cd seiji
+   git clone https://github.com/orbi-edu/seiji && cd seiji
    ```
 2. Build:
    ```sh
@@ -144,8 +144,8 @@ The Seiji plugin for [Tern](https://tern.sh) desktop shows your budget, your dev
 Install the `seiji` CLI and the plugin on your Mac, then sign in with the token your admin gave you:
 
 ```sh
-cargo install --git https://github.com/wiljafor1/seiji
-tern plugin install github.com/wiljafor1/seiji/tern-plugin
+cargo install --git https://github.com/orbi-edu/seiji
+tern plugin install github.com/orbi-edu/seiji/tern-plugin
 seiji login --url https://seiji.example.com    # paste the token
 ```
 

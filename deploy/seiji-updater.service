@@ -7,7 +7,7 @@
 # /usr/local/etc/seiji/updater.json, which root must own.
 [Unit]
 Description=Seiji root updater: installs a newer signed release
-Documentation=https://github.com/wiljafor1/seiji/blob/main/docs/install.md
+Documentation=https://github.com/orbi-edu/seiji/blob/main/docs/install.md
 Wants=network-online.target
 After=network-online.target
 

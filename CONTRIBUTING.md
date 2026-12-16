@@ -16,7 +16,7 @@ You need Rust 1.89 or later and git. The test suite needs no simulator and no Xc
 Seiji against real devices, you also need macOS with Xcode, Java 17 and the Maestro CLI.
 
 ```sh
-git clone https://github.com/wiljafor1/seiji
+git clone https://github.com/orbi-edu/seiji
 cd seiji
 cargo test
 cargo clippy --all-targets -- -D warnings
