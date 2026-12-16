@@ -6,7 +6,7 @@ pub mod db;
 pub mod s3;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +32,27 @@ use seiji::pool::Pool;
 use seiji::store::Store;
 
 pub use db::TestDb;
+
+/// A loopback port for a server that a test starts later (`rqlited`, a node API, an S3 server).
+///
+/// Port 0 asks the kernel for a free port, but it races: until the server binds the port, the
+/// kernel can give it to the next caller or to an outgoing connection. These ports come from
+/// 20000–32767, below the kernel's ephemeral range (from 32768 on Linux, 49152 on macOS), and one
+/// test binary never gives out a port twice. Binaries that run at once start at other places.
+pub fn free_port() -> u16 {
+    const FIRST: u64 = 20_000;
+    const COUNT: u64 = 12_768;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = u64::from(std::process::id()) * 397;
+    loop {
+        let n = u64::from(NEXT.fetch_add(1, Ordering::Relaxed));
+        assert!(n < COUNT, "the test ports ran out");
+        let port = (FIRST + (start + n) % COUNT) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
 
 /// A valid 1x1 PNG, so image previews work in tests.
 pub const PNG: &[u8] = &[
@@ -573,7 +594,7 @@ pub async fn start_nodes(nodes: Vec<(Value, FakeDevices)>) -> Nodes {
             let ca = &*ca.get_or_insert_with(|| seiji::ca::init(&dir.path().join("ca")).unwrap());
             let node = cluster["nodeId"].as_str().unwrap().to_string();
             let (api, _) = node_cert(ca, &ca.root_cert, dir.path(), &node, &["127.0.0.1"]);
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let port = free_port();
             let listen = format!("127.0.0.1:{port}");
             cluster.insert(
                 "nodeApi".into(),
