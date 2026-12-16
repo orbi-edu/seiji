@@ -76,9 +76,9 @@ document in the same commit.
 | `src/release.rs` | Release manifests: the `release-manifest.json` type, its minisign signature check against a pinned public key, and the version checks. |
 | `src/updater.rs` | The root updater `seiji updater`: its root-owned config (`updater.json`), one check (verify, decide, download, atomic install, restart, health, rollback), and the daemon's question socket (`<dataDir>/run/update.sock`), where the updater asks about a verified release. Security-critical. |
 | `src/rollout.rs` | The rollout of a release over the cluster: the daemon's answer to its updater (the `rollout` row, the turn, the drain) and the rollout job (health, soak, the next turn, the pause of a turn held too long). |
-| `release/` | `signing.pub`, the release public key the binary pins (a placeholder until the operator commits the real one), and `requirements.json`, the `updates_from` and host minimums of the next release. |
+| `release/` | `signing.pub`, the release public key the binary pins, and `requirements.json`, the `updates_from` and host minimums of the next release. |
 | `tern-plugin/` | The Tern plugin: `plugin.toml`, `host.luau`, `window.luau`, `styles.css`, `lib/*.luau`. |
-| `tests/common/mod.rs`, `tests/common/db.rs`, `tests/common/s3.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`; the S3-compatible server of the storage tests (`SEIJI_TEST_S3_URL`, or `minio` on `PATH`). |
+| `tests/common/mod.rs`, `tests/common/db.rs`, `tests/common/s3.rs` | Test harness: real HTTP and MCP, `FakeDevices` (a login screen and a fake screen helper), a stub `maestro`, several nodes on one store (`start_nodes`); the store a test runs on (`TestDb`, `SEIJI_TEST_STORE=rqlite`) and a throwaway `rqlited`; a fake S3 in the test process for the storage tests. |
 | `tests/e2e.rs`, `tests/runs.rs` | End-to-end tests: leases and billing; recorded runs and evidence. |
 | `tests/viewer.rs`, `tests/tern.rs` | The viewer; the Tern plugin in a headless Tern (skips without `tern` on `PATH`). |
 | `tests/forward.rs` | `seiji forward`: the tunnel end to end, its refusals, and the real CLI pointing the app. |
@@ -107,7 +107,7 @@ document in the same commit.
 | Build the screen helper | `swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate` |
 | Run all tests | `cargo test` |
 | Run one test | `cargo test --test e2e enforces_concurrency_capacity_and_ownership` |
-| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout --test storage --test backup` (needs `rqlited` on `PATH`; the storage and backup tests also an S3-compatible server, [docs/testing.md](docs/testing.md#s3-for-the-storage-tests)) |
+| Run the store on rqlite | `SEIJI_TEST_STORE=rqlite cargo test --test store --test e2e --test admin --test admin_api --test runs --test cluster --test node_api --test join --test rollout --test storage --test backup` (needs `rqlited` on `PATH`; the storage and backup tests use a fake S3 in the test process, [docs/testing.md](docs/testing.md#s3-for-the-storage-tests)) |
 | Lint | `cargo clippy --all-targets -- -D warnings` |
 | Format | `cargo fmt` (check with `cargo fmt --check`) |
 | Run locally | `cargo run -- serve -c seiji.json` with `isolation.mode` `"shared"` |
