@@ -17,6 +17,8 @@ axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
+# Backups of the store: gzip for the SQLite file (already in the tree through png).
+flate2 = "1.1.11"
 futures-util = "0.3.34"
 hex = "0.4.3"
 # Expiry times of temporary AWS credentials (already in the tree through rusty-s3).

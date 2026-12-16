@@ -763,3 +763,60 @@ pub async fn change_rollout(store: &Store, version: &str, change: RolloutChange,
     }
     done(format!("rollout of {version} {message}"))
 }
+
+// ---- backups ----
+
+/// One backup of the store, as `seiji cluster backup list` shows it.
+#[derive(Serialize, Deserialize)]
+pub struct BackupEntry {
+    pub key: String,
+    pub node: String,
+    /// `done`, `failed`, `taking` (claimed in the last 30 minutes), or `unfinished`: its node
+    /// stopped midway (also the backup's own claim, in a store restored from it).
+    pub state: String,
+    pub claimed_at: i64,
+    pub size: Option<i64>,
+    pub sha256: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The backups, the newest first, and how long they are kept.
+#[derive(Serialize, Deserialize)]
+pub struct Backups {
+    pub backups: Vec<BackupEntry>,
+    pub keep_days: i64,
+}
+
+pub async fn backups(config: &Config, store: &Store) -> Result<Backups> {
+    let t = now();
+    let backups = store.backups().await?.into_iter().map(|b| {
+        let state = match (&b.done_at, &b.error) {
+            (Some(_), _) => "done",
+            (None, Some(_)) => "failed",
+            _ if t - b.claimed_at <= crate::backup::TAKEOVER_SECONDS => "taking",
+            _ => "unfinished",
+        };
+        BackupEntry {
+            key: b.object_key,
+            node: b.node_id,
+            state: state.to_string(),
+            claimed_at: b.claimed_at,
+            size: b.size,
+            sha256: b.sha256,
+            error: b.error,
+        }
+    });
+    Ok(Backups { backups: backups.collect(), keep_days: config.backup.keep_days })
+}
+
+/// Takes a backup of the store at once, into the bucket of `storage`.
+pub async fn backup_now(
+    config: &Config,
+    store: &Store,
+    storage: Option<&crate::storage::Storage>,
+) -> Result<crate::backup::Taken> {
+    let storage = storage.ok_or_else(|| {
+        AdminError::Conflict("this node has no storage section: backups go into the bucket of `storage`".into())
+    })?;
+    Ok(crate::backup::take_now(config, store, storage).await?)
+}

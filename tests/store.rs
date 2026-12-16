@@ -423,29 +423,26 @@ async fn databases_from_before_schema_versions_open_and_migrate_once(backend: Ba
     assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
 }
 
-/// The columns of the storage keys, which the newest migration adds.
-const NEWEST_COLUMNS: &str = "SELECT
-    (SELECT COUNT(*) FROM pragma_table_info('apps') WHERE name = 'object_key')
-  + (SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = 'object_key')";
+/// The `backups` table, which the newest migration adds.
+const NEWEST_SCHEMA: &str = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'backups'";
 
 async fn two_nodes_that_start_with_a_newer_schema_migrate_once(backend: Backend) {
     let (_dir, db) = fresh(backend).await;
     db.open().await;
-    assert_eq!(db.query_i64(NEWEST_COLUMNS, json!([])).await, 2);
+    assert_eq!(db.query_i64(NEWEST_SCHEMA, json!([])).await, 1);
     // The database as the release before left it: without the newest migration.
     db.exec_batch(&format!(
-        "ALTER TABLE apps DROP COLUMN object_key; ALTER TABLE runs DROP COLUMN object_key;
-         UPDATE meta SET value = {} WHERE key = 'schema_version'",
+        "DROP TABLE backups; UPDATE meta SET value = {} WHERE key = 'schema_version'",
         SCHEMA_VERSION - 1
     ))
     .await;
-    assert_eq!(db.query_i64(NEWEST_COLUMNS, json!([])).await, 0);
+    assert_eq!(db.query_i64(NEWEST_SCHEMA, json!([])).await, 0);
 
     // Two nodes of the new release start at once: one runs the migration, the other finds the
-    // version raised. A second run would fail on the columns it adds.
+    // version raised. A second run would fail on the table it creates.
     let (a, b) = tokio::join!(db.open(), db.open());
     assert_eq!(schema_version(&db).await, SCHEMA_VERSION);
-    assert_eq!(db.query_i64(NEWEST_COLUMNS, json!([])).await, 2);
+    assert_eq!(db.query_i64(NEWEST_SCHEMA, json!([])).await, 1);
     assert_eq!(a.schema_version().await.unwrap(), b.schema_version().await.unwrap());
 }
 

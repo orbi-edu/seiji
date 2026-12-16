@@ -497,6 +497,22 @@ async fn admin_change_rollout(
     admin_op(&pool, &caller, op).await
 }
 
+/// `GET /v1/admin/backups`: the backups of the store, the newest first.
+async fn admin_backups(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+) -> Response {
+    admin_op(&pool, &caller, admin::backups(&pool.config, &pool.store)).await
+}
+
+/// `POST /v1/admin/backups`: this node takes a backup of the store at once.
+async fn admin_backup_now(
+    State(pool): State<Arc<Pool>>,
+    Extension(AuthedUser(caller)): Extension<AuthedUser>,
+) -> Response {
+    admin_op(&pool, &caller, admin::backup_now(&pool.config, &pool.store, pool.storage.as_ref())).await
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdminLimitsBody {
@@ -937,6 +953,7 @@ pub fn router(pool: Arc<Pool>, shutdown: CancellationToken) -> Router {
         .route("/v1/admin/models/{name}", put(admin_set_model).delete(admin_remove_model))
         .route("/v1/admin/rollouts", get(admin_rollouts))
         .route("/v1/admin/rollouts/{version}/{change}", post(admin_change_rollout))
+        .route("/v1/admin/backups", get(admin_backups).post(admin_backup_now))
         .route("/v1/admin/leases", get(admin_leases))
         .route("/v1/admin/leases/{lease_id}/viewer", post(admin_viewer_link))
         .route("/v1/admin/viewer", get(admin_viewer).put(admin_set_viewer))

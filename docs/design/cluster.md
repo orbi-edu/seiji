@@ -458,7 +458,7 @@ different failure domains has its votes already, and any of its nodes can enroll
 | Enrollment | Join tokens, certificate signing and renewal, the deny list. |
 | Public entry | A connector of the shared hostname; it answers what needs no device and forwards the rest. It carries no video: viewer and forward go to the device node's own hostname. |
 | Admin API | `seiji cluster …` and `seiji user …` from an admin's machine, with an admin token, instead of SSH to a host. |
-| Backups | An rqlite backup to S3 every hour (any replica can serve it). |
+| Backups | A backup of the store to S3 every hour (any replica can serve it). Built in K3 as a job of every node with `storage`, not only the control node: one node claims each hour ([architecture.md](../architecture.md#backups-of-the-store)). |
 
 ### Starting a cluster
 
@@ -517,7 +517,8 @@ Whatever the packaging:
 | A worker is cut off from the cluster | It cannot write. After `workerLostSeconds` without a successful heartbeat it stops its leases itself and deletes their devices, because the cluster has ended them. Back in touch, it deletes any device whose lease row says `ended`. | Its devices. Never two holders of one device. |
 | A voter dies | The cluster keeps writing while a majority is up. The voter catches up from the log or a snapshot when it comes back. | Nothing, within quorum. |
 | The majority is lost | No writes anywhere: no admission, no lease end. Running devices keep working, and tool calls that need no write too, until `workerLostSeconds` pass: then every node fences itself, as it cannot tell this from being cut off alone. | New devices, until a majority is back; after `workerLostSeconds`, every lease. |
-| S3 is unreachable | Uploads and run ends retry; a run's files wait on its home node. | Late downloads. |
+| The store's data is lost on every voter, or a wrong write must be undone | Every node stops. The newest hourly backup is restored into a fresh single-voter rqlite (`seiji cluster restore`), the other voters join it again, then the nodes start ([install.md](../install.md#restore-the-store-from-a-backup)). Leases active at the backup end `server_restart` or `worker_lost`, billed up to their last written activity. | Everything written after the backup: leases started since are not billed, and users, tokens, removals and join tokens since must be done again. |
+| S3 is unreachable | Uploads and run ends retry; a run's files wait on its home node. The hour's backup fails and the next hour tries again. | Late downloads; backups missing for those hours. |
 | The node network is unreachable | No node-to-node traffic: forwarded tool calls and writes from cut-off nodes fail; each node behaves as cut off. Nodes that also share a LAN address keep talking there. | Leases of cut-off nodes, after `workerLostSeconds`. |
 | The public entry is unreachable | No public requests. Nodes and their devices keep running. | New requests, until it is back. |
 

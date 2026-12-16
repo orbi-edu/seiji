@@ -68,7 +68,7 @@
 | L2 | done | #51 | Linux tenants: uid ≥ 1000, primary group `seiji-tenants`, homes in `/home`; `deploy/seiji.service`; see [L2 notes](#l2-linux-root-helpers-and-services) |
 | K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
 | K2 | not started | | |
-| K3 | not started | | waits for the bucket (I5) for a real host |
+| K3 | done | | Schema 10 (`backups`). `src/backup.rs` (hourly job with no leader, `take_now`, `restore`); top-level `backup` (`enabled`, `keepDays`); `seiji cluster backup now\|list` (local and `--remote`, `GET`/`POST /v1/admin/backups`), `seiji cluster restore <file\|key> --into <url\|path>`; the runbook in install.md. A real bucket at I5. See [K3 notes](#k3-backups) |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | | dry run signs with a key made for the run; a real release needs the operator's key and the `release` environment ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | done | #57 | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
@@ -1093,6 +1093,56 @@ milestone graph, C6 is done when both are.
 - **Tests:** a restore into an empty cluster brings back users, leases and runs (S3-compatible
   server in CI when available).
 - **Done:** CI passes; the runbook in [install.md](../install.md).
+- **Notes:**
+  - Schema 10 (`MIGRATIONS[9]`): `backups` (`id`, `node_id`, `object_key`, `claimed_at`, `size`,
+    `sha256`, `done_at`, `error`). `tests/store.rs` checks the newest migration with
+    `NEWEST_SCHEMA` now (the `backups` table); the next migration updates it.
+  - Job (C9 style, `backup::spawn` from `serve`, its own task, not the reaper's or
+    `cluster::spawn_jobs`): on every node with `storage` and `backup.enabled` (default true), also a
+    single host. Id `hourly-<unix hour>`; `Store::claim_backup` is one upsert with `RETURNING`
+    whose `WHERE` lets the same node and time in again (idempotent write) or takes over a claim
+    older than `TAKEOVER_SECONDS` (30 min) that is neither done nor failed. A failed backup records
+    `error` and is not taken over: the next hour tries. Loop: at start, then the next hour plus up
+    to 120 s; after a lost claim it looks again in 30 min. Time comes from Rust (`now()`), so
+    `backup::hourly(pool, at)` is the tests' seam.
+  - Write: rqlite `GET /db/backup?compress&noleader` (the node's own `rqlited`; verified on 10.10
+    that a follower serves it, and that `/db/load` does not take gzip), 600 s timeout; SQLite
+    `VACUUM INTO`, then gzip. `backup::check` decompresses it whole (rqlite reports a stream error
+    only in a trailer) and checks the SQLite header before the upload. Dependency: `flate2`
+    (already built through `png`, no new crate in the lock).
+  - Keys: `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node>.sqlite.gz` (UTC; `backup now`:
+    `<hh><mm><ss>-<node>`), and `<key>.sha256` in `sha256sum` form. `finish_backup` applies only
+    while the claim is this node's; else the node deletes its objects. Pruning: only after a
+    backup that went through, by `claimed_at`, objects then row; the store lists what to prune
+    (still no bucket listing, no XML).
+  - Restore: refuses a target that is not empty (an rqlite with any table, as import; a SQLite
+    path that exists, linked with `hard_link` so it never replaces one), a missing or wrong
+    checksum (`--sha256`, else the `.sha256` beside the file or key), a file that is not a whole
+    Seiji database, and a newer schema. No row changes (decision): leases active at the backup end
+    through the paths that exist, at their node's first start (`recover`, `server_restart`) or by
+    the lost-node job (`worker_lost`), billed at `max(last_activity_at, started_at)` (AGENTS 4.4).
+    The CLI prints what to redo: users, tokens rotated since, nodes joined or removed since (deny
+    list), join tokens, the CA. A backup holds its own claim unfinished; `list` shows it
+    `unfinished` in a restored store.
+  - `import_sqlite` and the restore share `empty_rqlite(cfg, verb)`. `restore` is local only (the
+    wildcard arm of `cluster_cmd`); `backup` takes `--remote`.
+  - Tests: `tests/backup.rs`; the restore, refusal, claim and route tests use a backup file from
+    `Store::write_backup` and need no S3; the bucket tests (hourly upload and restore from a key,
+    one upload per hour, pruning, a damaged object, `backup now|list --remote`) skip without one.
+    CI's rqlite pass gained `--test backup`.
+  - Open: no `seiji doctor --cluster` check of backups (age of the last `done`); a backup above
+    5 GiB compressed fails (one `PUT`); the admin API's 60 s client timeout bounds `backup now
+    --remote` on a large store.
+  - **I5 (bucket policy additions for backups):** the nodes' role already covers
+    `<prefix>backups/*` (`Put`, `Get`, `Delete` on `<prefix>*`). The lifecycle rule must be per
+    prefix: `<prefix>apps/` and `<prefix>runs/` at the longest retention plus a margin (8 days),
+    `<prefix>backups/` at `backup.keepDays` plus a margin (e.g. 35 days), not one rule on the
+    whole prefix, which would delete backups after 8 days. Default encryption (SSE-S3, or SSE-KMS
+    with a key policy for the nodes' role and the restore role only). A separate restore role
+    for the operator with `s3:GetObject` on `<prefix>backups/*` and `s3:ListBucket` with a
+    `<prefix>backups/` prefix condition, used only during a restore. Optional: Versioning with a
+    noncurrent expiry, or Object Lock, on `<prefix>backups/`, so a compromised node cannot delete
+    the backups for good. Then a backup and a restore drill on test hosts.
 
 ## Releases and updates
 

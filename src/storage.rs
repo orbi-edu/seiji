@@ -1,7 +1,7 @@
-//! Builds and run files in an S3 bucket (the `storage` section of `seiji.json`): object keys,
-//! uploads and downloads that stream, deletes. Requests go out as SigV4-signed URLs
-//! (`rusty-s3`) over the daemon's `reqwest` client; the credentials come from the environment
-//! ([`credentials`]).
+//! Builds, run files and backups of the store in an S3 bucket (the `storage` section of
+//! `seiji.json`): object keys, uploads and downloads that stream, deletes. Requests go out as
+//! SigV4-signed URLs (`rusty-s3`) over the daemon's `reqwest` client; the credentials come from
+//! the environment ([`credentials`]).
 
 mod credentials;
 
@@ -116,6 +116,16 @@ impl Storage {
     /// The key prefix of a run's files: `<prefix>runs/<user id>/<run id>/`.
     pub fn run_prefix(&self, user_id: i64, run_id: &str) -> String {
         format!("{}runs/{user_id}/{run_id}/", self.prefix)
+    }
+
+    /// The key of a backup of the store that node `node` takes at `at` (UTC):
+    /// `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node>.sqlite.gz` for the hourly one, and
+    /// `<prefix>backups/<yyyy>/<mm>/<dd>/<hh><mm><ss>-<node>.sqlite.gz` for one taken on request.
+    pub fn backup_key(&self, at: i64, node: &str, hourly: bool) -> String {
+        let t = time::OffsetDateTime::from_unix_timestamp(at).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+        let (date, hour) = (format!("{:04}/{:02}/{:02}", t.year(), t.month() as u8, t.day()), t.hour());
+        let time = if hourly { format!("{hour:02}") } else { format!("{hour:02}{:02}{:02}", t.minute(), t.second()) };
+        format!("{}backups/{date}/{time}-{node}.sqlite.gz", self.prefix)
     }
 
     /// Uploads the file at `path` as `key`, streaming it. Tries again after a lost connection or

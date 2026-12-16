@@ -10,6 +10,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 - [`dataDir`](#datadir)
 - [`store`](#store)
 - [`storage`](#storage)
+- [`backup`](#backup)
 - [`seats`](#seats)
 - [`costPerDeviceHourUsd`](#costperdevicehourusd)
 - [`capacity`](#capacity)
@@ -93,6 +94,7 @@ Seiji reads one JSON file, `seiji.json`. This document is the reference for ever
 | `storage.prefix` is empty, or of `[A-Za-z0-9/-_.]`, ends with `/`, has no leading `/` and no `//` | `storage.prefix must be empty or like "seiji/": [A-Za-z0-9/-_.], ending with /` |
 | The bucket has a URL: a virtual-hosted bucket (`pathStyle` false) needs an endpoint with a host name, not an IP address | `storage: <reason>` |
 | With `storage`, `maxUploadBytes` and `evidence.maxRunBytes` are at most 5 GiB, the largest object one S3 upload takes | `with storage, maxUploadBytes and evidence.maxRunBytes must be at most 5368709120 (5 GiB)` |
+| `backup.keepDays` is within 1–3650 | `backup.keepDays must be 1-3650` |
 
 Then a relative `dataDir`, `store.caFile`, `store.certFile`, `store.keyFile`, `cluster.nodeApi.caFile`, `cluster.nodeApi.certFile`, `cluster.nodeApi.keyFile`, `cluster.enrollment.caCertFile`, `cluster.enrollment.caKeyFile`, `cluster.enrollment.storeCaCertFile` or `cluster.enrollment.storeCaKeyFile` becomes absolute (see [`dataDir`](#datadir)).
 
@@ -153,7 +155,7 @@ A relative path is resolved against the directory of the config file, like `data
 
 ## `storage`
 
-An S3 bucket, or a bucket of an S3-compatible server, for builds and run files, so that every node of a cluster reads them. The whole section is optional: without it, builds and runs stay in `dataDir` as before ([The data directory](#the-data-directory)), and in a cluster a node reads only the builds it received and the runs it ran.
+An S3 bucket, or a bucket of an S3-compatible server, for builds and run files, so that every node of a cluster reads them, and for the hourly [backups](#backup) of the store. The whole section is optional: without it, builds and runs stay in `dataDir` as before ([The data directory](#the-data-directory)), in a cluster a node reads only the builds it received and the runs it ran, and no backup is taken.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -163,7 +165,7 @@ An S3 bucket, or a bucket of an S3-compatible server, for builds and run files, 
 | `storage.prefix` | string | `""` | Put before every key, for example `"seiji/"`, so that Seiji can share a bucket. |
 | `storage.pathStyle` | boolean | `false` | `<endpoint>/<bucket>/<key>` instead of `<bucket>.<endpoint host>/<key>`. Most S3-compatible servers need `true`. |
 
-The keys are `<prefix>apps/<user id>/<app id>/<file name>` for a build and `<prefix>runs/<user id>/<run id>/<path>` for each file of a run and its `manifest.json`. The objects are private: Seiji never hands out a bucket URL, and every download goes through a Seiji route ([security.md](security.md#builds-and-run-files-in-storage)). The rows `apps.object_key` and `runs.object_key` name them ([architecture.md](architecture.md#builds-and-run-files-in-storage)).
+The keys are `<prefix>apps/<user id>/<app id>/<file name>` for a build, `<prefix>runs/<user id>/<run id>/<path>` for each file of a run and its `manifest.json`, and `<prefix>backups/…` for the [backups](#backup). The objects are private: Seiji never hands out a bucket URL, and every download goes through a Seiji route ([security.md](security.md#builds-and-run-files-in-storage)). The rows `apps.object_key` and `runs.object_key` name them ([architecture.md](architecture.md#builds-and-run-files-in-storage)).
 
 The credentials never go into `seiji.json`. Seiji looks for them as the AWS SDKs do, in this order, and keeps temporary ones until 5 minutes before they expire:
 
@@ -180,7 +182,7 @@ Web identity (`AWS_WEB_IDENTITY_TOKEN_FILE`) and SSO profiles are not read. A ho
 credential_process = /usr/local/bin/aws_signing_helper credential-process --certificate /usr/local/etc/seiji/storage/cert.pem --private-key /usr/local/etc/seiji/storage/key.pem --trust-anchor-arn <trust anchor ARN> --profile-arn <profile ARN> --role-arn <role ARN>
 ```
 
-A node needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the keys under `<prefix>`, and `s3:ListBucket` on the bucket so that a missing key answers `404` ([security.md](security.md#builds-and-run-files-in-storage) has the policy). Every node of a cluster uses the same section. A lifecycle rule on the bucket that deletes objects older than the longest retention (`appRetentionHours`, `evidence.retentionHours`) is a backstop for objects a node could not delete.
+A node needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the keys under `<prefix>`, and `s3:ListBucket` on the bucket so that a missing key answers `404` ([security.md](security.md#builds-and-run-files-in-storage) has the policy). Every node of a cluster uses the same section. A lifecycle rule on the bucket that deletes objects under `<prefix>apps/` and `<prefix>runs/` older than the longest retention (`appRetentionHours`, `evidence.retentionHours`) is a backstop for objects a node could not delete. Give `<prefix>backups/` its own rule, longer than `backup.keepDays`, or none: a rule on the whole prefix with the builds' retention would delete the backups after a few days.
 
 Without credentials, or with storage unreachable, a build or a run is kept on the node's disk, as without the section, and that node uploads it later ([architecture.md](architecture.md#builds-and-run-files-in-storage)).
 
@@ -190,6 +192,21 @@ Without credentials, or with storage unreachable, a build or a run is kept on th
   "region": "eu-west-1",
   "prefix": "seiji/"
 }
+```
+
+## `backup`
+
+The hourly backup of the store into the bucket of [`storage`](#storage). Without `storage` no backup is taken, whatever this section says. The whole section is optional.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `backup.enabled` | boolean | `true` | This node runs the hourly backup. Every node of a cluster may run it: one node takes each hour. `false` on every node stops the backups; `seiji cluster backup now` still takes one. |
+| `backup.keepDays` | integer | `30` | After each backup that went through, the node that took it deletes the backups older than this many days, with their rows. A failed backup deletes nothing. Use the same value on every node. |
+
+Every hour, the first node that claims the hour in the store's `backups` table writes the whole store as one consistent SQLite database (rqlite's backup of the node's own copy, or SQLite's `VACUUM INTO`), compressed with gzip, and uploads it as `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node id>.sqlite.gz` (UTC), with its SHA-256 in `<key>.sha256` beside it. The other nodes find the hour taken and upload nothing. A claim whose node stopped midway is taken over after 30 minutes; a failed backup is logged, recorded with its error, and the next hour tries again. `seiji cluster backup now` writes `…/<hh><mm><ss>-<node id>.sqlite.gz`. A backup is one upload, so a store above 5 GiB compressed cannot be backed up. [cli.md](cli.md#seiji-cluster-backup) lists them; [install.md](install.md#restore-the-store-from-a-backup) restores one.
+
+```json
+"backup": { "keepDays": 30 }
 ```
 
 ## `seats`
@@ -659,7 +676,7 @@ Seiji controls the environment of every command it runs for a user:
 | `seiji.db` (and `seiji.db-wal`, `seiji.db-shm`) | `0600` | SQLite database in WAL mode, with `store.kind` `"sqlite"` (the default). Tables `users` (name, token hash, tenant account, quota, disabled), `leases` (the usage ledger: every lease with its node, times, ports, end reason and whether it is billed), `apps` (builds), `runs` (every run with its kind, name, tags, status, times, bytes and verdict), `nodes` (each node's addresses, capabilities, commit, state and heartbeat), `models` (the model catalog), `revoked_certs` (the deny list), `join_tokens` (join tokens: the SHA-256 of each secret, role, labels, uses left, expiry), `node_certs` (the serial and expiry of every certificate issued to a node) and `meta` (the schema version). With `"rqlite"` the same tables live in rqlite, and Seiji does not create this file. |
 | `apps/<user id>/<app id>/<file name>` | `0700` directories, `0600` files | Builds from `POST /v1/apps` and from `install_app` URLs. `<user id>` is the numeric id of the row in `users`. The reaper deletes each one after `appRetentionHours`; `DELETE /v1/apps/{app_id}` deletes one earlier; `seiji user remove` deletes `apps/<user id>`. With [`storage`](#storage), a build stays here only until it is in the bucket. |
 | `runs/<user id>/<run id>/` | `0700` directories, `0600` files | The evidence of one run (see below). The reaper deletes it `evidence.retentionHours` after the run ended. With [`storage`](#storage), it stays here only until its files are in the bucket. |
-| `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), with [`storage`](#storage) the run files it is built from (`zip-<uuid>/`) and a build fetched for one install or XCTest run (`build-<uuid>/`), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
+| `run/` | `0711`, set at each start | Scratch files, each deleted when its command ends: flow YAML (`<uuid>.yaml`), typed text (`<uuid>.txt`) and APNs payloads (`<uuid>.apns`) that commands read as stdin, `evidence.zip` while it is sent (`<uuid>.zip`, built again for every request), with [`storage`](#storage) the run files it is built from (`zip-<uuid>/`), a build fetched for one install or XCTest run (`build-<uuid>/`) and a backup of the store while it is uploaded (`backup-<uuid>/`), the output of a screen recording (`cap-<uuid>.log`), and the log of `seiji doctor`'s capture (`doctor-<8 hex>-doctor.log`). Also emulator logs (`emulator-<lease id>.log`, deleted at release). |
 | `run/pids/` | `1733`, set at each start | Under `os_user`, `exec-drop` writes the process-group id of each command here as the tenant account (`<uuid>.pid`, mode `0644`), so the daemon can signal the group through `kill-as`. The daemon deletes the file when the command ends. The mode lets tenant accounts create files but not list or remove other files. |
 | `run/update.sock` | `0600`, made at each start of `serve` | The question socket of the [root updater](#the-updater-config): at each connection the daemon writes one JSON line, `{"active_leases":0,"draining":false,"may_restart":true}`, and closes it. Only the daemon account and root can connect. It is not on the HTTP listener. |
 | `tenants/<user>/` | `0700` | Only under `shared`: the user's workspace. Lease dirs are `tenants/<user>/leases/<lease id>/`. |
@@ -689,7 +706,7 @@ Under `os_user` the workspace is `~<tenant account>/seiji` (for example `/Users/
 
 `seiji user remove` deletes `apps/<user id>/` and `runs/<user id>/` with the user's rows. It does not delete the user's objects in [`storage`](#storage): the bucket's lifecycle rule does.
 
-Seiji creates the database tables when they are missing and applies the schema migrations the database lacks when it opens the store ([architecture.md](architecture.md#meta)). To back up the usage ledger and the users, copy `seiji.db` with SQLite's online backup:
+Seiji creates the database tables when they are missing and applies the schema migrations the database lacks when it opens the store ([architecture.md](architecture.md#meta)). With [`storage`](#storage), the nodes back up the store every hour ([`backup`](#backup)). Without it, copy `seiji.db` with SQLite's online backup to back up the usage ledger and the users:
 
 ```sh
 sudo -u seiji sqlite3 /usr/local/var/seiji/seiji.db ".backup /usr/local/var/seiji/backup.db"

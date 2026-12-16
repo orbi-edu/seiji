@@ -971,3 +971,46 @@ systemctl status seiji seiji-rqlited
 ### Take a host out
 
 `sudo seiji node leave` drains the node, waits up to 10 minutes for its leases (`--force` ends them after that), removes it from the cluster, stops and removes its services and deletes its key and its copy of the store ([cli.md](cli.md#seiji-node-join-and-seiji-node-leave)). A host that is gone for good is removed from another node with `seiji cluster remove <node>`.
+
+### Back up the store
+
+With a [`storage`](configuration.md#storage) section on the nodes, the cluster backs up its store every hour into the bucket, under `<prefix>backups/` ([`backup`](configuration.md#backup)). One node takes each hour; nothing else is needed. Check that a backup is `done` every hour, and take one before a risky change:
+
+```sh
+sudo -u seiji seiji cluster backup list
+sudo -u seiji seiji cluster backup now
+```
+
+Both also work from your Mac with `--remote`. Give `<prefix>backups/` a lifecycle rule longer than `backup.keepDays` (30 days by default), not the few days of the builds' rule, and keep the bucket private and encrypted: a backup holds every user's token hash and the whole ledger ([security.md](security.md#backups-of-the-store)). A single host with `storage` backs up its `seiji.db` the same way.
+
+### Restore the store from a backup
+
+Restore only when the store itself is gone or wrong: every voter lost its copy, or a mistake was written that must be undone (rqlite copies a mistake to every voter). One lost voter needs no restore: it catches up from the others when it comes back. The restore loads a backup into an empty store; everything written after the backup is lost.
+
+> **Not run on a real host yet:** the tests restore into a new SQLite file and a fresh `rqlited`, from a file and from an S3-compatible bucket, but not with the services and TLS of real nodes. Try the steps on test hosts first.
+
+1. Stop the daemon on every node, so that none writes: `sudo systemctl stop seiji` on Linux, `sudo launchctl bootout system/dev.seiji.daemon` on a Mac. Then stop `rqlited` on every node (`sudo systemctl stop seiji-rqlited`, `sudo launchctl bootout system/dev.seiji.rqlited`).
+2. Pick the backup. With the store gone, list the bucket with your own credentials (`aws s3 ls s3://<bucket>/<prefix>backups/ --recursive`); the newest `<hh>-<node>.sqlite.gz` with its `.sha256` beside it is the last hourly one. With the store still readable, `seiji cluster backup list` shows each key with its state and SHA-256.
+3. On the first node (the one that ran `seiji cluster init`, whose `rqlited` has no `-join`), move its copy of the store aside and start `rqlited` again: on an empty data directory it starts a new cluster with itself as the only voter.
+   ```sh
+   sudo mv /usr/local/var/seiji/rqlite /usr/local/var/seiji/rqlite.before-restore
+   sudo systemctl start seiji-rqlited
+   ```
+   On a Mac: `sudo launchctl bootstrap system /Library/LaunchDaemons/dev.seiji.rqlited.plist`.
+4. On that node, as the daemon account, restore into it. The config's `store` section gives the URL and the TLS files, and its `storage` section and the daemon account's AWS credentials read the bucket. It checks the SHA-256 and refuses an rqlite that holds anything:
+   ```sh
+   sudo -u seiji seiji cluster restore seiji/backups/2026/12/15/09-control-1.sqlite.gz --into https://control-1.example.ts.net:4001
+   ```
+   A backup copied to the host works too: `seiji cluster restore ./09-control-1.sqlite.gz --into …`, with its `.sha256` beside it or `--sha256 <hex>`.
+5. On every other node, move its copy of the store aside the same way and start its `rqlited`: it joins the restored cluster and copies the store from it.
+6. Start the daemon on every node, the first node first. Check `sudo -u seiji seiji cluster status` and `seiji cluster nodes`.
+7. Do what the restore printed, for what changed after the backup:
+   - **Leases** active at the backup end at their node's first start as `server_restart`, or as `worker_lost` once their node counts as lost when it does not come back. Both are billed up to their last activity written before the backup. Leases that started after the backup are not in the ledger: their minutes are not billed. Seiji's start deletes the leftover `seiji-` devices of each node.
+   - **Users** added after the backup are gone; removed ones are back; a token rotated after the backup is the old one again. Add, remove and rotate them again (`seiji user …`).
+   - **Nodes** that joined after the backup are not in it, nor are their certificates: take each out and join it again (`sudo seiji node leave`, then `seiji node join` with a new token), so that a later removal can revoke its certificate. A node removed after the backup is back on the node list and off the deny list (`revoked_certs`): run `seiji cluster remove` for it again.
+   - **Join tokens** are as at the backup: one used since can be used again, one made since is gone. List them with `seiji cluster token list` and revoke what you do not want.
+   - **The CA:** with the same cluster CA (the usual case), every node keeps its certificate. If the CA was made again, every node needs a certificate from the new one: join every node again.
+   - **Builds and runs** made after the backup have no row: their objects stay in the bucket until its lifecycle rule. Rows of builds and runs deleted since point at objects that are gone; retention deletes the rows.
+   - **Backups** taken after the restored one have no row either: Seiji does not delete them, the bucket's lifecycle rule does.
+
+A single host on SQLite restores into a new file instead: stop the daemon, move `seiji.db`, `seiji.db-wal` and `seiji.db-shm` aside, run `sudo -u seiji seiji cluster restore <backup> --into /usr/local/var/seiji/seiji.db`, and start the daemon. Its first start ends the leases that were active at the backup (`server_restart`).
