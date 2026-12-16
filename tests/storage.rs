@@ -1,6 +1,5 @@
-//! Builds and run files in S3 (`storage`): nodes on one store and one bucket of an
-//! S3-compatible server ([`common::s3`]). The tests that need one skip without it; those on a
-//! bucket that never answers ([`s3::silent`]) and the config check always run.
+//! Builds and run files in S3 (`storage`): nodes on one store and one bucket of the in-process
+//! fake S3 ([`common::s3`]), and a bucket that never answers ([`s3::silent`]).
 
 mod common;
 
@@ -111,7 +110,7 @@ fn the_storage_section_is_checked() {
 
 #[tokio::test]
 async fn a_build_uploaded_on_one_node_installs_on_another() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(&section).await;
     let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
@@ -143,7 +142,7 @@ async fn a_build_uploaded_on_one_node_installs_on_another() {
 
 #[tokio::test]
 async fn a_runs_files_download_from_a_node_that_did_not_run_it() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(&section).await;
     let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
@@ -200,7 +199,7 @@ async fn a_runs_files_download_from_a_node_that_did_not_run_it() {
 
 #[tokio::test]
 async fn retention_deletes_the_objects_on_any_node_and_a_missing_object_is_fine() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let nodes = two_nodes(&section).await;
     let (a, b) = (&nodes.nodes[0], &nodes.nodes[1]);
@@ -244,7 +243,7 @@ async fn retention_deletes_the_objects_on_any_node_and_a_missing_object_is_fine(
 
 #[tokio::test]
 async fn files_wait_on_their_node_while_storage_is_unreachable() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     // The bucket does not exist yet: every upload fails.
     let section = s3.section();
     let nodes = two_nodes(&section).await;
@@ -303,7 +302,7 @@ async fn pending_build(env: &Env, user: &User, id: &str, filename: &str, created
 /// refuses kept every later one on the node.
 #[tokio::test]
 async fn one_failed_upload_does_not_keep_the_others_waiting() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let env = setup_with(2, json!({ "storage": section })).await;
     add_user(&env, "alice", QUOTA).await;
@@ -326,7 +325,7 @@ async fn one_failed_upload_does_not_keep_the_others_waiting() {
 /// that names the object, as a row deleted meanwhile would.
 #[tokio::test]
 async fn an_upload_whose_row_went_away_leaves_no_object() {
-    let Some(s3) = S3::start().await else { return };
+    let s3 = S3::start().await;
     let section = s3.bucket().await;
     let env = setup_with(2, json!({ "storage": section })).await;
     let token = add_user(&env, "alice", QUOTA).await;

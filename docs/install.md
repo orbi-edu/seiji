@@ -1085,7 +1085,7 @@ Both also work from your Mac with `--remote`; there `backup now` returns once th
 
 Restore only when the store itself is gone or wrong: every voter lost its copy, or a mistake was written that must be undone (rqlite copies a mistake to every voter). One lost voter needs no restore: it catches up from the others when it comes back. The restore loads a backup into an empty store; everything written after the backup is lost.
 
-> **Not run on a real host yet:** the tests restore into a new SQLite file and a fresh `rqlited`, from a file and from an S3-compatible bucket, but not with the services and TLS of real nodes, nor in a real container. Try the steps on test hosts first.
+> **Not run on a real host yet:** the tests restore into a new SQLite file and a fresh `rqlited`, from a file and from a fake S3 bucket, but not with the services and TLS of real nodes, nor in a real container or a real S3 bucket. Try the steps on test hosts first.
 
 1. Stop the daemon on every node, so that none writes: `sudo systemctl stop seiji` on Linux, `sudo launchctl bootout system/dev.seiji.daemon` on a Mac. Then stop `rqlited` on every node (`sudo systemctl stop seiji-rqlited`, `sudo launchctl bootout system/dev.seiji.rqlited`).
 2. Pick the backup. With the store gone, list the bucket with your own credentials (`aws s3 ls s3://<bucket>/<prefix>backups/ --recursive`); the newest `<hh>-<node>.sqlite.gz` with its `.sha256` beside it is the last hourly one, and `<hh><mm><ss>-<node>-<tag>.sqlite.gz` is one taken with `seiji cluster backup now`. With the store still readable, `seiji cluster backup list` shows each key with its state and SHA-256.

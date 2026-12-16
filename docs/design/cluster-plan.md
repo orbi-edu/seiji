@@ -34,8 +34,8 @@
    except two Tern tests that fail on `main` on some machines whose Tern browser asks for a passkey
    (`admin_watches_another_users_device_from_the_users_tab` and
    `the_panel_opens_the_screen_beside_it_and_releases_the_device`); a step does not fix or skip
-   them. CI runs them only where `tern` is installed. Tests that need S3 skip without a server and
-   run in CI against MinIO.
+   them. CI runs them only where `tern` is installed. The S3 tests run against a fake S3 inside
+   the test process, everywhere.
 4. **The single-host mode keeps working at every step.** Without a `cluster` section, `seiji
    serve` behaves as before the step. Existing tests change only when the behavior they check
    changes on purpose.
@@ -868,8 +868,8 @@ milestone graph, C6 is done when both are.
 
 - **Build:** builds, run files and retention in S3; downloads from any node; credentials from the
   environment or IAM Roles Anywhere.
-- **Tests:** against an S3-compatible server when one is on `PATH` (skipped otherwise): a run's
-  files download from a node that did not run it; retention deletes the objects.
+- **Tests:** against a fake S3 in the test process: a run's files download from a node that did
+  not run it; retention deletes the objects.
 - **Done:** the suite passes; a real bucket only at I5.
 - **Notes:**
   - Dependency: `rusty-s3` 0.12 without default features, with `aws-lc-rs` (already in the tree
@@ -931,11 +931,11 @@ milestone graph, C6 is done when both are.
   - Retention without the holder for stored items; items not uploaded keep the holder rule.
     A storage failure keeps the row and the claim (retried after 10 minutes); a missing object
     is fine. `DELETE /v1/apps/{id}` deletes the row, then the object (a failure is logged).
-  - Tests: `tests/storage.rs` (5 tests) with `tests/common/s3.rs`: `SEIJI_TEST_S3_URL` (keys
-    `SEIJI_TEST_S3_ACCESS_KEY`/`SECRET_KEY`, default `minioadmin`), else `minio` on `PATH`, else
-    skip. MinIO no longer publishes images or binaries (Docker Hub denies `minio/minio`,
-    `dl.min.io` answers 410); CI and the local run use `pgsty/minio` (a MinIO build), pinned by
-    digest in `ci.yml`. CI's Linux job starts it and runs `--test storage` in both passes.
+  - Tests: `tests/storage.rs` with `tests/common/s3.rs`, a fake S3 inside the test process (an
+    axum server that keeps objects in memory: buckets, put, get with `Range: bytes=-N`, delete,
+    `404` for a missing bucket or key, `400` for a key over 1024 bytes; no signature check). It
+    replaced MinIO: the tests check Seiji, not S3, and the MinIO image on Docker Hub made CI fail
+    on rate limits. Every test runs on every machine, CI included.
   - Open: `seiji user remove` deletes rows but not the user's objects (the bucket's lifecycle
     rule does); `seiji doctor --cluster` (C6b) should check storage (a `PUT`, `GET`, `DELETE` of
     a probe key under the prefix); K3's backups can reuse `Storage` (`put_file`) for the rqlite
@@ -1226,9 +1226,9 @@ milestone graph, C6 is done when both are.
   - `import_sqlite` and the restore share `empty_rqlite(cfg, verb)`. `restore` is local only (the
     wildcard arm of `cluster_cmd`); `backup` takes `--remote`.
   - Tests: `tests/backup.rs`; the restore, refusal, claim and route tests use a backup file from
-    `Store::write_backup` and need no S3; the bucket tests (hourly upload and restore from a key,
-    one upload per hour, pruning, a damaged object, `backup now|list --remote`, two backups on
-    request at once) skip without one. A silent bucket (`s3::silent`) tests the `202` and that a
+    `Store::write_backup` and need no bucket; the bucket tests (hourly upload and restore from a
+    key, one upload per hour, pruning, a damaged object, `backup now|list --remote`, two backups
+    on request at once) use the fake S3. A silent bucket (`s3::silent`) tests the `202` and that a
     backup cut short leaves no scratch directory. CI's rqlite pass gained `--test backup`.
   - **K2 × K3:** `seiji cluster run-control --restore <key|file> [--sha256]` (`SEIJI_RESTORE`,
     `SEIJI_RESTORE_SHA256`): on a volume whose config has `cluster` and whose `<dataDir>/rqlite`
