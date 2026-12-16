@@ -38,6 +38,23 @@ pub struct Taken {
     pub pruned: usize,
 }
 
+/// A backup that a node claimed and takes on its own task (`POST /v1/admin/backups`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Started {
+    pub key: String,
+    pub node: String,
+}
+
+/// A directory deleted with what it holds when this drops, also when the task that holds it is
+/// cancelled midway (a dropped request, a shutdown).
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The key of the SHA-256 file beside the backup `key`.
 pub fn checksum_key(key: &str) -> String {
     format!("{key}.sha256")
@@ -49,36 +66,58 @@ pub fn checksum_key(key: &str) -> String {
 pub async fn hourly(pool: &Pool, at: i64) -> Result<Option<Taken>> {
     let storage = pool.storage.as_ref().context("this node has no storage section")?;
     let hour = at - at.rem_euclid(HOUR);
-    let key = storage.backup_key(hour, &pool.config.node().node_id, true);
-    claim_and_take(&pool.config, &pool.store, storage, &format!("hourly-{}", hour / HOUR), &key, at).await
-}
-
-/// A backup at once, whatever the hour (`seiji cluster backup now`).
-pub async fn take_now(config: &Config, store: &Store, storage: &Storage) -> Result<Taken> {
-    let at = now();
-    let key = storage.backup_key(at, &config.node().node_id, false);
-    let id = uuid::Uuid::new_v4().to_string();
-    claim_and_take(config, store, storage, &id, &key, at).await?.context("the new backup's claim did not apply")
-}
-
-/// Claims backup `id` at `at`; when this node gets it, uploads the store as `key`, records it,
-/// and deletes the backups older than `backup.keepDays`. Only a backup that went through deletes
-/// older ones.
-async fn claim_and_take(
-    config: &Config,
-    store: &Store,
-    storage: &Storage,
-    id: &str,
-    key: &str,
-    at: i64,
-) -> Result<Option<Taken>> {
-    let node = &config.node().node_id;
-    if !store.claim_backup(id, node, key, at, TAKEOVER_SECONDS).await? {
+    let key = storage.backup_key(hour, &pool.config.node().node_id, None);
+    let id = format!("hourly-{}", hour / HOUR);
+    if !pool.store.claim_backup(&id, &pool.config.node().node_id, &key, at, TAKEOVER_SECONDS).await? {
         return Ok(None);
     }
-    let scratch = config.data_dir.join("run").join(format!("backup-{}", uuid::Uuid::new_v4().simple()));
-    let uploaded = upload(store, storage, &scratch, key).await;
-    let _ = std::fs::remove_dir_all(&scratch);
+    take(&pool.config, &pool.store, storage, &id, &key, at).await.map(Some)
+}
+
+/// A backup at once, whatever the hour (`seiji cluster backup now` on the store's host).
+pub async fn take_now(config: &Config, store: &Store, storage: &Storage) -> Result<Taken> {
+    let (id, key, at) = claim_now(config, store, storage).await?;
+    take(config, store, storage, &id, &key, at).await
+}
+
+/// A backup at once on a task of its own (`POST /v1/admin/backups`): claims it, then answers
+/// with its key while the task writes and uploads it, so that neither a client's timeout nor a
+/// dropped connection stops it midway. `seiji cluster backup list` shows how it went.
+pub async fn start_now(pool: &Arc<Pool>) -> Result<Started> {
+    let storage = pool.storage.as_ref().context("this node has no storage section")?;
+    let (id, key, at) = claim_now(&pool.config, &pool.store, storage).await?;
+    let started = Started { key: key.clone(), node: pool.config.node().node_id.clone() };
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        let Some(storage) = pool.storage.as_ref() else { return };
+        match take(&pool.config, &pool.store, storage, &id, &key, at).await {
+            Ok(t) => tracing::info!(key = %t.key, size = t.size, pruned = t.pruned, "backed up the store"),
+            Err(e) => tracing::warn!("backup of the store: {e:#}"),
+        }
+    });
+    Ok(started)
+}
+
+/// Claims a new backup at once. Returns its id, key and time.
+async fn claim_now(config: &Config, store: &Store, storage: &Storage) -> Result<(String, String, i64)> {
+    let at = now();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let key = storage.backup_key(at, &config.node().node_id, Some(&id[..8]));
+    if !store.claim_backup(&id, &config.node().node_id, &key, at, TAKEOVER_SECONDS).await? {
+        bail!("the new backup's claim did not apply");
+    }
+    Ok((id, key, at))
+}
+
+/// Takes backup `id`, which this node claimed at `at`: uploads the store as `key`, records it,
+/// and deletes the backups older than `backup.keepDays`. Only a backup that went through deletes
+/// older ones.
+async fn take(config: &Config, store: &Store, storage: &Storage, id: &str, key: &str, at: i64) -> Result<Taken> {
+    let node = &config.node().node_id;
+    // It holds a copy of the whole store: gone however this ends.
+    let scratch = Scratch(config.data_dir.join("run").join(format!("backup-{}", uuid::Uuid::new_v4().simple())));
+    let uploaded = upload(store, storage, &scratch.0, key).await;
+    drop(scratch);
     let (size, sha256) = match uploaded {
         Ok(done) => done,
         Err(e) => {
@@ -100,7 +139,7 @@ async fn claim_and_take(
             0
         }
     };
-    Ok(Some(Taken { key: key.to_string(), size, sha256, pruned }))
+    Ok(Taken { key: key.to_string(), size, sha256, pruned })
 }
 
 /// Writes the store into the new directory `scratch`, checks the file, uploads it as `key` and
@@ -209,27 +248,25 @@ pub struct Restored {
 }
 
 /// Loads the backup `source` into `target`, which must be empty: an rqlite with no table, or a
-/// SQLite file that does not exist. `source` is a file on this host when there is one, else a key
-/// in `storage`. Its SHA-256 must be `sha256`, or else the one in the `.sha256` file beside it;
-/// without either, it is refused.
+/// SQLite file that does not exist, with no `-wal`, `-shm` or `-journal` file beside it.
+/// `source` is a file on this host when there is one, else a key in `storage`. Its SHA-256 must
+/// be `sha256`, or else the one in the `.sha256` file beside it; without either, it is refused.
+/// The download and the decompressed database go into a new directory in `scratch`, deleted
+/// after.
 pub async fn restore(
     storage: Option<&Storage>,
     source: &str,
     sha256: Option<&str>,
     target: &Target,
+    scratch: &Path,
 ) -> Result<Restored> {
     match target {
         Target::Rqlite(cfg) => store::require_empty_rqlite(cfg).await?,
-        Target::Sqlite(path) if path.exists() => {
-            bail!("{} exists; restore only into a new SQLite file", path.display())
-        }
-        Target::Sqlite(_) => {}
+        Target::Sqlite(path) => store::require_new_sqlite(path)?,
     }
-    let scratch = std::env::temp_dir().join(format!("seiji-restore-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir(&scratch).with_context(|| format!("creating {}", scratch.display()))?;
-    let restored = restore_with(&scratch, storage, source, sha256, target).await;
-    let _ = std::fs::remove_dir_all(&scratch);
-    restored
+    let scratch = Scratch(scratch.join(format!("seiji-restore-{}", uuid::Uuid::new_v4().simple())));
+    std::fs::create_dir_all(&scratch.0).with_context(|| format!("creating {}", scratch.0.display()))?;
+    restore_with(&scratch.0, storage, source, sha256, target).await
 }
 
 async fn restore_with(

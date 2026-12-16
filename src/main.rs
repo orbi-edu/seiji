@@ -355,6 +355,14 @@ enum ClusterCmd {
         /// The rqlited binary.
         #[arg(long, value_name = "FILE", default_value = "/usr/local/bin/rqlited")]
         rqlited: PathBuf,
+        /// A backup to load into a new rqlite, on a volume whose config has a cluster section
+        /// but whose `<dataDir>/rqlite` is empty or missing: a key in the bucket of `storage`,
+        /// or a file in the container. Refused once the node has Raft state; remove it then.
+        #[arg(long, env = "SEIJI_RESTORE", value_name = "KEY|FILE")]
+        restore: Option<String>,
+        /// The backup's SHA-256; by default the one in the `.sha256` file beside it.
+        #[arg(long, env = "SEIJI_RESTORE_SHA256", value_name = "HEX", requires = "restore")]
+        sha256: Option<String>,
     },
     /// Load a single host's SQLite database into the empty rqlite that `store` names.
     Import {
@@ -952,7 +960,7 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
             let ops = seiji::host::SystemOps { rqlited: node.rqlited };
             seiji::host::init(&ops, &seiji::host::Layout::for_config(&config.config), &args).await
         }
-        ClusterCmd::RunControl { node_id, advertise, ca_dir, base_config, admin, rqlited } => {
+        ClusterCmd::RunControl { node_id, advertise, ca_dir, base_config, admin, rqlited, restore, sha256 } => {
             use tokio::signal::unix::{SignalKind, signal};
             // Before the children start: a stop during the first start waits for it.
             let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
@@ -964,7 +972,7 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
             };
             let seiji = std::env::current_exe().context("finding the seiji binary")?;
             let ops = seiji::container::ContainerOps::new(seiji, rqlited);
-            let args = seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin };
+            let args = seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin, restore, sha256 };
             seiji::container::run(&ops, &seiji::container::layout(&config.config), &args, shutdown).await
         }
     }
@@ -1181,19 +1189,23 @@ async fn cluster_node_change(at: &Target, node: &str, remove: bool) -> Result<()
 
 async fn cluster_backup(at: &Target, cmd: BackupCmd) -> Result<()> {
     match cmd {
-        BackupCmd::Now => {
-            let taken: seiji::backup::Taken = match at {
-                Target::Local { config, store } => {
-                    let storage = config.storage.as_ref().map(seiji::storage::Storage::new).transpose()?;
-                    admin::backup_now(config, store, storage.as_ref()).await?
+        BackupCmd::Now => match at {
+            Target::Local { config, store } => {
+                let storage = config.storage.as_ref().map(seiji::storage::Storage::new).transpose()?;
+                let taken = admin::backup_now(config, store, storage.as_ref()).await?;
+                println!("backed up the store to {}: {} bytes, sha256 {}", taken.key, taken.size, taken.sha256);
+                if taken.pruned > 0 {
+                    println!("deleted {} backups older than backup.keepDays", taken.pruned);
                 }
-                Target::Remote(api) => api.call(Method::POST, "/v1/admin/backups", None).await?,
-            };
-            println!("backed up the store to {}: {} bytes, sha256 {}", taken.key, taken.size, taken.sha256);
-            if taken.pruned > 0 {
-                println!("deleted {} backups older than backup.keepDays", taken.pruned);
             }
-        }
+            Target::Remote(api) => {
+                let started: seiji::backup::Started = api.call(Method::POST, "/v1/admin/backups", None).await?;
+                println!(
+                    "node {} is backing up the store to {}; `seiji cluster backup list --remote` shows when it is done",
+                    started.node, started.key
+                );
+            }
+        },
         BackupCmd::List => {
             let list: Backups = match at {
                 Target::Local { config, store } => admin::backups(config, store).await?,
@@ -1229,7 +1241,7 @@ async fn cluster_restore(config: &Config, source: &str, into: &str, sha256: Opti
     use seiji::backup::Target as Dest;
     let storage = config.storage.as_ref().map(seiji::storage::Storage::new).transpose()?;
     let target = Dest::parse(into, &config.store);
-    let restored = seiji::backup::restore(storage.as_ref(), source, sha256, &target).await?;
+    let restored = seiji::backup::restore(storage.as_ref(), source, sha256, &target, &std::env::temp_dir()).await?;
     let store = &restored.store;
     let at = match &target {
         Dest::Rqlite(_) => format!("rqlite at {into}"),

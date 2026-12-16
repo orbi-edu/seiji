@@ -505,12 +505,17 @@ async fn admin_backups(
     admin_op(&pool, &caller, admin::backups(&pool.config, &pool.store)).await
 }
 
-/// `POST /v1/admin/backups`: this node takes a backup of the store at once.
+/// `POST /v1/admin/backups`: this node claims a backup of the store and answers `202` with its
+/// key, then takes it on a task of its own; `GET` shows how it went.
 async fn admin_backup_now(
     State(pool): State<Arc<Pool>>,
     Extension(AuthedUser(caller)): Extension<AuthedUser>,
 ) -> Response {
-    admin_op(&pool, &caller, admin::backup_now(&pool.config, &pool.store, pool.storage.as_ref())).await
+    let mut res = admin_op(&pool, &caller, admin::start_backup(&pool)).await;
+    if res.status() == StatusCode::OK {
+        *res.status_mut() = StatusCode::ACCEPTED;
+    }
+    res
 }
 
 #[derive(serde::Deserialize)]

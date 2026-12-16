@@ -958,7 +958,7 @@ An existing single host can start the cluster instead: `sudo seiji cluster init 
    docker compose exec control seiji cluster status
    ```
 
-Port 4780 (MCP, the admin API) is published on `127.0.0.1` only, for the tunnel connector or the reverse proxy on the host ([step 11](#11-put-tls-in-front)); 4781, 4782, 4001 and 4002 are for the node network: allow them from the other nodes only. `docker compose down` stops the daemon first (it releases its leases) and then `rqlited`; the volume keeps the node. A later `up` is the same node; it refuses another `SEIJI_NODE_ID` or `SEIJI_ADVERTISE`, and a volume whose config says the node started but whose `/data/state/rqlite` has no Raft state (it would make a new, empty cluster). A first start that stopped before it wrote the config's `cluster` section is started over at the next `up`. Update by changing the image's tag, one release at a time ([Updates](design/cluster.md#updates)).
+Port 4780 (MCP, the admin API) is published on `127.0.0.1` only, for the tunnel connector or the reverse proxy on the host ([step 11](#11-put-tls-in-front)); 4781, 4782, 4001 and 4002 are for the node network: allow them from the other nodes only. `docker compose down` stops the daemon first (it releases its leases) and then `rqlited`; the volume keeps the node. A later `up` is the same node; it refuses another `SEIJI_NODE_ID` or `SEIJI_ADVERTISE`, and a volume whose config says the node started but whose `/data/state/rqlite` has no Raft state (it would make a new, empty cluster), unless it is asked to restore a backup there ([A first node in a container or in Kubernetes](#a-first-node-in-a-container-or-in-kubernetes)). A first start that stopped before it wrote the config's `cluster` section is started over at the next `up`. Update by changing the image's tag, one release at a time ([Updates](design/cluster.md#updates)).
 
 ### The control node in Kubernetes
 
@@ -999,7 +999,7 @@ Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, add
    ```
 5. Let what serves HTTP reach the pod, for the NetworkPolicy: label the ingress controller's or tunnel connector's pods `seiji/entry=true`, and set `change-me-entry` in `base/networkpolicy.yaml` (in your copy or a patch) to their namespace. A proxy of the node network in its own namespace takes `seiji/node-network=true` and `change-me-node-network`. Each rule needs both the namespace's name and the label: a label alone can be set by anyone who may create a pod somewhere. Traffic a sidecar carries arrives inside the pod and needs neither.
 
-A pod that moves keeps its node: the same volume, id and name. It refuses to start on a volume whose config says the node started but whose `<dataDir>/rqlite` has no Raft state: restore that from a backup, or give a new cluster an empty volume (`kubectl -n seiji delete pvc data-seiji-control-0` with the pod gone). A first start that stopped before it wrote the config's `cluster` section is started over at the next start. `kubectl drain` waits on the PodDisruptionBudget: move the pod yourself (`kubectl -n seiji delete pod seiji-control-0`) while the other voters are up. Never scale the StatefulSet: one pod, one vote.
+A pod that moves keeps its node: the same volume, id and name. It refuses to start on a volume whose config says the node started but whose `<dataDir>/rqlite` has no Raft state: restore a backup there with `SEIJI_RESTORE` ([A first node in a container or in Kubernetes](#a-first-node-in-a-container-or-in-kubernetes)), or give a new cluster an empty volume (`kubectl -n seiji delete pvc data-seiji-control-0` with the pod gone). A first start that stopped before it wrote the config's `cluster` section is started over at the next start. `kubectl drain` waits on the PodDisruptionBudget: move the pod yourself (`kubectl -n seiji delete pod seiji-control-0`) while the other voters are up. Never scale the StatefulSet: one pod, one vote.
 
 ### Create a join token
 
@@ -1058,22 +1058,22 @@ sudo -u seiji seiji cluster backup list
 sudo -u seiji seiji cluster backup now
 ```
 
-Both also work from your Mac with `--remote`. Give `<prefix>backups/` a lifecycle rule longer than `backup.keepDays` (30 days by default), not the few days of the builds' rule, and keep the bucket private and encrypted: a backup holds every user's token hash and the whole ledger ([security.md](security.md#backups-of-the-store)). A single host with `storage` backs up its `seiji.db` the same way.
+Both also work from your Mac with `--remote`; there `backup now` returns once the node has claimed the backup, and `backup list` shows when it is `done`. Give `<prefix>backups/` a lifecycle rule longer than `backup.keepDays` (30 days by default), not the few days of the builds' rule, and keep the bucket private and encrypted: a backup holds every user's token hash and the whole ledger ([security.md](security.md#backups-of-the-store)). A single host with `storage` backs up its `seiji.db` the same way.
 
 ### Restore the store from a backup
 
 Restore only when the store itself is gone or wrong: every voter lost its copy, or a mistake was written that must be undone (rqlite copies a mistake to every voter). One lost voter needs no restore: it catches up from the others when it comes back. The restore loads a backup into an empty store; everything written after the backup is lost.
 
-> **Not run on a real host yet:** the tests restore into a new SQLite file and a fresh `rqlited`, from a file and from an S3-compatible bucket, but not with the services and TLS of real nodes. Try the steps on test hosts first.
+> **Not run on a real host yet:** the tests restore into a new SQLite file and a fresh `rqlited`, from a file and from an S3-compatible bucket, but not with the services and TLS of real nodes, nor in a real container. Try the steps on test hosts first.
 
 1. Stop the daemon on every node, so that none writes: `sudo systemctl stop seiji` on Linux, `sudo launchctl bootout system/dev.seiji.daemon` on a Mac. Then stop `rqlited` on every node (`sudo systemctl stop seiji-rqlited`, `sudo launchctl bootout system/dev.seiji.rqlited`).
-2. Pick the backup. With the store gone, list the bucket with your own credentials (`aws s3 ls s3://<bucket>/<prefix>backups/ --recursive`); the newest `<hh>-<node>.sqlite.gz` with its `.sha256` beside it is the last hourly one. With the store still readable, `seiji cluster backup list` shows each key with its state and SHA-256.
+2. Pick the backup. With the store gone, list the bucket with your own credentials (`aws s3 ls s3://<bucket>/<prefix>backups/ --recursive`); the newest `<hh>-<node>.sqlite.gz` with its `.sha256` beside it is the last hourly one, and `<hh><mm><ss>-<node>-<tag>.sqlite.gz` is one taken with `seiji cluster backup now`. With the store still readable, `seiji cluster backup list` shows each key with its state and SHA-256.
 3. On the first node (the one that ran `seiji cluster init`, whose `rqlited` has no `-join`), move its copy of the store aside and start `rqlited` again: on an empty data directory it starts a new cluster with itself as the only voter.
    ```sh
    sudo mv /usr/local/var/seiji/rqlite /usr/local/var/seiji/rqlite.before-restore
    sudo systemctl start seiji-rqlited
    ```
-   On a Mac: `sudo launchctl bootstrap system /Library/LaunchDaemons/dev.seiji.rqlited.plist`. These steps do not cover a first node in a container or in Kubernetes yet: `seiji cluster run-control` refuses a `<dataDir>/rqlite` without Raft state, so it never starts the empty store that the restore needs.
+   On a Mac: `sudo launchctl bootstrap system /Library/LaunchDaemons/dev.seiji.rqlited.plist`. A first node in a container or in Kubernetes does steps 3 and 4 in one start: see [A first node in a container or in Kubernetes](#a-first-node-in-a-container-or-in-kubernetes).
 4. On that node, as the daemon account, restore into it. The config's `store` section gives the URL and the TLS files, and its `storage` section and the daemon account's AWS credentials read the bucket. It checks the SHA-256 and refuses an rqlite that holds anything:
    ```sh
    sudo -u seiji seiji cluster restore seiji/backups/2026/12/15/09-control-1.sqlite.gz --into https://control-1.example.ts.net:4001
@@ -1090,4 +1090,41 @@ Restore only when the store itself is gone or wrong: every voter lost its copy, 
    - **Builds and runs** made after the backup have no row: their objects stay in the bucket until its lifecycle rule. Rows of builds and runs deleted since point at objects that are gone; retention deletes the rows.
    - **Backups** taken after the restored one have no row either: Seiji does not delete them, the bucket's lifecycle rule does.
 
-A single host on SQLite restores into a new file instead: stop the daemon, move `seiji.db`, `seiji.db-wal` and `seiji.db-shm` aside, run `sudo -u seiji seiji cluster restore <backup> --into /usr/local/var/seiji/seiji.db`, and start the daemon. Its first start ends the leases that were active at the backup (`server_restart`).
+A single host on SQLite restores into a new file instead: stop the daemon, move `seiji.db`, `seiji.db-wal` and `seiji.db-shm` (and a `seiji.db-journal`, if there is one) aside, run `sudo -u seiji seiji cluster restore <backup> --into /usr/local/var/seiji/seiji.db`, and start the daemon. The restore refuses while any of these files is still there: SQLite would replay an old WAL or journal into the restored file. Its first start ends the leases that were active at the backup (`server_restart`). Only a single host's backup goes into a SQLite file: a cluster's names its nodes, whose leases a single host would never end, so it is refused (`the backup is a cluster's (nodes …): restore it into an empty rqlite`).
+
+#### A first node in a container or in Kubernetes
+
+`seiji cluster run-control` does steps 3 and 4 in one start with `--restore <backup>` (`SEIJI_RESTORE`; `SEIJI_RESTORE_SHA256` for the checksum when there is no `.sha256` beside the backup). On a volume whose config has its `cluster` section but whose `/data/state/rqlite` is empty or missing, it starts `rqlited` alone as a new single voter with the node's id and addresses, loads the backup into it (refusing a store that holds anything), then starts `seiji serve` as usual. A key is read with the config's `storage` section and the container's AWS credentials; a file must be on the volume. The download and the decompressed database go under `/data/state/run/`, not into the small `/tmp`. A restore that fails stops `rqlited` and empties `/data/state/rqlite` again, so the next start tries again. A start with `--restore` is refused on a node that has Raft state, and on a volume without the node's config (a first start would make a new cluster). The volume must still hold `etc/seiji.json` and `etc/cluster/`.
+
+With Docker Compose:
+
+1. `docker compose stop control`.
+2. If `/data/state/rqlite` is still on the volume, move it aside. The image has no shell, so use another one on the volume (`seiji_data` for the project `seiji`):
+   ```sh
+   docker run --rm --user 10001:10001 -v seiji_data:/data busybox mv /data/state/rqlite /data/state/rqlite.before-restore
+   ```
+3. Add `SEIJI_RESTORE: seiji/backups/2026/12/15/09-control-1.sqlite.gz` to the service's `environment`, then start it and wait for the line `restored …`:
+   ```sh
+   docker compose up -d && docker compose logs -f control
+   ```
+4. Remove `SEIJI_RESTORE` from `compose.yaml` and run `docker compose up -d` again: a later start with it is refused.
+
+In Kubernetes (the one time the StatefulSet is scaled: to stop the pod while the volume changes):
+
+1. `kubectl -n seiji scale statefulset seiji-control --replicas=0`.
+2. If `/data/state/rqlite` is still on the volume, move it aside with a pod that mounts the claim:
+   ```sh
+   kubectl -n seiji run rqlite-aside --rm -i --restart=Never --image=busybox --overrides='{"spec":{"securityContext":{"runAsUser":10001,"runAsGroup":10001},"containers":[{"name":"rqlite-aside","image":"busybox","command":["mv","/data/state/rqlite","/data/state/rqlite.before-restore"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data-seiji-control-0"}}]}}'
+   ```
+3. Set the backup once, start the pod, and wait for the line `restored …`:
+   ```sh
+   kubectl -n seiji set env statefulset/seiji-control SEIJI_RESTORE=seiji/backups/2026/12/15/09-control-1.sqlite.gz
+   kubectl -n seiji scale statefulset seiji-control --replicas=1
+   kubectl -n seiji logs -f seiji-control-0
+   ```
+4. Remove it again; the pod restarts on its new Raft state. A later start with it is refused:
+   ```sh
+   kubectl -n seiji set env statefulset/seiji-control SEIJI_RESTORE-
+   ```
+
+Then go on with step 5 of the runbook above. With `kubectl apply -k` or GitOps, put `SEIJI_RESTORE` in a patch instead, and take the patch out again in step 4.

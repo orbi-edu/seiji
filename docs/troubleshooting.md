@@ -742,7 +742,11 @@ In shared mode on a laptop, the sweep runs as you: it deletes your own simulator
 | `reading /run/secrets/seiji-ca/<file>` | The CA secret is missing a file, or the image's user cannot read it. | Create the Secret with the five files of `seiji cluster ca init` (no root key); with Compose, give them to uid `10001`. |
 | `this volume is node <a>, not <b>` or `node <a> advertises …, not …` | The volume belongs to another node id or other addresses. | Start it with its own id and addresses, or give the new node an empty volume. |
 | `<dir> is left from an earlier start and is not a directory of this container's user` | A first start stopped before it wrote the config, and what it left is not its own (a symlink, another owner). A first start that left its own `cluster/` or `<dataDir>/rqlite` deletes them itself and starts over. | Give the container an empty volume (`kubectl delete pvc data-seiji-control-0` with the pod gone, `docker compose down -v`). |
-| `node <id>: <dataDir>/rqlite has no Raft state (raft.db), but the config says the node started before` | The volume's rqlite data is gone (a restore of the config alone, a deleted directory). `rqlited` would start a new, empty cluster under the old node id. | Restore the volume, or `<dataDir>/rqlite`, from a backup. To make a new cluster instead, give the container an empty volume. |
+| `node <id>: <dataDir>/rqlite has no Raft state (raft.db), but the config says the node started before` | The volume's rqlite data is gone (a restore of the config alone, a deleted directory). `rqlited` would start a new, empty cluster under the old node id. | Start once with `SEIJI_RESTORE` set to a backup ([install.md](install.md#a-first-node-in-a-container-or-in-kubernetes)), or restore the volume. To make a new cluster instead, give the container an empty volume. |
+| `node <id>: <dataDir>/rqlite has Raft state (raft.db): --restore (SEIJI_RESTORE) loads a backup only into a node whose rqlite is empty` | `SEIJI_RESTORE` is still set after a restore that went through, or it is set on a node that has its store. | Remove `SEIJI_RESTORE`. To restore over that state, stop the container and move `<dataDir>/rqlite` aside first. |
+| `node <id>: <dataDir>/rqlite holds files but no Raft state (raft.db): --restore loads a backup only into an empty or missing directory` | Something other than rqlite's state is in the directory. | Move the directory aside, then start again. |
+| `--restore (SEIJI_RESTORE) needs a volume whose config has a cluster section` | The volume is empty or new: a first start would make a new cluster, not restore one. | Give the container the node's volume, which holds `etc/seiji.json` and `etc/cluster/`, or remove `SEIJI_RESTORE`. |
+| `restoring <backup>; <dataDir>/rqlite is empty again: …` | The restore failed (no checksum, a wrong one, no `storage` section or credentials for a key, a backup of a newer schema). `rqlited` stopped and its new directory was deleted. | Fix what the rest of the line says; the next start tries again. |
 | `<file>: dataDir <dir> must be a directory under /data` | The base config (`SEIJI_BASE_CONFIG`) keeps the data off the volume. | Set `dataDir` to `/data/state` (or another directory under `/data`). |
 | `seiji serve ended` or `rqlited ended` | A child stopped; the other was stopped with it. | Read the lines before it; the container starts again on its own. |
 
@@ -806,3 +810,11 @@ In shared mode on a laptop, the sweep runs as you: it deletes your own simulator
 3. `rqlited` and the daemon take the files without a restart; once a majority of voters has one, the store answers, and the hourly renewal takes over. Check with `sudo -u seiji seiji doctor --cluster`.
 
 Sign only for nodes you trust: the command does not check a node's state.
+
+### `cluster restore` refuses the target
+
+| Message | Cause | Fix |
+|---|---|---|
+| `<file> exists; restore only into a new SQLite file, with no -wal, -shm or -journal file beside it` | The SQLite file is there, or a WAL, shared-memory or journal file of an earlier one is beside it: SQLite would replay it into the restored file. | Move `seiji.db`, `seiji.db-wal`, `seiji.db-shm` and `seiji.db-journal` aside, then run it again. |
+| `the backup is a cluster's (nodes <ids>): restore it into an empty rqlite; …` | The backup holds the leases and builds of cluster nodes. A single host on a SQLite file would never end those leases: they would stay active, billed up to now. | Restore it into an empty rqlite ([install.md](install.md#restore-the-store-from-a-backup)). |
+| `rqlite at <url> is not empty: it holds <n> tables and indexes; restore only into an empty rqlite` | The rqlite has a store, or an earlier restore went through. | Run `seiji cluster status` to see which; move the node's `<dataDir>/rqlite` aside and start `rqlited` again for a new, empty one. |

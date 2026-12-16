@@ -809,14 +809,23 @@ pub async fn backups(config: &Config, store: &Store) -> Result<Backups> {
     Ok(Backups { backups: backups.collect(), keep_days: config.backup.keep_days })
 }
 
-/// Takes a backup of the store at once, into the bucket of `storage`.
+const NO_STORAGE: &str = "this node has no storage section: backups go into the bucket of `storage`";
+
+/// Takes a backup of the store at once, into the bucket of `storage` (`seiji cluster backup now`
+/// on the store's host).
 pub async fn backup_now(
     config: &Config,
     store: &Store,
     storage: Option<&crate::storage::Storage>,
 ) -> Result<crate::backup::Taken> {
-    let storage = storage.ok_or_else(|| {
-        AdminError::Conflict("this node has no storage section: backups go into the bucket of `storage`".into())
-    })?;
+    let storage = storage.ok_or_else(|| AdminError::Conflict(NO_STORAGE.into()))?;
     Ok(crate::backup::take_now(config, store, storage).await?)
+}
+
+/// Starts a backup of the store on this node's own task (`POST /v1/admin/backups`).
+pub async fn start_backup(pool: &std::sync::Arc<crate::pool::Pool>) -> Result<crate::backup::Started> {
+    if pool.storage.is_none() {
+        return Err(AdminError::Conflict(NO_STORAGE.into()));
+    }
+    Ok(crate::backup::start_now(pool).await?)
 }

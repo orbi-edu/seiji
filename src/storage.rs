@@ -119,13 +119,17 @@ impl Storage {
     }
 
     /// The key of a backup of the store that node `node` takes at `at` (UTC):
-    /// `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node>.sqlite.gz` for the hourly one, and
-    /// `<prefix>backups/<yyyy>/<mm>/<dd>/<hh><mm><ss>-<node>.sqlite.gz` for one taken on request.
-    pub fn backup_key(&self, at: i64, node: &str, hourly: bool) -> String {
+    /// `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node>.sqlite.gz` for the hourly one (`tag`
+    /// `None`), and `<prefix>backups/<yyyy>/<mm>/<dd>/<hh><mm><ss>-<node>-<tag>.sqlite.gz` for one
+    /// taken on request, whose `tag` keeps apart two backups of one node in one second.
+    pub fn backup_key(&self, at: i64, node: &str, tag: Option<&str>) -> String {
         let t = time::OffsetDateTime::from_unix_timestamp(at).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
         let (date, hour) = (format!("{:04}/{:02}/{:02}", t.year(), t.month() as u8, t.day()), t.hour());
-        let time = if hourly { format!("{hour:02}") } else { format!("{hour:02}{:02}{:02}", t.minute(), t.second()) };
-        format!("{}backups/{date}/{time}-{node}.sqlite.gz", self.prefix)
+        let time = match tag {
+            None => format!("{hour:02}-{node}"),
+            Some(tag) => format!("{hour:02}{:02}{:02}-{node}-{tag}", t.minute(), t.second()),
+        };
+        format!("{}backups/{date}/{time}.sqlite.gz", self.prefix)
     }
 
     /// Uploads the file at `path` as `key`, streaming it. Tries again after a lost connection or

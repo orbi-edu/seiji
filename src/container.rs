@@ -9,6 +9,9 @@
 //! addresses from flags or the environment, no services and no accounts, and the first admin's
 //! token not shown, since container logs are kept: `seiji user rotate-token` in the container
 //! gives one. A later start runs the node its config describes, with the state on the volume.
+//! With `--restore`, a later start on a volume whose `<dataDir>/rqlite` is empty or missing
+//! starts `rqlited` alone as a new single voter, loads the backup into it ([`backup::restore`]),
+//! then runs as usual.
 
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -20,9 +23,11 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use tokio::process::{Child, Command};
 
+use crate::backup;
 use crate::ca;
 use crate::config::{Config, Role, StoreKind, address_host};
 use crate::host::{self, ClusterFiles, GivenCa, HostOps, InitArgs, Layout, Network, RqlitePlan, Service};
+use crate::storage::Storage;
 
 /// How long the daemon gets to release its leases when the container stops (`TimeoutStopSec` of
 /// `deploy/seiji.service`); a stop grace period of the runtime must be longer.
@@ -45,6 +50,11 @@ pub struct RunArgs {
     /// The config to start from on the first start, instead of the built-in one.
     pub base_config: Option<PathBuf>,
     pub admin: String,
+    /// A backup to load into a new rqlite on a later start whose `<dataDir>/rqlite` is empty or
+    /// missing: a key in the bucket of `storage`, or a file in the container.
+    pub restore: Option<String>,
+    /// The backup's SHA-256; by default the one in the `.sha256` file beside it.
+    pub sha256: Option<String>,
 }
 
 /// The layout of a control node whose config is `config_file` (`/data/etc/seiji.json` in the
@@ -216,11 +226,31 @@ pub async fn run(
     };
     if existing.as_ref().is_some_and(|c| c.get("cluster").is_some_and(|v| !v.is_null())) {
         let config = Config::load(&layout.config_file)?;
-        let plan = plan_of(&config, layout, args)?;
-        ops.say(&format!("node {}: the state in {} is this node's; starting it", plan.node_id, etc.display()));
+        let (plan, later) = plan_of(&config, layout, args)?;
+        match later {
+            Later::Run => {
+                ops.say(&format!("node {}: the state in {} is this node's; starting it", plan.node_id, etc.display()))
+            }
+            Later::Restore => ops.say(&format!(
+                "node {}: {} is empty; restoring {} into a new rqlite with this node as its only voter",
+                plan.node_id,
+                plan.data_dir.display(),
+                args.restore.as_deref().unwrap_or_default()
+            )),
+        }
         ops.start_rqlited(&plan).await?;
+        if later == Later::Restore {
+            restore(ops, &config, &plan, args).await?;
+        }
         ops.start_daemon(&layout.config_file, &[]).await?;
     } else {
+        if args.restore.is_some() {
+            bail!(
+                "--restore (SEIJI_RESTORE) needs a volume whose config has a cluster section: on {}, a first start would \
+                 make a new cluster. Remove it, or give the container the node's volume",
+                volume(layout).display()
+            );
+        }
         if existing.is_none() {
             host::write_config(&layout.config_file, &base_config(layout, args.base_config.as_deref())?)?;
         }
@@ -252,6 +282,46 @@ pub async fn run(
 
 /// rqlite's Raft log in its data directory: there once `rqlited` ever started on it.
 const RAFT_LOG: &str = "raft.db";
+
+/// What a later start does with `rqlited` before `seiji serve`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Later {
+    /// Runs it on the node's Raft state.
+    Run,
+    /// Starts it as a new single voter on an empty `<dataDir>/rqlite`, then loads the backup of
+    /// `--restore` into it.
+    Restore,
+}
+
+/// Loads the backup of `--restore` into the new, empty rqlite of `plan`, which this start just
+/// made. On a failure it stops `rqlited` and deletes `<dataDir>/rqlite` again, so that the next
+/// start tries again from nothing.
+async fn restore(ops: &ContainerOps, config: &Config, plan: &RqlitePlan, args: &RunArgs) -> Result<()> {
+    let source = args.restore.as_deref().context("no backup to restore")?;
+    let loaded = async {
+        let storage = config.storage.as_ref().map(Storage::new).transpose()?;
+        let target = backup::Target::Rqlite(config.store.clone());
+        // On the volume: the container's /tmp is small.
+        let scratch = config.data_dir.join("run");
+        backup::restore(storage.as_ref(), source, args.sha256.as_deref(), &target, &scratch).await
+    };
+    match loaded.await {
+        Ok(restored) => {
+            ops.say(&format!(
+                "restored {source} (sha256 {}): the store is as it was at the backup. Remove --restore \
+                 (SEIJI_RESTORE) now: a later start with it is refused. docs/install.md, \"Restore the store \
+                 from a backup\", has what is left to do",
+                restored.sha256
+            ));
+            Ok(())
+        }
+        Err(e) => {
+            ops.stop(Service::Rqlited).await?;
+            std::fs::remove_dir_all(&plan.data_dir).with_context(|| format!("deleting {}", plan.data_dir.display()))?;
+            Err(e.context(format!("restoring {source}; {} is empty again", plan.data_dir.display())))
+        }
+    }
+}
 
 /// The volume: the directory of the config's directory (`/data` for `/data/etc/seiji.json`).
 fn volume(layout: &Layout) -> &Path {
@@ -315,9 +385,10 @@ fn clear_unfinished(ops: &ContainerOps, layout: &Layout, data_dir: &Path) -> Res
 }
 
 /// The `rqlited` of a node that started before: the only voter it was made, or whatever Raft
-/// made of it since, as its data directory says. The given node id and addresses must be the
-/// config's: a volume keeps one Raft identity.
-fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<RqlitePlan> {
+/// made of it since, as its data directory says; or, with `--restore` and an empty or missing
+/// data directory, a new single voter with the same node id and addresses, for the backup. The
+/// given node id and addresses must be the config's: a volume keeps one Raft identity.
+fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<(RqlitePlan, Later)> {
     let node = config.node();
     if args.node_id.as_ref().is_some_and(|id| *id != node.node_id) {
         bail!(
@@ -338,18 +409,33 @@ fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<RqlitePla
         bail!("{} has no rqlite store: not a control node's config", layout.config_file.display());
     }
     let data_dir = config.data_dir.join("rqlite");
-    if !data_dir.join(RAFT_LOG).exists() {
-        bail!(
-            "node {}: {} has no Raft state ({RAFT_LOG}), but the config says the node started before; rqlited would \
-             start a new, empty cluster. Restore the volume (or {}) from a backup; to make a new cluster instead, give \
-             the container an empty volume",
+    let later = match (data_dir.join(RAFT_LOG).exists(), args.restore.is_some()) {
+        (true, false) => Later::Run,
+        (true, true) => bail!(
+            "node {}: {} has Raft state ({RAFT_LOG}): --restore (SEIJI_RESTORE) loads a backup only into a node \
+             whose rqlite is empty. Remove it to start the node on its state; to restore over that state, move {} \
+             aside first",
             node.node_id,
             data_dir.display(),
             data_dir.display()
-        );
-    }
+        ),
+        (false, true) if !empty_or_missing(&data_dir)? => bail!(
+            "node {}: {} holds files but no Raft state ({RAFT_LOG}): --restore loads a backup only into an empty \
+             or missing directory; move it aside first",
+            node.node_id,
+            data_dir.display()
+        ),
+        (false, true) => Later::Restore,
+        (false, false) => bail!(
+            "node {}: {} has no Raft state ({RAFT_LOG}), but the config says the node started before; rqlited would \
+             start a new, empty cluster. Start once with --restore <backup> (SEIJI_RESTORE) to load a backup into a \
+             new rqlite, or restore the volume; to make a new cluster instead, give the container an empty volume",
+            node.node_id,
+            data_dir.display()
+        ),
+    };
     let host = node.advertise.first().and_then(|a| address_host(a)).context("the config advertises no address")?;
-    Ok(RqlitePlan {
+    let plan = RqlitePlan {
         node_id: node.node_id.clone(),
         bind: layout.bind.clone(),
         host: host.to_string(),
@@ -359,7 +445,17 @@ fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<RqlitePla
         voter: true,
         data_dir,
         files: ClusterFiles::new(&layout.cluster_dir),
-    })
+    };
+    Ok((plan, later))
+}
+
+/// Whether the directory `dir` is empty or missing.
+fn empty_or_missing(dir: &Path) -> Result<bool> {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
+    }
 }
 
 /// Waits until `addr` resolves.
@@ -404,7 +500,18 @@ mod tests {
             ca_dir: PathBuf::from("/run/secrets/seiji-ca"),
             base_config: None,
             admin: "admin".into(),
+            restore: None,
+            sha256: None,
         }
+    }
+
+    /// The config of a control node that started before, with its data in `data`.
+    fn later_config(dir: &Path, data: &Path) -> Config {
+        let mut config = base(&data.to_string_lossy());
+        config["cluster"] =
+            json!({ "nodeId": "control-1", "role": "control", "advertise": ["control-1.example.com:4781"] });
+        config["store"] = json!({ "kind": "rqlite", "url": "https://control-1.example.com:4001" });
+        Config::parse(&config.to_string(), dir).unwrap()
     }
 
     #[test]
@@ -455,16 +562,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = volume_layout(dir.path());
         let data = dir.path().join("state");
-        let mut config = base(&data.to_string_lossy());
-        config["cluster"] =
-            json!({ "nodeId": "control-1", "role": "control", "advertise": ["control-1.example.com:4781"] });
-        config["store"] = json!({ "kind": "rqlite", "url": "https://control-1.example.com:4001" });
-        let config = Config::parse(&config.to_string(), dir.path()).unwrap();
+        let config = later_config(dir.path(), &data);
         let err = plan_of(&config, &layout, &args()).unwrap_err().to_string();
         assert!(err.contains("has no Raft state") && err.contains("new, empty cluster"), "{err}");
+        assert!(err.contains("--restore <backup> (SEIJI_RESTORE)"), "{err}");
         std::fs::create_dir_all(data.join("rqlite")).unwrap();
         std::fs::write(data.join("rqlite").join(RAFT_LOG), "").unwrap();
-        let plan = plan_of(&config, &layout, &args()).unwrap();
+        let (plan, later) = plan_of(&config, &layout, &args()).unwrap();
+        assert_eq!(later, Later::Run);
         assert_eq!(
             (plan.node_id.as_str(), plan.host.as_str(), plan.join),
             ("control-1", "control-1.example.com", None)
@@ -478,5 +583,36 @@ mod tests {
         // Without flags, the config's identity is taken as it is.
         let none = RunArgs { node_id: None, advertise: vec![], ..args() };
         plan_of(&config, &layout, &none).unwrap();
+    }
+
+    #[test]
+    fn a_restore_goes_only_into_an_empty_rqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = volume_layout(dir.path());
+        let data = dir.path().join("state");
+        let config = later_config(dir.path(), &data);
+        let asked = RunArgs { restore: Some("seiji/backups/2026/12/15/09-control-1.sqlite.gz".into()), ..args() };
+        // No rqlite directory, or an empty one: a new single voter with the node's identity.
+        let (plan, later) = plan_of(&config, &layout, &asked).unwrap();
+        assert_eq!(later, Later::Restore);
+        assert_eq!(
+            (plan.node_id.as_str(), plan.host.as_str(), plan.join, plan.voter),
+            ("control-1", "control-1.example.com", None, true)
+        );
+        assert_eq!(plan.data_dir, data.join("rqlite"));
+        std::fs::create_dir_all(data.join("rqlite")).unwrap();
+        assert_eq!(plan_of(&config, &layout, &asked).unwrap().1, Later::Restore);
+        // Something else in it: refused, it is not empty.
+        std::fs::write(data.join("rqlite").join("stray"), "").unwrap();
+        let err = plan_of(&config, &layout, &asked).unwrap_err().to_string();
+        assert!(err.contains("holds files but no Raft state"), "{err}");
+        // Raft state: refused, the node runs on its state once --restore is gone.
+        std::fs::write(data.join("rqlite").join(RAFT_LOG), "").unwrap();
+        let err = plan_of(&config, &layout, &asked).unwrap_err().to_string();
+        assert!(err.contains("has Raft state") && err.contains("loads a backup only into a node"), "{err}");
+        assert_eq!(plan_of(&config, &layout, &args()).unwrap().1, Later::Run);
+        // The identity checks come first.
+        let other = RunArgs { node_id: Some("control-2".into()), ..asked };
+        assert!(plan_of(&config, &layout, &other).unwrap_err().to_string().contains("this volume is node control-1"));
     }
 }

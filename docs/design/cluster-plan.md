@@ -1162,7 +1162,8 @@ milestone graph, C6 is done when both are.
     `NET_ADMIN` and `/dev/net/tun`). The base config is read only at the first start: set seats
     and quotas through `SEIJI_BASE_CONFIG` before it (a ConfigMap), since the image has no editor;
     a later change means a new volume or a write through `kubectl exec` with a tool the image
-    lacks (not built). Not built either: backups (K3), a CA rotation in the container.
+    lacks (not built). Not built either: a CA rotation in the container. Backups (K3) restore
+    into a container's first node with `run-control --restore` (`SEIJI_RESTORE`; see K3).
 
 ### K3. Backups
 
@@ -1184,20 +1185,32 @@ milestone graph, C6 is done when both are.
     `backup::hourly(pool, at)` is the tests' seam.
   - Write: rqlite `GET /db/backup?compress&noleader` (the node's own `rqlited`; verified on 10.10
     that a follower serves it, and that `/db/load` does not take gzip), 600 s timeout; SQLite
-    `VACUUM INTO`, then gzip. `backup::check` decompresses it whole (rqlite reports a stream error
-    only in a trailer) and checks the SQLite header before the upload. Dependency: `flate2`
-    (already built through `png`, no new crate in the lock).
+    `VACUUM INTO` on a second, read-only connection of its own (the store's one connection stays
+    free; WAL lets writers go on), then gzip. `backup::check` decompresses it whole (rqlite reports
+    a stream error only in a trailer) and checks the SQLite header before the upload. The scratch
+    directory `<dataDir>/run/backup-<uuid>` is a drop guard (`Scratch`): it goes also when the task
+    is cancelled. Dependency: `flate2` (already built through `png`, no new crate in the lock).
   - Keys: `<prefix>backups/<yyyy>/<mm>/<dd>/<hh>-<node>.sqlite.gz` (UTC; `backup now`:
-    `<hh><mm><ss>-<node>`), and `<key>.sha256` in `sha256sum` form. `finish_backup` applies only
-    while the claim is this node's; else the node deletes its objects. Pruning: only after a
-    backup that went through, by `claimed_at`, objects then row; the store lists what to prune
-    (still no bucket listing, no XML).
+    `<hh><mm><ss>-<node>-<first 8 hex of the claim's UUID>`, so two in one second keep apart), and
+    `<key>.sha256` in `sha256sum` form. `finish_backup` applies only while the claim is this
+    node's; else the node deletes its objects. Pruning: only after a backup that went through, by
+    `claimed_at`, objects then row; the store lists what to prune (still no bucket listing, no XML).
+  - `POST /v1/admin/backups` (`backup::start_now`) claims, answers `202` `{key, node}`, and takes
+    the backup on a spawned task; `backup now --remote` prints the key and points at `backup
+    list`. On the store's host, `backup now` still waits for the upload.
   - Restore: refuses a target that is not empty (an rqlite with any table, as import; a SQLite
-    path that exists, linked with `hard_link` so it never replaces one), a missing or wrong
-    checksum (`--sha256`, else the `.sha256` beside the file or key), a file that is not a whole
-    Seiji database, and a newer schema. No row changes (decision): leases active at the backup end
-    through the paths that exist, at their node's first start (`recover`, `server_restart`) or by
-    the lost-node job (`worker_lost`), billed at `max(last_activity_at, started_at)` (AGENTS 4.4).
+    path that exists, or has a `-wal`, `-shm` or `-journal` beside it, checked in `restore` and
+    again right before the `hard_link`, which never replaces a file), a missing or wrong checksum
+    (`--sha256`, else the `.sha256` beside the file or key), a file that is not a whole Seiji
+    database, and a newer schema. Into SQLite only a single host's backup (decision): one that
+    names a node other than `local` in `nodes`, `leases` or `apps` is refused, since a single host
+    recovers and retains only `local` and runs no lost-node job, so the cluster's active leases
+    would be billed up to now. Ending and adopting them instead was not taken: builds on other
+    nodes' disks would become `local` ones that are not there. `/db/load` streams the file with a
+    600 s timeout of its own (`LOAD_TIMEOUT`); import uses the same path. No row changes
+    (decision): leases active at the backup end through the paths that exist, at their node's
+    first start (`recover`, `server_restart`) or by the lost-node job (`worker_lost`), billed at
+    `max(last_activity_at, started_at)` (AGENTS 4.4).
     The CLI prints what to redo: users, tokens rotated since, nodes joined or removed since (deny
     list), join tokens, the CA. A backup holds its own claim unfinished; `list` shows it
     `unfinished` in a restored store.
@@ -1205,14 +1218,21 @@ milestone graph, C6 is done when both are.
     wildcard arm of `cluster_cmd`); `backup` takes `--remote`.
   - Tests: `tests/backup.rs`; the restore, refusal, claim and route tests use a backup file from
     `Store::write_backup` and need no S3; the bucket tests (hourly upload and restore from a key,
-    one upload per hour, pruning, a damaged object, `backup now|list --remote`) skip without one.
-    CI's rqlite pass gained `--test backup`.
+    one upload per hour, pruning, a damaged object, `backup now|list --remote`, two backups on
+    request at once) skip without one. A silent bucket (`s3::silent`) tests the `202` and that a
+    backup cut short leaves no scratch directory. CI's rqlite pass gained `--test backup`.
+  - **K2 × K3:** `seiji cluster run-control --restore <key|file> [--sha256]` (`SEIJI_RESTORE`,
+    `SEIJI_RESTORE_SHA256`): on a volume whose config has `cluster` and whose `<dataDir>/rqlite`
+    is empty or missing, it starts `rqlited` alone (same node id and addresses, no join), runs
+    `backup::restore` into it with `<dataDir>/run` as scratch (the pod's `/tmp` is a 64 MiB
+    memory volume), then starts `serve`. On a failure it stops `rqlited` and deletes the new
+    directory. Refused on Raft state, on a directory that holds other files, and on a first start.
+    `container::plan_of` returns the decision (`Later::Run` or `Later::Restore`), unit-tested;
+    `tests/join.rs` runs the restore start end to end with `rqlited` and its TLS.
   - Open: no `seiji doctor --cluster` check of backups (age of the last `done`); a backup above
-    5 GiB compressed fails (one `PUT`); the admin API's 60 s client timeout bounds `backup now
-    --remote` on a large store. **K2 × K3:** the runbook restores into a first node that runs
-    `rqlited` as a service; a first node under `seiji cluster run-control` (container,
-    Kubernetes) refuses a `<dataDir>/rqlite` without `raft.db`, so it needs a restore mode (start
-    `rqlited` alone on an empty store, restore, then run as usual) before I2 relies on backups.
+    5 GiB compressed fails (one `PUT`). The container restore needs the volume's config and
+    `cluster/`: a control node whose whole volume is lost has no restore path yet (a first start
+    writes a store, so the restore refuses it). Not run in a real container or pod yet.
   - **I5 (bucket policy additions for backups):** the nodes' role already covers
     `<prefix>backups/*` (`Put`, `Get`, `Delete` on `<prefix>*`). The lifecycle rule must be per
     prefix: `<prefix>apps/` and `<prefix>runs/` at the longest retention plus a margin (8 days),

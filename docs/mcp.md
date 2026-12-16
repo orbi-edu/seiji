@@ -1885,7 +1885,7 @@ Every [rollout](concepts.md#rollouts), the newest first, as `seiji cluster updat
 {"backups": [{"key": "seiji/backups/2026/12/15/09-mac-a.sqlite.gz", "node": "mac-a", "state": "done", "claimed_at": 1797238837, "size": 48211, "sha256": "3b7e…", "error": null}], "keep_days": 30}
 ```
 
-`state` is `done`, `failed`, `taking` or `unfinished`; `size` and `sha256` are those of the compressed file, `null` until it is uploaded; `keep_days` is the answering node's `backup.keepDays`. `POST` makes the answering node take a backup at once, as `seiji cluster backup now`, and answers when it is in the bucket: `{"key": "…", "size": 48211, "sha256": "3b7e…", "pruned": 0}`, where `pruned` counts the backups older than `backup.keepDays` it deleted. No body. A node without `storage` answers `409`; a failed backup `500`. No route downloads or restores a backup ([`seiji cluster restore`](cli.md#seiji-cluster-restore) runs on a host).
+`state` is `done`, `failed`, `taking` or `unfinished`; `size` and `sha256` are those of the compressed file, `null` until it is uploaded; `keep_days` is the answering node's `backup.keepDays`. `POST` makes the answering node claim a backup at once, as `seiji cluster backup now`, and answers `202` with its key and the node's id, `{"key": "seiji/backups/2026/12/15/093012-mac-a-0f3a9c1e.sqlite.gz", "node": "mac-a"}`, before it writes and uploads it on a task of its own: no client timeout or dropped connection stops the upload. `GET` then shows it `taking`, then `done` or `failed` with its error. No body. A node without `storage` answers `409`. No route downloads or restores a backup ([`seiji cluster restore`](cli.md#seiji-cluster-restore) runs on a host).
 
 ### `GET /v1/admin/leases`
 
