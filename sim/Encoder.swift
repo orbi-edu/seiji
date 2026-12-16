@@ -324,8 +324,10 @@ final class Encoder {
             record.append(set)
         }
         // High profiles (100+) carry chroma format and bit depth; 4:2:0 8-bit here.
-        if [100, 110, 122, 144].contains(first[1]) {
-            record.append(contentsOf: [0xFC | 1, 0xF8, 0xF8, 0])
+        let highProfiles: [UInt8] = [100, 110, 122, 144]
+        if highProfiles.contains(first[1]) {
+            let chroma: [UInt8] = [0xFC | 1, 0xF8, 0xF8, 0]
+            record.append(contentsOf: chroma)
         }
         return record
     }
