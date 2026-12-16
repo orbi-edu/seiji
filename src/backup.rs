@@ -145,9 +145,15 @@ async fn take(config: &Config, store: &Store, storage: &Storage, id: &str, key: 
 /// Writes the store into the new directory `scratch`, checks the file, uploads it as `key` and
 /// its SHA-256 file beside it. Returns the file's size and SHA-256.
 async fn upload(store: &Store, storage: &Storage, scratch: &Path, key: &str) -> Result<(i64, String)> {
+    /// One dump at a time on a node: rqlite refuses a second `/db/backup` while one runs
+    /// ("CAS conflict"), for example an hourly backup and a `backup now` together.
+    static DUMP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     std::fs::create_dir_all(scratch).with_context(|| format!("creating {}", scratch.display()))?;
     let file = scratch.join("seiji.sqlite.gz");
-    store.write_backup(&file).await?;
+    {
+        let _one = DUMP.lock().await;
+        store.write_backup(&file).await?;
+    }
     let checked = file.clone();
     let (size, sha256) = tokio::task::spawn_blocking(move || check(&checked)).await.context("checking failed")??;
     storage.put_file(key, &file).await?;
