@@ -14,7 +14,7 @@ name: seiji
 services:
   control:
     # Pin a release.
-    image: ghcr.io/wiljafor1/seiji:latest
+    image: ghcr.io/orbi-edu/seiji:latest
     command: ["seiji", "cluster", "run-control"]
     restart: unless-stopped
     environment:

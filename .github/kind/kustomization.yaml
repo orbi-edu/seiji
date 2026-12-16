@@ -8,7 +8,7 @@ namespace: seiji
 resources:
   - ../../deploy/k8s/base
 images:
-  - name: ghcr.io/wiljafor1/seiji
+  - name: ghcr.io/orbi-edu/seiji
     newName: seiji
     newTag: ci
 patches:

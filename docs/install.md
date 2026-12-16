@@ -196,7 +196,7 @@ Install the binaries of a release, or build them from source. Clone the reposito
 
 ### From a release
 
-Each [release](https://github.com/wiljafor1/seiji/releases) carries these files, each with a `.sha256` file:
+Each [release](https://github.com/orbi-edu/seiji/releases) carries these files, each with a `.sha256` file:
 
 | File | What |
 |---|---|
@@ -210,14 +210,14 @@ A release's tag is `v<version>`, for example `v0.6.0`. Its `seiji --version` pri
 
 1. Clone the repository at the release's tag, and enter it:
    ```sh
-   git clone --branch v0.6.0 https://github.com/wiljafor1/seiji.git
+   git clone --branch v0.6.0 https://github.com/orbi-edu/seiji.git
    ```
    ```sh
    cd seiji
    ```
 2. Download `seiji`, `seiji-sim` and their `.sha256` files:
    ```sh
-   tag=v0.6.0; for name in seiji-$tag-aarch64-apple-darwin seiji-sim-$tag-aarch64-apple-darwin; do for file in $name.tar.gz $name.tar.gz.sha256; do curl -fsSLO https://github.com/wiljafor1/seiji/releases/download/$tag/$file; done; done
+   tag=v0.6.0; for name in seiji-$tag-aarch64-apple-darwin seiji-sim-$tag-aarch64-apple-darwin; do for file in $name.tar.gz $name.tar.gz.sha256; do curl -fsSLO https://github.com/orbi-edu/seiji/releases/download/$tag/$file; done; done
    ```
 3. Check the downloads. Each line must end in `OK`:
    ```sh
@@ -236,7 +236,7 @@ The `.sha256` files only catch a broken download: they are not signed. The relea
 
 1. Download the manifest and its signature:
    ```sh
-   tag=v0.6.0; for file in release-manifest.json release-manifest.json.minisig; do curl -fsSLO https://github.com/wiljafor1/seiji/releases/download/$tag/$file; done
+   tag=v0.6.0; for file in release-manifest.json release-manifest.json.minisig; do curl -fsSLO https://github.com/orbi-edu/seiji/releases/download/$tag/$file; done
    ```
 2. Check the signature with a `seiji` you already trust:
    ```sh
@@ -258,7 +258,7 @@ The manifest's `host` lists the oldest macOS, Xcode and AXe the release supports
    ```
 2. Clone the repository:
    ```sh
-   git clone https://github.com/wiljafor1/seiji.git
+   git clone https://github.com/orbi-edu/seiji.git
    ```
 3. Build it:
    ```sh
@@ -296,7 +296,7 @@ The manifest's `host` lists the oldest macOS, Xcode and AXe the release supports
 
 The image is for the control node of a cluster ([cluster.md](design/cluster.md)), not for a host that runs devices. It holds two binaries: `seiji` and `rqlited` 10.10.2, the replicated store. Every container names its command; a control node's is `seiji cluster run-control`, which starts `rqlited` and `seiji serve` as its children and, on an empty volume, starts the cluster first. [Step 17](#the-control-node-in-a-container) runs it with Docker Compose and [in Kubernetes](#the-control-node-in-kubernetes).
 
-- **Tags:** `ghcr.io/wiljafor1/seiji:<tag>` for each release, for example `:v0.6.0`, and `:latest` for the newest release. Each is built for `linux/amd64` and `linux/arm64`.
+- **Tags:** `ghcr.io/orbi-edu/seiji:<tag>` for each release, for example `:v0.6.0`, and `:latest` for the newest release. Each is built for `linux/amd64` and `linux/arm64`. A release can also copy its version tag to a private AWS ECR repository, for a cluster that cannot pull from GHCR: see [Mirror the image to ECR](#mirror-the-image-to-ecr).
 - **User:** uid and gid `10001`, never root.
 - **Files:** the root filesystem may be read-only. State goes to the `/data` volume (the config at `/data/etc/seiji.json`, which `SEIJI_CONFIG` names, the TLS files in `/data/etc/cluster`, the data in `/data/state`), temporary files to `/tmp`; mount a tmpfs there.
 - **Ports:** 4780 (HTTP: MCP, the admin API), 4781 (node API), 4782 (enrollment), 4001 (rqlite HTTP), 4002 (Raft).
@@ -306,6 +306,25 @@ To build the image yourself, from the clone:
 docker buildx build --platform linux/amd64,linux/arm64 --build-arg SEIJI_COMMIT=$(git rev-parse HEAD) -t seiji .
 ```
 `.github/image-smoke.sh <image> <commit>` runs the checks CI runs on it ([testing.md](testing.md#the-image-and-the-control-node)).
+
+#### Mirror the image to ECR
+
+A Kubernetes cluster that has no credential for GHCR can pull the image from an ECR repository in its own AWS account. The release workflow's `mirror` job copies each release's version tag there, for example `seiji:v0.6.0`, never `:latest`. It runs only on a release, after the `sign` job, so only a release that a reviewer approved reaches ECR. The copy keeps the image's digest, and a tag that ECR already has is skipped, so the repository may use immutable tags.
+
+Set it up once, in the AWS account the cluster pulls from:
+
+1. Create a private ECR repository named `seiji`, with immutable tags.
+2. Create an IAM role that GitHub Actions assumes through OIDC, with this trust:
+   - the audience `sts.amazonaws.com`;
+   - the subject `repo:<owner>/seiji:ref:refs/tags/v*`, and its immutable form `repo:<owner>@*/seiji@*:ref:refs/tags/v*`. Only a run on a release tag gets the role.
+3. Give the role `ecr:GetAuthorizationToken` on `*`, and these actions on the `seiji` repository only: `ecr:BatchCheckLayerAvailability`, `ecr:BatchGetImage`, `ecr:CompleteLayerUpload`, `ecr:DescribeImages`, `ecr:GetDownloadUrlForLayer`, `ecr:InitiateLayerUpload`, `ecr:PutImage` and `ecr:UploadLayerPart`.
+4. Add three repository secrets: `MIRROR_REGISTRY` (`<account>.dkr.ecr.<region>.amazonaws.com`), `MIRROR_AWS_ROLE_ARN` and `MIRROR_AWS_REGION`. Secrets keep the account out of the public logs. Without `MIRROR_REGISTRY`, the job does nothing.
+
+The job copies only the releases published after the setup. To copy an older release, run this once with credentials that may push to the repository:
+```sh
+aws ecr get-login-password | docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com
+docker buildx imagetools create --tag <account>.dkr.ecr.<region>.amazonaws.com/seiji:v0.6.0 ghcr.io/orbi-edu/seiji:v0.6.0
+```
 
 ## 4. Create the daemon account
 
@@ -938,7 +957,7 @@ An existing single host can start the cluster instead: `sudo seiji cluster init 
 
 1. Make the cluster CA, with the binary or the image:
    ```sh
-   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" ghcr.io/wiljafor1/seiji:v0.6.0 seiji cluster ca init --dir /out/secrets
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/out" ghcr.io/orbi-edu/seiji:v0.6.0 seiji cluster ca init --dir /out/secrets
    ```
 2. Move `secrets/root-ca-key.pem` to offline storage and delete it here. Give the other files to the image's user, keys readable by it alone:
    ```sh
@@ -985,7 +1004,7 @@ Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, add
    ```sh
    kubectl create namespace seiji && kubectl -n seiji create secret generic seiji-ca --from-file=secrets/
    ```
-2. Copy an overlay, set its values, pin the image (`kustomize edit set image ghcr.io/wiljafor1/seiji:v0.6.0`), and apply it. For seats, quotas or `publicUrl`, add a patch that mounts a ConfigMap with a `seiji.json` (without `cluster`, `store` and platforms) and sets `SEIJI_BASE_CONFIG` to its path: the first start reads it once.
+2. Copy an overlay, set its values, pin the image (`kustomize edit set image ghcr.io/orbi-edu/seiji:v0.6.0`, or from the ECR mirror: `kustomize edit set image ghcr.io/orbi-edu/seiji=<account>.dkr.ecr.<region>.amazonaws.com/seiji:v0.6.0`), and apply it. For seats, quotas or `publicUrl`, add a patch that mounts a ConfigMap with a `seiji.json` (without `cluster`, `store` and platforms) and sets `SEIJI_BASE_CONFIG` to its path: the first start reads it once.
    ```sh
    kubectl apply -n seiji -k deploy/k8s/overlays/tailscale
    ```

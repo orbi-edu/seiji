@@ -2,10 +2,10 @@
 
 # The control node image: `seiji` and a pinned `rqlited`, for linux/amd64 and linux/arm64. The
 # command picks what runs:
-#   docker run ... ghcr.io/wiljafor1/seiji seiji cluster run-control   (a control node: rqlited and
+#   docker run ... ghcr.io/orbi-edu/seiji seiji cluster run-control   (a control node: rqlited and
 #                                                                         seiji serve, compose.yaml)
-#   docker run ... ghcr.io/wiljafor1/seiji seiji serve -c /config/seiji.json
-#   docker run ... ghcr.io/wiljafor1/seiji rqlited -node-id 1 ... /data/rqlite
+#   docker run ... ghcr.io/orbi-edu/seiji seiji serve -c /config/seiji.json
+#   docker run ... ghcr.io/orbi-edu/seiji rqlited -node-id 1 ... /data/rqlite
 # It runs as uid/gid 10001 and works with a read-only root filesystem: state goes to the /data
 # volume, temporary files to /tmp (a tmpfs).
 #
@@ -65,7 +65,7 @@ RUN mkdir -p /rootfs/etc /rootfs/data \
 # glibc, libgcc and CA certificates; no shell, no package manager.
 FROM gcr.io/distroless/cc-debian12
 ARG SEIJI_COMMIT
-LABEL org.opencontainers.image.source="https://github.com/wiljafor1/seiji" \
+LABEL org.opencontainers.image.source="https://github.com/orbi-edu/seiji" \
       org.opencontainers.image.description="Seiji control node: seiji and rqlited" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="$SEIJI_COMMIT"
