@@ -398,7 +398,9 @@ The first start (no config, or one without a `cluster` section) runs the steps o
 kubectl exec seiji-control-0 -- seiji user rotate-token admin
 ```
 
-A later start (a config with `cluster`) runs the node as its config says: `rqlited` with the same node id, addresses and data, then `seiji serve`. It refuses a `--node-id` or `--advertise` other than the config's: a volume keeps one Raft identity.
+A first start that stopped before it wrote the config's `cluster` section is started over: the next start deletes the `cluster/` and `<dataDir>/rqlite` it left (they hold nothing yet), but only directories of the container's own user, never through a symlink. A base config's `dataDir` must be under the volume (the directory of the config's directory, `/data`).
+
+A later start (a config with `cluster`) runs the node as its config says: `rqlited` with the same node id, addresses and data, then `seiji serve`. It refuses a `--node-id` or `--advertise` other than the config's: a volume keeps one Raft identity. It also refuses a `<dataDir>/rqlite` without Raft state (`raft.db`), where `rqlited` would start a new, empty cluster under the old node id: restore the data from a backup, or give a new cluster an empty volume.
 
 ## Remote mode
 

@@ -1121,25 +1121,48 @@ milestone graph, C6 is done when both are.
   - CI (`image.yml`): every push to main, and PRs on the packaging, `src/host.rs` or
     `src/container.rs`. `image` builds and runs `.github/image-smoke.sh`, then saves the image as
     an artifact for `control-host` and `control-kind` (`.github/control-smoke.sh host|kind`).
-    The kind job applies `.github/kind` (the base, image `seiji:ci`, hostPorts on the node ports,
-    the docker range in the NetworkPolicy); the runner resolves the pod's headless name to the
-    kind node and joins as a replica with `sudo seiji node join`. That job also covers C6b's
-    `node join` on Linux with systemd; `control-host` covers `cluster init --role control`.
-  - Verified locally (colima, arm64): image smoke, `compose.yaml` up/exec/down, both
-    `control-smoke.sh` modes inside the colima VM.
+    The kind job applies `.github/kind` (the base, image `seiji:ci`, the docker range in the
+    NetworkPolicy); the runner routes the ClusterIP of `seiji-node` through the kind node, maps
+    the pod's headless name to it, and joins as a second voter with `sudo seiji node join`; then
+    the pod is deleted again and must come back ready, which needs the runner's vote through
+    `seiji-node` before the pod is ready. That job also covers C6b's `node join` on Linux with
+    systemd; `control-host` covers `cluster init --role control`.
+  - Verified locally (colima, arm64), before the security review: image smoke, `compose.yaml`
+    up/exec/down, both `control-smoke.sh` modes inside the colima VM. The review fixes ran in CI
+    only.
+  - Security review of #66:
+    - Services: the node ports never wait for readiness (a restarted voter is ready only once
+      Raft has a quorum): the headless `seiji-control`, `seiji-node` (ClusterIP, for tunnel routes
+      and proxies; `mesh` routes it) and `seiji-lan` set `publishNotReadyAddresses`; `seiji` is
+      HTTP (4780) only, ready-only.
+    - First start: `clear_unfinished` deletes a `cluster/` and `<dataDir>/rqlite` that a start
+      left before it wrote the config's `cluster` section (only directories of the container's
+      user, never through a symlink), so an interrupted first start is started over instead of a
+      crash loop. A base config's `dataDir` must be under the volume (`container::volume`).
+    - Later start: `plan_of` refuses `<dataDir>/rqlite` without `raft.db` (it would start a new,
+      empty cluster under the old id) with the recovery steps.
+    - `tailscale` overlay: no token in the pod; a projected token volume for the sidecar only;
+      the state Secret made by the overlay, the Role `get`/`update`/`patch` on it alone; the
+      sidecar drops every capability but `NET_ADMIN`/`NET_RAW`, no privilege escalation, image
+      pinned by digest (cloudflared too); `/dev/net/tun` from a device plugin, never
+      `privileged`.
+    - NetworkPolicy: each pod-label rule also names its namespace (`kubernetes.io/metadata.name`,
+      placeholders `change-me-node-network` and `change-me-entry`). PDB:
+      `unhealthyPodEvictionPolicy: AlwaysAllow`.
   - **I2:** pick the overlay of the node network and set the values its `kustomization.yaml`
-    lists (names, Secrets `seiji-tailscale`/`seiji-tunnel`, ranges). The Secret `seiji-ca` holds
-    the five files of `seiji cluster ca init` without `root-ca-key.pem`; feed it from the secrets
-    manager (External Secrets or the like) with those exact keys. Pin the image tag. After the
-    first start, `kubectl exec seiji-control-0 -- seiji user rotate-token admin` for the admin
-    token, then `seiji login` from a Mac. Label the tunnel/ingress pods `seiji/entry=true`. The
-    `mesh` overlay's cloudflared carries only WARP → cluster; Raft and the node API also dial from
-    the control node to the Mesh nodes, so I2 needs a WARP Connector path for 100.96.0.0/12 (or
-    the `tailscale` overlay, whose sidecar needs `NET_ADMIN` and maybe `privileged`). The base
-    config is read only at the first start: set seats and quotas through `SEIJI_BASE_CONFIG`
-    before it (a ConfigMap), since the image has no editor; a later change means a new volume or
-    a write through `kubectl exec` with a tool the image lacks (not built). Not built either:
-    backups (K3), a CA rotation in the container.
+    lists (names, Secrets `seiji-tailscale`/`seiji-tunnel`, ranges, the NetworkPolicy's namespace
+    names). The Secret `seiji-ca` holds the five files of `seiji cluster ca init` without
+    `root-ca-key.pem`; feed it from the secrets manager (External Secrets or the like) with those
+    exact keys. Pin the image tag. After the first start, `kubectl exec seiji-control-0 -- seiji
+    user rotate-token admin` for the admin token, then `seiji login` from a Mac. Label the
+    tunnel/ingress pods `seiji/entry=true` and set `change-me-entry` to their namespace. The
+    `mesh` overlay's cloudflared carries only WARP → cluster (route the ClusterIP of
+    `seiji-node`); Raft and the node API also dial from the control node to the Mesh nodes, so I2
+    needs a WARP Connector path for 100.96.0.0/12 (or the `tailscale` overlay, whose sidecar needs
+    `NET_ADMIN` and `/dev/net/tun`). The base config is read only at the first start: set seats
+    and quotas through `SEIJI_BASE_CONFIG` before it (a ConfigMap), since the image has no editor;
+    a later change means a new volume or a write through `kubectl exec` with a tool the image
+    lacks (not built). Not built either: backups (K3), a CA rotation in the container.
 
 ### K3. Backups
 

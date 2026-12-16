@@ -6,8 +6,9 @@ spec:
   template:
     spec:
       serviceAccountName: seiji-control
-      # The tailscale sidecar writes its state to a Secret through the API.
-      automountServiceAccountToken: true
+      # No token in the seiji container: only the tailscale container mounts one (volume
+      # tailscale-token below), to write its state Secret.
+      automountServiceAccountToken: false
       # The node's own name reaches its own listeners (rqlited, the node API) inside the pod.
       hostAliases:
         - ip: 127.0.0.1
@@ -18,8 +19,8 @@ spec:
             - name: SEIJI_ADVERTISE
               value: seiji-control-0.example.ts.net:4781
         - name: tailscale
-          # Pin a version.
-          image: ghcr.io/tailscale/tailscale:stable
+          # v1.106.6, pinned by digest: bump both together.
+          image: ghcr.io/tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
           env:
             - name: TS_AUTHKEY
               valueFrom:
@@ -34,15 +35,40 @@ spec:
               value: "false"
             - name: TS_EXTRA_ARGS
               value: --advertise-tags=tag:seiji-node
-          # Kernel networking: a tun device and NET_ADMIN. Where the runtime gives containers no
-          # /dev/net/tun, this needs privileged: true instead.
+          # Kernel networking: NET_ADMIN for the tun interface and routes, NET_RAW for its
+          # firewall rules, nothing else. It also needs /dev/net/tun, which not every runtime
+          # gives a container: where it is missing, add it with a device plugin on that node
+          # pool. Do not run this container privileged.
           securityContext:
             runAsUser: 0
             runAsGroup: 0
             runAsNonRoot: false
+            allowPrivilegeEscalation: false
             capabilities:
+              drop: ["ALL"]
               add: ["NET_ADMIN", "NET_RAW"]
+          volumeMounts:
+            - name: tailscale-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
+      volumes:
+        - name: tailscale-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace

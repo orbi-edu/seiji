@@ -23,8 +23,32 @@ spec:
     - name: raft
       port: 4002
 ---
-# The ready pod: HTTP (MCP, the admin API) for the ingress or the tunnel, and the node ports for
-# what an overlay puts in front.
+# The node ports behind one stable address, for what an overlay puts in front (a tunnel route, a
+# proxy). Not ready-only: a restarted pod is ready only once its store answers, which takes Raft
+# from the other voters, so they must reach it before it is ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: seiji-node
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+  ports:
+    - name: node-api
+      port: 4781
+    - name: enrollment
+      port: 4782
+    - name: rqlite
+      port: 4001
+    - name: raft
+      port: 4002
+---
+# HTTP (MCP, the admin API) of the ready pod, for the ingress or the tunnel.
 apiVersion: v1
 kind: Service
 metadata:
@@ -39,11 +63,3 @@ spec:
   ports:
     - name: http
       port: 4780
-    - name: node-api
-      port: 4781
-    - name: enrollment
-      port: 4782
-    - name: rqlite
-      port: 4001
-    - name: raft
-      port: 4002

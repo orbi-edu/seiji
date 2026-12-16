@@ -944,7 +944,7 @@ An existing single host can start the cluster instead: `sudo seiji cluster init 
    ```sh
    sudo chown 10001:10001 secrets/*.pem && sudo chmod 600 secrets/*-key.pem
    ```
-3. In `compose.yaml`, set the node id (`SEIJI_NODE_ID`), the name other nodes reach this host by (`SEIJI_ADVERTISE`, and the same name in `extra_hosts`: inside the container it must reach the container itself), and pin the image's tag. For seats, quotas or `publicUrl`, mount a `seiji.json` without `cluster`, `store` and platforms as `SEIJI_BASE_CONFIG` (the commented `configs` lines); the first start reads it once.
+3. In `compose.yaml`, set the node id (`SEIJI_NODE_ID`), the name other nodes reach this host by (`SEIJI_ADVERTISE`, and the same name in `extra_hosts`: inside the container it must reach the container itself), and pin the image's tag. For seats, quotas or `publicUrl`, mount a `seiji.json` without `cluster`, `store` and platforms as `SEIJI_BASE_CONFIG` (the commented `configs` lines); the first start reads it once. Its `dataDir` must be under `/data`, or the store would not outlive the container.
 4. Start it. The first start runs the steps of `cluster init` and its checks, then serves:
    ```sh
    docker compose up -d && docker compose logs -f control
@@ -958,18 +958,26 @@ An existing single host can start the cluster instead: `sudo seiji cluster init 
    docker compose exec control seiji cluster status
    ```
 
-Port 4780 (MCP, the admin API) is published on `127.0.0.1` only, for the tunnel connector or the reverse proxy on the host ([step 11](#11-put-tls-in-front)); 4781, 4782, 4001 and 4002 are for the node network: allow them from the other nodes only. `docker compose down` stops the daemon first (it releases its leases) and then `rqlited`; the volume keeps the node. A later `up` is the same node; it refuses another `SEIJI_NODE_ID` or `SEIJI_ADVERTISE`. Update by changing the image's tag, one release at a time ([Updates](design/cluster.md#updates)).
+Port 4780 (MCP, the admin API) is published on `127.0.0.1` only, for the tunnel connector or the reverse proxy on the host ([step 11](#11-put-tls-in-front)); 4781, 4782, 4001 and 4002 are for the node network: allow them from the other nodes only. `docker compose down` stops the daemon first (it releases its leases) and then `rqlited`; the volume keeps the node. A later `up` is the same node; it refuses another `SEIJI_NODE_ID` or `SEIJI_ADVERTISE`, and a volume whose config says the node started but whose `/data/state/rqlite` has no Raft state (it would make a new, empty cluster). A first start that stopped before it wrote the config's `cluster` section is started over at the next `up`. Update by changing the image's tag, one release at a time ([Updates](design/cluster.md#updates)).
 
 ### The control node in Kubernetes
 
-[`deploy/k8s/base`](../deploy/k8s/base) is a kustomize base: a StatefulSet of one pod (`seiji-control-0`, non-root, read-only root filesystem, `seccomp` `RuntimeDefault`, every capability dropped), a PersistentVolumeClaim per pod (`data-seiji-control-0`, kept when the StatefulSet goes), a headless Service `seiji-control` and a Service `seiji`, a PodDisruptionBudget that stops a drain from taking the voter away, and a NetworkPolicy. The pod's name is the node id and rqlite's, and the advertised name does not change, so a rescheduled pod keeps its Raft identity.
+[`deploy/k8s/base`](../deploy/k8s/base) is a kustomize base: a StatefulSet of one pod (`seiji-control-0`, non-root, read-only root filesystem, `seccomp` `RuntimeDefault`, every capability dropped, no service account token), a PersistentVolumeClaim per pod (`data-seiji-control-0`, kept when the StatefulSet goes), three Services, a PodDisruptionBudget and a NetworkPolicy. The pod's name is the node id and rqlite's, and the advertised name does not change, so a rescheduled pod keeps its Raft identity.
+
+| Service | Ports | Endpoints |
+|---|---|---|
+| `seiji-control` (headless) | 4781, 4782, 4001, 4002 | the pod, ready or not: its name `seiji-control-0.seiji-control.<namespace>.svc` |
+| `seiji-node` | 4781, 4782, 4001, 4002 | the pod, ready or not, behind one ClusterIP, for a tunnel route or a proxy |
+| `seiji` | 4780 | the ready pod only, for the ingress or the tunnel's public hostname |
+
+The node ports never wait for readiness: a restarted pod is ready only once its store answers, which takes the other voters' Raft votes, so they must reach it first. The PodDisruptionBudget (`maxUnavailable: 0`) makes `kubectl drain` wait on a ready pod; a pod that is not ready (a crash loop) may be evicted (`unhealthyPodEvictionPolicy: AlwaysAllow`), so it never blocks a drain.
 
 | Overlay | Node network | What it adds |
 |---|---|---|
 | none (the base) | the Kubernetes cluster only | the pod's name in the headless Service, `seiji-control-0.seiji-control.<namespace>.svc.cluster.local:4781` |
-| [`tailscale`](../deploy/k8s/overlays/tailscale) | a tailnet | a `tailscale` sidecar (its state in a Secret, so the pod keeps its tailnet name), its ServiceAccount and Role |
-| [`mesh`](../deploy/k8s/overlays/mesh) | Cloudflare Mesh | a `cloudflared` sidecar that routes the Service's address to WARP clients; see the file for the path back to the Mesh nodes |
-| [`lan`](../deploy/k8s/overlays/lan) | a LAN or a peered network | an internal LoadBalancer for the node ports, and its source range in the NetworkPolicy |
+| [`tailscale`](../deploy/k8s/overlays/tailscale) | a tailnet | a `tailscale` sidecar (pinned by digest, `NET_ADMIN` and `NET_RAW` only; it needs `/dev/net/tun`), its state Secret (so the pod keeps its tailnet name), a ServiceAccount whose token only the sidecar mounts, and a Role for that one Secret |
+| [`mesh`](../deploy/k8s/overlays/mesh) | Cloudflare Mesh | a `cloudflared` sidecar; the tunnel routes the ClusterIP of `seiji-node` to WARP clients; see the file for the path back to the Mesh nodes |
+| [`lan`](../deploy/k8s/overlays/lan) | a LAN or a peered network | an internal LoadBalancer for the node ports (ready or not), and its source range in the NetworkPolicy |
 
 Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, address ranges); the repository has no real ones.
 
@@ -989,9 +997,9 @@ Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, add
    ```sh
    kubectl -n seiji exec seiji-control-0 -- seiji user rotate-token admin
    ```
-5. Label what may reach the pod, for the NetworkPolicy: the ingress controller or the tunnel connector that serves HTTP `seiji/entry=true`, a proxy pod of the node network `seiji/node-network=true`. Traffic a sidecar carries arrives inside the pod and needs no label.
+5. Let what serves HTTP reach the pod, for the NetworkPolicy: label the ingress controller's or tunnel connector's pods `seiji/entry=true`, and set `change-me-entry` in `base/networkpolicy.yaml` (in your copy or a patch) to their namespace. A proxy of the node network in its own namespace takes `seiji/node-network=true` and `change-me-node-network`. Each rule needs both the namespace's name and the label: a label alone can be set by anyone who may create a pod somewhere. Traffic a sidecar carries arrives inside the pod and needs neither.
 
-A pod that moves keeps its node: the same volume, id and name. `kubectl drain` waits on the PodDisruptionBudget: move the pod yourself (`kubectl -n seiji delete pod seiji-control-0`) while the other voters are up. Never scale the StatefulSet: one pod, one vote.
+A pod that moves keeps its node: the same volume, id and name. It refuses to start on a volume whose config says the node started but whose `<dataDir>/rqlite` has no Raft state: restore that from a backup, or give a new cluster an empty volume (`kubectl -n seiji delete pvc data-seiji-control-0` with the pod gone). A first start that stopped before it wrote the config's `cluster` section is started over at the next start. `kubectl drain` waits on the PodDisruptionBudget: move the pod yourself (`kubectl -n seiji delete pod seiji-control-0`) while the other voters are up. Never scale the StatefulSet: one pod, one vote.
 
 ### Create a join token
 

@@ -13,6 +13,9 @@ spec:
   type: LoadBalancer
   # The source addresses reach the pod, for the NetworkPolicy.
   externalTrafficPolicy: Local
+  # The other voters reach a restarted pod before it is ready: it is ready only once its store
+  # answers, which takes their Raft votes.
+  publishNotReadyAddresses: true
   # A fixed address, where the cloud takes one here.
   # loadBalancerIP: 192.0.2.10
   loadBalancerSourceRanges: ["192.0.2.0/24"]

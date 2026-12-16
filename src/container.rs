@@ -10,7 +10,7 @@
 //! token not shown, since container logs are kept: `seiji user rotate-token` in the container
 //! gives one. A later start runs the node its config describes, with the state on the volume.
 
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex;
@@ -224,6 +224,7 @@ pub async fn run(
         if existing.is_none() {
             host::write_config(&layout.config_file, &base_config(layout, args.base_config.as_deref())?)?;
         }
+        clear_unfinished(ops, layout, &Config::load(&layout.config_file)?.data_dir)?;
         let first = args.advertise.first().context("the first start needs --advertise or SEIJI_ADVERTISE")?;
         wait_resolves(first).await?;
         let given = GivenCa::in_dir(&args.ca_dir);
@@ -249,8 +250,18 @@ pub async fn run(
     ops.supervise(shutdown).await
 }
 
+/// rqlite's Raft log in its data directory: there once `rqlited` ever started on it.
+const RAFT_LOG: &str = "raft.db";
+
+/// The volume: the directory of the config's directory (`/data` for `/data/etc/seiji.json`).
+fn volume(layout: &Layout) -> &Path {
+    let etc = layout.config_file.parent().unwrap_or(Path::new("/"));
+    etc.parent().unwrap_or(Path::new("/"))
+}
+
 /// The config of the first start: `base`, or a control node's that listens on every interface
-/// (the port is published or behind a Service). Without `cluster` and `store`, which init writes.
+/// (the port is published or behind a Service). Without `cluster` and `store`, which init writes,
+/// and with its `dataDir` on the volume: elsewhere, the store would not outlive the container.
 fn base_config(layout: &Layout, base: Option<&Path>) -> Result<serde_json::Value> {
     let Some(path) = base else {
         let mut config = host::new_control_config(layout);
@@ -266,7 +277,41 @@ fn base_config(layout: &Layout, base: Option<&Path>) -> Result<serde_json::Value
     if ["cluster", "store"].iter().any(|k| config.get(*k).is_some()) {
         bail!("{}: the first start writes cluster and store; leave them out", path.display());
     }
+    let etc = layout.config_file.parent().unwrap_or(Path::new("/"));
+    let parsed = Config::parse(&text, etc).with_context(|| format!("checking {}", path.display()))?;
+    let volume = volume(layout);
+    if !parsed.data_dir.starts_with(volume) || parsed.data_dir == volume || parsed.data_dir == etc {
+        bail!(
+            "{}: dataDir {} must be a directory under {}, the volume, or the store is lost with the container",
+            path.display(),
+            parsed.data_dir.display(),
+            volume.display()
+        );
+    }
     Ok(config)
+}
+
+/// Clears what a first start that stopped before it wrote the config's `cluster` section left:
+/// `cluster/` and `<dataDir>/rqlite`. They hold nothing yet (the store's first write comes
+/// after the config), and `init` refuses to start over them. Only directories of this
+/// container's account go; anything else stops the start.
+fn clear_unfinished(ops: &ContainerOps, layout: &Layout, data_dir: &Path) -> Result<()> {
+    let me = unsafe { libc::geteuid() };
+    for dir in [layout.cluster_dir.clone(), data_dir.join("rqlite")] {
+        let Ok(meta) = dir.symlink_metadata() else { continue };
+        if !meta.is_dir() || meta.uid() != me {
+            bail!(
+                "{} is left from an earlier start and is not a directory of this container's user: give the container an empty volume",
+                dir.display()
+            );
+        }
+        ops.say(&format!(
+            "an earlier first start stopped before it wrote the config: removing {}, which holds nothing yet",
+            dir.display()
+        ));
+        std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+    }
+    Ok(())
 }
 
 /// The `rqlited` of a node that started before: the only voter it was made, or whatever Raft
@@ -292,6 +337,17 @@ fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<RqlitePla
     if config.store.kind != StoreKind::Rqlite {
         bail!("{} has no rqlite store: not a control node's config", layout.config_file.display());
     }
+    let data_dir = config.data_dir.join("rqlite");
+    if !data_dir.join(RAFT_LOG).exists() {
+        bail!(
+            "node {}: {} has no Raft state ({RAFT_LOG}), but the config says the node started before; rqlited would \
+             start a new, empty cluster. Restore the volume (or {}) from a backup; to make a new cluster instead, give \
+             the container an empty volume",
+            node.node_id,
+            data_dir.display(),
+            data_dir.display()
+        );
+    }
     let host = node.advertise.first().and_then(|a| address_host(a)).context("the config advertises no address")?;
     Ok(RqlitePlan {
         node_id: node.node_id.clone(),
@@ -301,7 +357,7 @@ fn plan_of(config: &Config, layout: &Layout, args: &RunArgs) -> Result<RqlitePla
         raft_port: layout.raft_port,
         join: None,
         voter: true,
-        data_dir: config.data_dir.join("rqlite"),
+        data_dir,
         files: ClusterFiles::new(&layout.cluster_dir),
     })
 }
@@ -317,5 +373,110 @@ async fn wait_resolves(addr: &str) -> Result<()> {
             bail!("{addr} does not resolve after {}s", RESOLVE_WAIT.as_secs());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn volume_layout(dir: &Path) -> Layout {
+        let etc = dir.join("etc");
+        std::fs::create_dir_all(&etc).unwrap();
+        layout(&etc.join("seiji.json"))
+    }
+
+    fn base(data_dir: &str) -> serde_json::Value {
+        json!({
+            "dataDir": data_dir,
+            "seats": 3,
+            "capacity": { "ios": 0, "android": 0 },
+            "defaultQuota": { "monthlyMinutes": 1, "maxConcurrent": 1, "maxLeaseMinutes": 1, "idleMinutes": 1 },
+            "isolation": { "mode": "shared" }
+        })
+    }
+
+    fn args() -> RunArgs {
+        RunArgs {
+            node_id: Some("control-1".into()),
+            advertise: vec!["control-1.example.com:4781".into()],
+            ca_dir: PathBuf::from("/run/secrets/seiji-ca"),
+            base_config: None,
+            admin: "admin".into(),
+        }
+    }
+
+    #[test]
+    fn the_base_config_keeps_the_data_on_the_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = volume_layout(dir.path());
+        let file = dir.path().join("base.json");
+        let check = |data_dir: &Path| {
+            std::fs::write(&file, base(&data_dir.to_string_lossy()).to_string()).unwrap();
+            base_config(&layout, Some(&file))
+        };
+        check(&dir.path().join("state")).unwrap();
+        for outside in [PathBuf::from("/var/lib/seiji"), dir.path().to_path_buf(), dir.path().join("etc")] {
+            let err = check(&outside).unwrap_err().to_string();
+            assert!(err.contains("must be a directory under"), "{outside:?}: {err}");
+        }
+        let mut with_store = base(&dir.path().join("state").to_string_lossy());
+        with_store["store"] = json!({ "kind": "sqlite" });
+        std::fs::write(&file, with_store.to_string()).unwrap();
+        assert!(base_config(&layout, Some(&file)).unwrap_err().to_string().contains("leave them out"));
+        // The built-in one listens everywhere, with its data in state/.
+        let builtin = base_config(&layout, None).unwrap();
+        assert_eq!(builtin["listen"]["host"], "0.0.0.0");
+        assert_eq!(builtin["dataDir"], json!(dir.path().join("state")));
+    }
+
+    #[test]
+    fn an_unfinished_first_start_is_cleared_but_only_its_own_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = volume_layout(dir.path());
+        let ops = ContainerOps::new(PathBuf::new(), PathBuf::new());
+        let data = dir.path().join("state");
+        std::fs::create_dir_all(layout.cluster_dir.join("x")).unwrap();
+        std::fs::create_dir_all(data.join("rqlite")).unwrap();
+        std::fs::write(data.join("rqlite").join(RAFT_LOG), "").unwrap();
+        clear_unfinished(&ops, &layout, &data).unwrap();
+        assert!(!layout.cluster_dir.exists() && !data.join("rqlite").exists());
+        clear_unfinished(&ops, &layout, &data).unwrap();
+        // A symlink is not followed or removed.
+        std::os::unix::fs::symlink(dir.path(), &layout.cluster_dir).unwrap();
+        let err = clear_unfinished(&ops, &layout, &data).unwrap_err().to_string();
+        assert!(err.contains("empty volume"), "{err}");
+        assert!(layout.cluster_dir.symlink_metadata().is_ok() && dir.path().join("etc").exists());
+    }
+
+    #[test]
+    fn a_later_start_needs_its_identity_and_its_raft_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = volume_layout(dir.path());
+        let data = dir.path().join("state");
+        let mut config = base(&data.to_string_lossy());
+        config["cluster"] =
+            json!({ "nodeId": "control-1", "role": "control", "advertise": ["control-1.example.com:4781"] });
+        config["store"] = json!({ "kind": "rqlite", "url": "https://control-1.example.com:4001" });
+        let config = Config::parse(&config.to_string(), dir.path()).unwrap();
+        let err = plan_of(&config, &layout, &args()).unwrap_err().to_string();
+        assert!(err.contains("has no Raft state") && err.contains("new, empty cluster"), "{err}");
+        std::fs::create_dir_all(data.join("rqlite")).unwrap();
+        std::fs::write(data.join("rqlite").join(RAFT_LOG), "").unwrap();
+        let plan = plan_of(&config, &layout, &args()).unwrap();
+        assert_eq!(
+            (plan.node_id.as_str(), plan.host.as_str(), plan.join),
+            ("control-1", "control-1.example.com", None)
+        );
+        let mut other = args();
+        other.node_id = Some("control-2".into());
+        assert!(plan_of(&config, &layout, &other).unwrap_err().to_string().contains("this volume is node control-1"));
+        let mut moved = args();
+        moved.advertise = vec!["control-1.example.net:4781".into()];
+        assert!(plan_of(&config, &layout, &moved).unwrap_err().to_string().contains("keeps its addresses"));
+        // Without flags, the config's identity is taken as it is.
+        let none = RunArgs { node_id: None, advertise: vec![], ..args() };
+        plan_of(&config, &layout, &none).unwrap();
     }
 }

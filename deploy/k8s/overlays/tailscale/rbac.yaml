@@ -1,18 +1,24 @@
-# The tailscale sidecar keeps its node state in the Secret seiji-tailscale-state (made on first
-# start) and may touch no other Secret.
+# The tailscale sidecar keeps its node state in the Secret seiji-tailscale-state, made empty here
+# so the Role needs no `create`; it may read and write that Secret and no other. `kubectl apply`
+# leaves the keys tailscale writes into it alone (they were never in the applied object).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: seiji-tailscale-state
+type: Opaque
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: seiji-control
+# Only the tailscale container mounts a token, through its own projected volume.
+automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: seiji-tailscale
 rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create"]
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["seiji-tailscale-state"]

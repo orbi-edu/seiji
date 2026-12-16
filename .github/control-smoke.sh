@@ -7,9 +7,12 @@
 #     `seiji` and `rqlited`, through systemd; the services, /healthz, the admin token, the cluster
 #     checks, and the same node after the services restart.
 #   kind <image>: Kubernetes. A kind cluster (needs kind and kubectl) runs deploy/k8s/base
-#     (.github/kind: the image, and hostPorts for this host), the pod is deleted and the new one
-#     keeps its Raft identity (node id, rqlite's id and address, the data), then this host joins
-#     it from outside with a join token (`sudo seiji node join`, systemd).
+#     (.github/kind: the image, and the docker network in the NetworkPolicy). This host reaches
+#     the pod through the Service seiji-node, by a route to its ClusterIP. The pod is deleted and
+#     the new one keeps its Raft identity (node id, rqlite's id and address, the data); then this
+#     host joins it from outside with a join token (`sudo seiji node join`, systemd) as a second
+#     voter, and the pod is deleted again: it is ready again only if this host's vote reaches it
+#     through the Service before it is ready.
 # Usage: .github/control-smoke.sh host|kind <image>
 set -euo pipefail
 
@@ -107,10 +110,12 @@ kind_test() {
   k rollout status statefulset/seiji-control --timeout=300s
   echo "kind: the control node is ready"
 
-  # This host reaches the pod at the kind node's address (hostPort), by the pod's name.
+  # This host reaches the pod by its name, at the ClusterIP of seiji-node, through the kind node.
   name=seiji-control-0.seiji-control.seiji.svc.cluster.local
   node_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cluster-control-plane")
-  echo "$node_ip $name" | sudo tee -a /etc/hosts >/dev/null
+  svc_ip=$(k get service seiji-node -o jsonpath='{.spec.clusterIP}')
+  sudo ip route add "$svc_ip/32" via "$node_ip"
+  echo "$svc_ip $name" | sudo tee -a /etc/hosts >/dev/null
 
   # A store certificate for curl, from the store CA: rqlited trusts only that one.
   openssl ecparam -name prime256v1 -genkey -noout -out "$tmp/store-client-key.pem"
@@ -125,24 +130,28 @@ kind_test() {
   identity() {
     rqlite /status | jq -c '{id: .store.node_id, addr: .store.addr}'
   }
-  local before after
+  # Deletes the pod and waits for its successor to be ready and its rqlite to answer.
+  reschedule() {
+    local pod_uid uid
+    pod_uid=$(k get pod seiji-control-0 -o jsonpath='{.metadata.uid}')
+    k delete pod seiji-control-0 --wait=true
+    for _ in $(seq 120); do
+      uid=$(k get pod seiji-control-0 -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+      if [ -n "$uid" ] && [ "$uid" != "$pod_uid" ]; then
+        break
+      fi
+      sleep 1
+    done
+    k wait --for=condition=Ready pod/seiji-control-0 --timeout=300s
+    wait=120 wait_ok "https://$name:4001/readyz" --cacert "$tmp/ca/store-ca.pem" --cert "$tmp/store-client.pem" \
+      --key "$tmp/store-client-key.pem"
+  }
+  local before after pvc_uid
   before=$(identity)
   test "$(jq -r .id <<<"$before")" = seiji-control-0
   k exec seiji-control-0 -c seiji -- seiji user add marker >/dev/null
-  pod_uid=$(k get pod seiji-control-0 -o jsonpath='{.metadata.uid}')
   pvc_uid=$(k get pvc data-seiji-control-0 -o jsonpath='{.metadata.uid}')
-
-  k delete pod seiji-control-0 --wait=true
-  for _ in $(seq 120); do
-    uid=$(k get pod seiji-control-0 -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
-    if [ -n "$uid" ] && [ "$uid" != "$pod_uid" ]; then
-      break
-    fi
-    sleep 1
-  done
-  k wait --for=condition=Ready pod/seiji-control-0 --timeout=300s
-  wait_ok "https://$name:4001/readyz" --cacert "$tmp/ca/store-ca.pem" --cert "$tmp/store-client.pem" \
-    --key "$tmp/store-client-key.pem"
+  reschedule
   after=$(identity)
   echo "rqlite before: $before, after: $after"
   test "$before" = "$after"
@@ -165,7 +174,7 @@ kind_test() {
   "isolation": { "mode": "shared" }
 }
 EOF
-  out=$(k exec seiji-control-0 -c seiji -- seiji cluster token create --role device --replica --ttl 10m)
+  out=$(k exec seiji-control-0 -c seiji -- seiji cluster token create --role device --ttl 10m)
   command=$(grep 'seiji node join' <<<"$out" | sed 's/^ *//')
   token=$(sed -n 's/^token (shown once): //p' <<<"$out")
   read -r -a words <<<"$command"
@@ -175,9 +184,17 @@ EOF
   systemctl is-active seiji seiji-rqlited
   k exec seiji-control-0 -c seiji -- seiji cluster nodes | tee "$tmp/nodes.txt"
   grep -E '^ci-host +device +active' "$tmp/nodes.txt"
-  rqlite '/nodes?nonvoters' | jq -e '."ci-host"' >/dev/null
+  rqlite '/nodes?nonvoters' | jq -e '."ci-host".voter == true' >/dev/null
   as_seiji doctor --cluster
-  echo "kind: a host outside the cluster joined the control node with a join token"
+  echo "kind: a host outside the cluster joined the control node with a join token, as a voter"
+
+  # Two voters: the new pod's store needs this host's vote, which reaches it only through
+  # seiji-node while it is not ready.
+  reschedule
+  test "$(identity)" = "$before"
+  as_seiji doctor --cluster --wait 60
+  grep -q marker <<<"$(k exec seiji-control-0 -c seiji -- seiji user list)"
+  echo "kind: with two voters, a restarted pod is reached before it is ready and comes back"
 }
 
 case "$mode" in

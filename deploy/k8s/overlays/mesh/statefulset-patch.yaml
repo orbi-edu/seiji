@@ -15,8 +15,8 @@ spec:
             - name: SEIJI_ADVERTISE
               value: seiji-control-0.mesh.example.com:4781
         - name: cloudflared
-          # Pin a version.
-          image: docker.io/cloudflare/cloudflared:latest
+          # 2026.12.0, pinned by digest: bump both together.
+          image: docker.io/cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
           args: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:2000", "run"]
           env:
             - name: TUNNEL_TOKEN
