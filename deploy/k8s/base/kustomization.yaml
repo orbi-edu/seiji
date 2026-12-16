@@ -1,0 +1,23 @@
+# The control node of a Seiji cluster in Kubernetes (docs/install.md, "Control node in
+# Kubernetes"): a StatefulSet of one pod that runs `seiji cluster run-control` (rqlited and
+# `seiji serve`), its volume, its Services, a PodDisruptionBudget and a NetworkPolicy.
+#
+# Before you apply it, create the Secret `seiji-ca` in the namespace, from the files of
+# `seiji cluster ca init` without the root CA's key (keep that one offline):
+#   kubectl create secret generic seiji-ca --from-file=root-ca.pem --from-file=enrollment-ca.pem \
+#     --from-file=enrollment-ca-key.pem --from-file=store-ca.pem --from-file=store-ca-key.pem
+#
+# The base advertises the pod's name in the headless Service, which only the Kubernetes cluster
+# resolves. Use an overlay (overlays/tailscale, overlays/mesh, overlays/lan) to put the node on
+# the node network that the other nodes share.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - statefulset.yaml
+  - services.yaml
+  - poddisruptionbudget.yaml
+  - networkpolicy.yaml
+images:
+  # Pin a release: kustomize edit set image ghcr.io/wiljafor1/seiji:v0.7.0
+  - name: ghcr.io/wiljafor1/seiji
+    newTag: latest

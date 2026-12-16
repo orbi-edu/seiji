@@ -1,0 +1,36 @@
+# The base as .github/control-smoke.sh runs it in kind: the image built by CI, and the docker
+# network of kind in the NetworkPolicy. The runner, a node outside the cluster, reaches the pod
+# through the Service seiji-node (a route to its ClusterIP via the kind node), as a tunnel or a
+# proxy of an overlay would: so a restarted pod that is not ready yet must still be reachable.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: seiji
+resources:
+  - ../../deploy/k8s/base
+images:
+  - name: ghcr.io/wiljafor1/seiji
+    newName: seiji
+    newTag: ci
+patches:
+  - target:
+      kind: StatefulSet
+      name: seiji-control
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: NetworkPolicy
+      name: seiji-control
+    patch: |-
+      - op: add
+        path: /spec/ingress/-
+        value:
+          from:
+            - ipBlock:
+                cidr: 172.16.0.0/12
+          ports:
+            - port: 4781
+            - port: 4782
+            - port: 4001
+            - port: 4002

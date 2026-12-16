@@ -4,6 +4,7 @@ pub mod ca;
 pub mod client;
 pub mod cluster;
 pub mod config;
+pub mod container;
 pub mod devices;
 pub mod evidence;
 pub mod exec;
