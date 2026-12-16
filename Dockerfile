@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # The control node image: `seiji` and a pinned `rqlited`, for linux/amd64 and linux/arm64. The
-# command picks the binary, so one image runs both containers of a control node:
+# command picks what runs:
+#   docker run ... ghcr.io/wiljafor1/seiji seiji cluster run-control   (a control node: rqlited and
+#                                                                         seiji serve, compose.yaml)
 #   docker run ... ghcr.io/wiljafor1/seiji seiji serve -c /config/seiji.json
 #   docker run ... ghcr.io/wiljafor1/seiji rqlited -node-id 1 ... /data/rqlite
 # It runs as uid/gid 10001 and works with a read-only root filesystem: state goes to the /data
@@ -10,6 +12,7 @@
 # Build: docker buildx build --platform linux/amd64,linux/arm64 --build-arg SEIJI_COMMIT=$(git rev-parse HEAD) .
 # The build stages run on the build host and cross-compile, so no emulation is needed.
 # .dockerignore leaves .git out: SEIJI_COMMIT gives build.rs the commit for `seiji --version`.
+# .dockerignore lists the files the build reads; a new one outside src/ goes there.
 
 # Matches rust-version in Cargo.toml.
 ARG RUST_VERSION=1.89
@@ -72,8 +75,10 @@ COPY --from=rqlite /usr/local/bin/rqlited /usr/local/bin/rqlite /usr/local/bin/
 COPY --from=build /seiji /usr/local/bin/seiji
 USER 10001:10001
 WORKDIR /data
-ENV HOME=/data TMPDIR=/tmp
+# A control node's config, where `seiji cluster run-control` writes it: `seiji user ...` and
+# `seiji cluster ...` run in the container (docker exec, kubectl exec) find it without -c.
+ENV HOME=/data TMPDIR=/tmp SEIJI_CONFIG=/data/etc/seiji.json
 VOLUME ["/data"]
-# seiji's default port, then rqlited's HTTP and Raft ports.
-EXPOSE 4780 4001 4002
+# seiji's HTTP port, the node API, the enrollment endpoint, then rqlited's HTTP and Raft ports.
+EXPOSE 4780 4781 4782 4001 4002
 CMD ["seiji", "--help"]

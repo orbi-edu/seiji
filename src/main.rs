@@ -330,6 +330,32 @@ enum ClusterCmd {
         #[arg(long, default_value = "admin")]
         admin: String,
     },
+    /// The control node in a container (the image's command): the first start on an empty
+    /// volume runs `cluster init` with the CA from secret files; every start then runs rqlited
+    /// and `seiji serve` as children until SIGTERM. The first admin's token is not shown: get
+    /// one with `seiji user rotate-token admin` in the container.
+    RunControl {
+        /// The node id, and rqlite's; from the host name (a pod's name) by default.
+        #[arg(long, env = "SEIJI_NODE_ID")]
+        node_id: Option<String>,
+        /// `host:port` that other nodes reach the node API on, comma-separated or repeated. The
+        /// first host is rqlite's too, and must resolve in the container.
+        #[arg(long, env = "SEIJI_ADVERTISE", value_name = "HOST:PORT", value_delimiter = ',')]
+        advertise: Vec<String>,
+        /// The cluster CA's files, named as `seiji cluster ca init` names them, without the root
+        /// CA's key.
+        #[arg(long, env = "SEIJI_CA_DIR", value_name = "DIR", default_value = "/run/secrets/seiji-ca")]
+        ca_dir: PathBuf,
+        /// The seiji.json to start from on the first start (no cluster, store or platforms).
+        #[arg(long, env = "SEIJI_BASE_CONFIG", value_name = "FILE")]
+        base_config: Option<PathBuf>,
+        /// The first admin user, added to `adminUsers`.
+        #[arg(long, default_value = "admin")]
+        admin: String,
+        /// The rqlited binary.
+        #[arg(long, value_name = "FILE", default_value = "/usr/local/bin/rqlited")]
+        rqlited: PathBuf,
+    },
     /// Load a single host's SQLite database into the empty rqlite that `store` names.
     Import {
         /// The SQLite file, `<dataDir>/seiji.db` of the host.
@@ -920,9 +946,26 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
                 advertise: node.advertise,
                 labels: node.labels.into_iter().collect(),
                 admin,
+                ca: None,
+                show_token: true,
             };
             let ops = seiji::host::SystemOps { rqlited: node.rqlited };
             seiji::host::init(&ops, &seiji::host::Layout::for_config(&config.config), &args).await
+        }
+        ClusterCmd::RunControl { node_id, advertise, ca_dir, base_config, admin, rqlited } => {
+            use tokio::signal::unix::{SignalKind, signal};
+            // Before the children start: a stop during the first start waits for it.
+            let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+            let shutdown = async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = int.recv() => {}
+                }
+            };
+            let seiji = std::env::current_exe().context("finding the seiji binary")?;
+            let ops = seiji::container::ContainerOps::new(seiji, rqlited);
+            let args = seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin };
+            seiji::container::run(&ops, &seiji::container::layout(&config.config), &args, shutdown).await
         }
     }
 }

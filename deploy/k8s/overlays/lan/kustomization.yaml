@@ -1,0 +1,33 @@
+# The control node on a LAN or a peered network: an internal load balancer with a fixed address
+# serves the node ports. Nodes dial the ports rqlite and the node API advertise (4781, 4782, 4001,
+# 4002), so a NodePort (30000-32767) does not fit: the port a node dials must be the pod's.
+#
+# Values to set:
+#   - seiji-control-0.lan.example.com (twice in statefulset-patch.yaml): a DNS name of the load
+#     balancer's address on the LAN
+#   - 192.0.2.0/24 (twice): the addresses of the other nodes
+#   - the annotations of your cloud's internal load balancer, and its fixed address
+#   - change-me-entry in base/networkpolicy.yaml: the namespace of the ingress controller or
+#     tunnel connector that serves HTTP (its pods labeled seiji/entry=true)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - service.yaml
+patches:
+  - path: statefulset-patch.yaml
+  - target:
+      kind: NetworkPolicy
+      name: seiji-control
+    patch: |-
+      - op: add
+        path: /spec/ingress/-
+        value:
+          from:
+            - ipBlock:
+                cidr: 192.0.2.0/24
+          ports:
+            - port: 4781
+            - port: 4782
+            - port: 4001
+            - port: 4002

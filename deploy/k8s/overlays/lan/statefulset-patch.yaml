@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: seiji-control
+spec:
+  template:
+    spec:
+      # The node's own name reaches its own listeners (rqlited, the node API) inside the pod.
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames: ["seiji-control-0.lan.example.com"]
+      containers:
+        - name: seiji
+          env:
+            - name: SEIJI_ADVERTISE
+              value: seiji-control-0.lan.example.com:4781

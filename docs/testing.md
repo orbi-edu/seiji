@@ -5,6 +5,7 @@ This document tells you how to run the checks, what the tests in `tests/` and th
 ## Contents
 
 - [Run the checks](#run-the-checks)
+  - [The image and the control node](#the-image-and-the-control-node)
 - [Test layout](#test-layout)
 - [The tests](#the-tests)
 - [The harness](#the-harness)
@@ -70,6 +71,18 @@ DOCKER_CONTEXT=colima docker run -d --rm --name seiji-minio -p 127.0.0.1:19000:9
 SEIJI_TEST_S3_URL=http://127.0.0.1:19000 cargo test --test storage --test backup
 DOCKER_CONTEXT=colima docker rm -f seiji-minio
 ```
+
+### The image and the control node
+
+`.github/workflows/image.yml` builds the image for linux/amd64 (layers cached in GitHub Actions) on every push to `main`, and on a pull request that changes the packaging (`Dockerfile`, `.dockerignore`, `Cargo.*`, `build.rs`, `compose.yaml`, `deploy/`, the scripts) or `src/host.rs` and `src/container.rs`. It then runs three jobs, the last two on the image the first one saved:
+
+| Job | Script | What it checks |
+|---|---|---|
+| `image` | `.github/image-smoke.sh <image> <commit>` | `seiji --version` names the commit; `rqlited -version`; three `rqlited` containers form a cluster and the image's `seiji serve` keeps its state there (a user it adds is on the third node); `seiji cluster run-control` on an empty volume with the CA files of a secret (no root key) answers `/healthz`, refuses the node API without a certificate and answers `/node/v1/ping` with one of the enrollment CA, logs no admin token, and `seiji user rotate-token admin` in the container gives one the admin API takes; after `docker stop` (the daemon stops first) and a new container on the volume, the same node and token |
+| `control-host` | `.github/control-smoke.sh host <image>` | the plain host: the image's `seiji` and `rqlited` installed on the runner, the daemon account, `sudo seiji cluster init --role control --network lan`; both systemd units active, `/healthz`, the printed admin token on the admin API, the root CA key root's (`600`); after `systemctl restart` of both, `seiji doctor --cluster` passes |
+| `control-kind` | `.github/control-smoke.sh kind <image>` | Kubernetes: a kind cluster runs `deploy/k8s/base` through `.github/kind` (the image, and the docker range in the NetworkPolicy); the runner reaches the pod through the ClusterIP of `seiji-node` (a route through the kind node). After `kubectl delete pod`, the new pod has the same rqlite node id and Raft address (`/status`, with a store certificate the script signs), the same PersistentVolumeClaim and the user made before. Then the runner joins it from outside with a join token as a second voter (`sudo seiji node join`, systemd): `seiji cluster nodes` shows it `active`, rqlite lists it as a voter, `seiji doctor --cluster` passes. The pod is deleted once more: with two voters it is ready again only if the runner's vote reaches it through `seiji-node` before it is ready |
+
+The scripts need docker, curl, jq and openssl; `control-smoke.sh` also sudo and systemd, and kind and kubectl for `kind`. It changes the host (an account, units, `/usr/local`, `/etc/hosts`, a route): run it on a CI runner or a throwaway Linux VM, never on a host you keep. On a Mac with colima, run it inside the VM (`colima ssh`, with `TMPDIR=/tmp`) and undo its changes after.
 
 ## Test layout
 
@@ -237,7 +250,7 @@ The first three tests start a control node `control-a` with [`start_nodes`](#sta
 | `the_enrollment_endpoint_checks_the_token_first_and_names_only_free_hosts` | A made-up token with a body that is not valid gets `403`, not `400`: the token comes first. A wildcard host gets `400`; the enrollment endpoint's host, another node's host, another node's id (in another case), a host named like the new node by another node, all get `409`, and none takes a use. With the enrollment CA's key gone the answer is `500 ... the node failed; its log says why`, without the file's name |
 | `a_renewal_that_stopped_between_its_files_is_finished_at_the_next_start` | `join::finish_key_swap` drops a `<keyFile>.next` that does not match the certificate and keeps the old pair; with the new certificate in place and its key in `.next` (the old key still in `keyFile`, a pair `node_api::Client` refuses), it moves the key in place |
 
-The last six tests run the root commands of `src/host.rs` against `FakeOps`, a `HostOps` of the test: a node's daemon is a node of the harness in this process (`start_node`), `rqlited` runs only with `SEIJI_TEST_STORE=rqlite` (with the arguments of `RqlitePlan`, so its TLS, `-join` and node id are the real ones; else the nodes share the SQLite file of one data directory), tenant accounts are only recorded, and the `seiji` children run as the test's account. Each node has its own directory and free loopback ports (`layout`); the control node `control-a` advertises `127.0.0.1`, a joining node `localhost`, so no two nodes claim one host.
+The next six tests run the root commands of `src/host.rs` against `FakeOps`, a `HostOps` of the test: a node's daemon is a node of the harness in this process (`start_node`), `rqlited` runs only with `SEIJI_TEST_STORE=rqlite` (with the arguments of `RqlitePlan`, so its TLS, `-join` and node id are the real ones; else the nodes share the SQLite file of one data directory), tenant accounts are only recorded, and the `seiji` children run as the test's account. Each node has its own directory and free loopback ports (`layout`); the control node `control-a` advertises `127.0.0.1`, a joining node `localhost`, so no two nodes claim one host.
 
 | Test | What it checks |
 |---|---|
@@ -247,6 +260,12 @@ The last six tests run the root commands of `src/host.rs` against `FakeOps`, a `
 | `doctor_cluster_reports_a_missing_peer_and_an_expiring_certificate` | On a fresh cluster every check is `ok`. With a node `ghost` that answers nowhere and whose newest certificate expires in 2 h, `doctor_cluster` fails `peer ghost (active) answers on none of its addresses`, warns that its certificate expires in 2h and of the version skew; `seiji doctor --cluster` exits 1 |
 | `init_on_a_single_host_imports_its_database_under_the_new_node_id` | On rqlite only (skipped otherwise). `cluster init --role device` on a host with a `seiji.db` stops the daemon, starts `rqlited`, imports the file and makes no new admin: the user keeps its token, the host's build belongs to the new node id, and the device node holds `cluster.enrollment` |
 | `a_signer_issues_store_certificates_without_the_store` | A store-certificate request while the store answers leaves `admitted.json` on the signer. `seiji cluster store-cert mac-b --csr …` prints a certificate that chains to the store CA, is for mac-b's store key and names it; `--days 2` lasts at most 2 days; an unknown node needs `--advertise`. On rqlite, with the control node's `rqlited` stopped (no quorum), the signer still issues mac-b's store certificate from `admitted.json` |
+
+The last test runs `seiji cluster run-control` (`src/container.rs`) with the real `ContainerOps`: `rqlited` from `PATH` and the real `seiji` binary as its children. It needs `rqlited` and skips without it, on both passes.
+
+| Test | What it checks |
+|---|---|
+| `a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it` | The first start on an empty volume, with a base config and the CA files of a secret without the root key, serves `/healthz`; the config has the node id, the base's seats and an rqlite store, `cluster.enrollment` names the enrollment CA and both keys in the secret and none is copied to the volume, no `ca/` directory is made, and the admin user exists. After a stop, another node id on the volume is refused before anything starts; the next start serves the same single node with the user added before |
 
 ### `tests/storage.rs`
 
@@ -446,6 +465,7 @@ The test runs `tern serve` headless, with `tern-plugin/` as a fixture plugin. Th
 | `src/node_api.rs` | `a_peer_in_the_same_site_is_dialed_on_the_lan_first_and_one_elsewhere_last` | `dial_order` keeps a node's order without `site` labels; for a node of the same site it puts private IPs, `.lan` names and `fd7a::` first, for one of another site last, each group in the node's order |
 | `src/forward.rs` | `only_a_home_node_redirect_is_followed_and_it_keeps_the_token_on_tls` | A `307` or `308` with `Seiji-Home-Node` to `https` becomes `wss`; a `302`, or a `307` without the header, is not followed; plain `http` only to the same host from a `ws` tunnel; from `wss` to `http`, or to a relative path, is refused |
 | `src/routing.rs` | `a_peer_boot_is_waited_for_as_long_as_the_home_node_boots_plus_a_margin` | The wait for a peer's boot is the node's published `boot_timeout_seconds` of the platform plus 5 minutes |
+| `src/container.rs` | `the_base_config_keeps_the_data_on_the_volume`, `an_unfinished_first_start_is_cleared_but_only_its_own_directories`, `a_later_start_needs_its_identity_and_its_raft_state` | A base config with `dataDir` under the volume passes; one at `/var/lib/seiji`, the volume itself or the config's directory fails with `must be a directory under`, and one with `store` with `leave them out`; the built-in one listens on `0.0.0.0` with its data in `state/`. A left `cluster/` and `<dataDir>/rqlite` are deleted, twice is fine, and a symlink in their place stops the start and stays. A later start without `raft.db` fails (`has no Raft state`, `new, empty cluster`); with it, the plan is the config's node id and first host, no `-join`; another `--node-id` or `--advertise` is refused, none at all takes the config's |
 | `src/updater.rs` | `reads_tool_versions`, `compares_host_requirements` | The version in `sw_vers`, `xcodebuild -version` and `axe --version` output; `>=X.Y` requirements compare numerically (`2.0.10` meets `>=2.0.4`), and another form is an error |
 
 The tests do not wait for time to pass. They move `started_at`, `last_activity_at`, `created_at`, `ended_at` or `heartbeat_at` into the past with `env.db.exec`, a direct `UPDATE` on the store's database (the SQLite file or rqlite), then call `Pool::reap()`, `Pool::retention()` or `Pool::end_lost_nodes()` once. The exceptions are the drain test of `tests/cluster.rs`, which waits 2.2 s for two heartbeats of 1 s, the revocation in `tests/node_api.rs`, which waits for the next deny list read (200 ms), the abandoned boot of `tests/cluster.rs`, which gives the home node 300 ms to see the closed request, then polls for the lease's end, the lost-node tests of `tests/cluster.rs`, which poll up to 10 s for a fence (2 s after the last good heartbeat) and a rejoin (heartbeats of 1 or 2 s), and the long operation of `tests/e2e.rs`, a 3 s run with a 500 ms wait for it to start. The lost-node tests make a node's heartbeats fail with a trigger on `nodes` (`cut_heartbeat`) that refuses a newer `heartbeat_at` for that node only.
@@ -453,6 +473,8 @@ The tests do not wait for time to pass. They move `started_at`, `last_activity_a
 ## The harness
 
 `tests/common/mod.rs` holds the shared code. Each test file declares `mod common;`.
+
+A port for a server that a test starts later (`rqlited`, a node API, an S3 server) comes from `free_port()`, never from binding port 0 and closing it. The kernel can give such a port to another caller or to an outgoing connection before the server binds it. `free_port()` takes ports from 20000–32767, below the kernel's ephemeral range, and never gives out one port twice in a test binary.
 
 ### `setup`, `setup_with` and `setup_on`
 

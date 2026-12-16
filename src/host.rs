@@ -231,7 +231,7 @@ impl RqlitePlan {
 }
 
 /// `host:port`, with brackets around an IPv6 address.
-fn host_port(host: &str, port: u16) -> String {
+pub(crate) fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
@@ -282,15 +282,49 @@ pub struct InitArgs {
     pub labels: BTreeMap<String, String>,
     /// The first admin user, made in a new store.
     pub admin: String,
+    /// The cluster CA to start from (a container's secrets); `None` makes one in
+    /// [`Layout::ca_dir`].
+    pub ca: Option<GivenCa>,
+    /// Show the first admin's token. A container does not: its log is kept, and `seiji user
+    /// rotate-token` gives one instead.
+    pub show_token: bool,
+}
+
+/// The cluster CA's files that `cluster init` starts from instead of making them: the root CA's
+/// certificate (not its key, which stays offline), the enrollment CA and the store CA. The
+/// enrollment CA and both keys are read where they are, so a replaced enrollment CA takes effect
+/// there; the root and the store CA's certificate are copied into [`Layout::cluster_dir`] (the
+/// signer writes `admitted.json` beside the store CA's).
+#[derive(Debug, Clone)]
+pub struct GivenCa {
+    pub root_cert: PathBuf,
+    pub enrollment_cert: PathBuf,
+    pub enrollment_key: PathBuf,
+    pub store_cert: PathBuf,
+    pub store_key: PathBuf,
+}
+
+impl GivenCa {
+    /// The files of `seiji cluster ca init` in `dir`, by their names there, without the root key.
+    pub fn in_dir(dir: &Path) -> Self {
+        GivenCa {
+            root_cert: dir.join(ca::ROOT_CERT),
+            enrollment_cert: dir.join(ca::ENROLLMENT_CERT),
+            enrollment_key: dir.join(ca::ENROLLMENT_KEY),
+            store_cert: dir.join(ca::STORE_CERT),
+            store_key: dir.join(ca::STORE_KEY),
+        }
+    }
 }
 
 /// Starts a cluster on this host, as its first node: the cluster CA in [`Layout::ca_dir`]
-/// (root's alone; the root key stays there for the operator to take offline), the node's key and
-/// certificate, the enrollment CA in the daemon account's [`Layout::cluster_dir`], `rqlited` as
-/// the only voter, `seiji.json` with `cluster` (with `enrollment`: this node enrolls the next
-/// ones) and `store`, the services, and the first admin user, whose token it shows once. On a
-/// device host that already has `<dataDir>/seiji.db`, it loads that file into the new store
-/// instead (`seiji cluster import`), and its users keep their tokens; its daemon stops first.
+/// (root's alone; the root key stays there for the operator to take offline) or the one given in
+/// [`InitArgs::ca`], the node's key and certificate, the enrollment CA in the daemon account's
+/// [`Layout::cluster_dir`], `rqlited` as the only voter, `seiji.json` with `cluster` (with
+/// `enrollment`: this node enrolls the next ones) and `store`, the services, and the first admin
+/// user, whose token it shows once. On a device host that already has `<dataDir>/seiji.db`, it
+/// loads that file into the new store instead (`seiji cluster import`), and its users keep their
+/// tokens; its daemon stops first.
 pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result<()> {
     crate::admin::valid_name(&args.admin)?;
     let node_id = match &args.node_id {
@@ -313,37 +347,66 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
         bail!("a control node runs no devices: remove ios and android from seiji.json, or use --role device");
     }
     let base = Config::parse(&config.to_string(), config_dir(layout)).context("the current seiji.json")?;
-    check_new_dirs(layout, true)?;
+    check_new_dirs(layout, args.ca.is_none())?;
     let advertise = addresses(ops, args.network, &args.advertise, layout.node_api_port).await?;
     let hosts: Vec<String> = advertise.iter().filter_map(|a| address_host(a)).map(str::to_string).collect();
 
-    let ca_files = ca::init(&layout.ca_dir)?;
+    // The root key of a CA made here, which the operator takes offline; none for a given CA.
+    let (given, root_key) = match &args.ca {
+        Some(given) => (given.clone(), None),
+        None => {
+            let m = ca::init(&layout.ca_dir)?;
+            let given = GivenCa {
+                root_cert: m.root_cert,
+                enrollment_cert: m.enrollment_cert,
+                enrollment_key: m.enrollment_key,
+                store_cert: m.store_cert,
+                store_key: m.store_key,
+            };
+            (given, Some(m.root_key))
+        }
+    };
     let read = |p: &Path| std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()));
-    let (enrollment_cert, enrollment_key) = (read(&ca_files.enrollment_cert)?, read(&ca_files.enrollment_key)?);
-    let (store_ca, store_ca_key) = (read(&ca_files.store_cert)?, read(&ca_files.store_key)?);
+    let (enrollment_cert, enrollment_key) = (read(&given.enrollment_cert)?, read(&given.enrollment_key)?);
+    let (store_ca, store_ca_key) = (read(&given.store_cert)?, read(&given.store_key)?);
     let request = ca::node_request(&node_id)?;
     let cert = ca::sign_node(&enrollment_cert, &enrollment_key, &request.csr_pem, &node_id, &hosts)?;
     let store_request = ca::node_request(&node_id)?;
     let store_cert =
         ca::sign_store(&store_ca, &store_ca_key, &store_request.csr_pem, &node_id, &hosts, ca::STORE_DAYS)?;
     let owner = ops.daemon_owner()?;
-    let files = ClusterFiles::new(&layout.cluster_dir);
+    let mut files = ClusterFiles::new(&layout.cluster_dir);
     make_private_dir(&layout.cluster_dir)?;
-    write_new(&files.root, &read(&ca_files.root_cert)?, 0o644, owner)?;
+    write_new(&files.root, &read(&given.root_cert)?, 0o644, owner)?;
     write_new(&files.cert, &cert.chain_pem, 0o644, owner)?;
     write_new(&files.key, &request.key_pem, 0o600, owner)?;
     write_new(&files.store_ca, &store_ca, 0o644, owner)?;
     write_new(&files.store_cert, &store_cert.chain_pem, 0o644, owner)?;
     write_new(&files.store_key, &store_request.key_pem, 0o600, owner)?;
-    write_new(&files.enrollment_cert, &enrollment_cert, 0o644, owner)?;
-    write_new(&files.enrollment_key, &enrollment_key, 0o600, owner)?;
-    write_new(&files.store_ca_key, &store_ca_key, 0o600, owner)?;
-    // The daemon's copies are the only ones: these keys sign node and store certificates there.
-    for key in [&ca_files.enrollment_key, &ca_files.store_key] {
-        std::fs::remove_file(key).with_context(|| format!("deleting {}", key.display()))?;
+    if root_key.is_some() {
+        write_new(&files.enrollment_cert, &enrollment_cert, 0o644, owner)?;
+        write_new(&files.enrollment_key, &enrollment_key, 0o600, owner)?;
+        write_new(&files.store_ca_key, &store_ca_key, 0o600, owner)?;
+        // The daemon's copies are the only ones: these keys sign node and store certificates there.
+        for key in [&given.enrollment_key, &given.store_key] {
+            std::fs::remove_file(key).with_context(|| format!("deleting {}", key.display()))?;
+        }
+    } else {
+        // The given enrollment CA and keys stay where they are (a secret), never copied.
+        files.enrollment_cert = given.enrollment_cert.clone();
+        files.enrollment_key = given.enrollment_key.clone();
+        files.store_ca_key = given.store_key.clone();
     }
     give_dir(&layout.cluster_dir, owner)?;
-    ops.say(&format!("cluster CA in {} (root only)", layout.ca_dir.display()));
+    if root_key.is_some() {
+        ops.say(&format!("cluster CA in {} (root only)", layout.ca_dir.display()));
+    } else {
+        ops.say(&format!(
+            "cluster CA from {} and {}: its keys are read there",
+            given.enrollment_key.display(),
+            given.store_key.display()
+        ));
+    }
     ops.say(&format!("node {node_id}: certificate for {}, in {}", hosts.join(", "), layout.cluster_dir.display()));
 
     let existing = base.db_path();
@@ -389,21 +452,37 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
         if written.isolation.mode == IsolationMode::OsUser {
             ops.provision(&crate::admin::os_user_for(&written, &args.admin))?;
         }
-        say_all(ops, &ops.as_daemon(&strings(&["user", "add", &args.admin, "--config", &path])).await?);
+        let out = ops.as_daemon(&strings(&["user", "add", &args.admin, "--config", &path])).await?;
+        if args.show_token {
+            say_all(ops, &out);
+        } else {
+            ops.say(&format!(
+                "admin user {} added; its token is not shown: `seiji user rotate-token {}` gives one",
+                args.admin, args.admin
+            ));
+        }
     }
     ops.start_daemon(&layout.config_file, &[layout.cluster_dir.clone(), written.data_dir.clone()]).await?;
     check_node(ops, layout).await?;
-    ops.say(&format!(
-        "Move {} off this host and keep it offline: it signs only a new enrollment CA.",
-        ca_files.root_key.display()
-    ));
-    ops.say("next: make a join token for each new host, here or with --remote after `seiji login`:");
-    ops.say("  sudo -u seiji seiji cluster token create --role device --ttl 1h");
+    match root_key {
+        Some(root_key) => {
+            ops.say(&format!(
+                "Move {} off this host and keep it offline: it signs only a new enrollment CA.",
+                root_key.display()
+            ));
+            ops.say("next: make a join token for each new host, here or with --remote after `seiji login`:");
+            ops.say("  sudo -u seiji seiji cluster token create --role device --ttl 1h");
+        }
+        None => {
+            ops.say("next: make a join token for each new host, in this container or with --remote:");
+            ops.say("  seiji cluster token create --role device --ttl 1h");
+        }
+    }
     Ok(())
 }
 
 /// The config of a new control node: no platforms, the example's limits, shared isolation.
-fn new_control_config(layout: &Layout) -> Value {
+pub(crate) fn new_control_config(layout: &Layout) -> Value {
     json!({
         "listen": { "host": "127.0.0.1", "port": 4780 },
         "dataDir": layout.data_dir,
@@ -788,7 +867,7 @@ fn refuse_in_cluster(config: &Value) -> Result<()> {
 
 /// Checks the config and writes it in place, owned by the account that runs the command (root),
 /// mode `644`, through a new file and a rename. Returns it parsed.
-fn write_config(path: &Path, config: &Value) -> Result<Config> {
+pub(crate) fn write_config(path: &Path, config: &Value) -> Result<Config> {
     let text = format!("{}\n", serde_json::to_string_pretty(config)?);
     let dir = path.parent().unwrap_or(Path::new("/"));
     let parsed = Config::parse(&text, dir).context("the new seiji.json")?;

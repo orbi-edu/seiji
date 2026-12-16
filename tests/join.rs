@@ -486,7 +486,7 @@ fn layout(base: &Path, name: &str) -> Layout {
     use std::os::unix::fs::DirBuilderExt;
     let etc = base.join(name);
     std::fs::DirBuilder::new().mode(0o700).create(&etc).unwrap();
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let free = free_port;
     Layout {
         config_file: etc.join("seiji.json"),
         cluster_dir: etc.join("cluster"),
@@ -524,6 +524,8 @@ async fn init_control(base: &Path) -> (Arc<FakeOps>, Layout) {
         advertise: vec![],
         labels: Default::default(),
         admin: "admin".into(),
+        ca: None,
+        show_token: true,
     };
     host::init(&*ops, &layout, &args).await.unwrap();
     (ops, layout)
@@ -848,6 +850,8 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
         advertise: vec![],
         labels: Default::default(),
         admin: "admin".into(),
+        ca: None,
+        show_token: true,
     };
     host::init(&*ops, &layout, &args).await.unwrap();
     let said = ops.said();
@@ -859,4 +863,94 @@ async fn init_on_a_single_host_imports_its_database_under_the_new_node_id() {
     let builds = pool.store.claim_expired_apps("mac-a", i64::MAX, false).await.unwrap();
     assert_eq!(builds.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a_0123456789ab"]);
     assert!(Config::load(&layout.config_file).unwrap().node().enrollment.is_some(), "the device node enrolls");
+}
+
+/// `seiji cluster run-control`, as the image runs it: the first start on an empty volume starts a
+/// cluster from the CA files of a secret (no root key), keeps the keys in the secret and serves;
+/// a later start on the same volume is the same node, with its data, and refuses another id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
+    use seiji::container::{self, ContainerOps, RunArgs};
+    if !db::rqlite_available() {
+        eprintln!("skipped: run-control needs rqlited on PATH");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets");
+    ca::init(&secrets).unwrap();
+    std::fs::remove_file(secrets.join(ca::ROOT_KEY)).unwrap();
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let config_file = dir.path().join("volume/etc/seiji.json");
+    let mut layout = container::layout(&config_file);
+    assert_eq!(layout.data_dir, dir.path().join("volume/state"));
+    layout.bind = "127.0.0.1".into();
+    (layout.node_api_port, layout.enrollment_port, layout.rqlite_port, layout.raft_port) =
+        (free(), free(), free(), free());
+    layout.heartbeat_wait = Duration::from_secs(30);
+    let http = free();
+    let base = dir.path().join("base.json");
+    let base_config = json!({
+        "listen": { "host": "127.0.0.1", "port": http },
+        "dataDir": layout.data_dir,
+        "seats": 3,
+        "capacity": { "ios": 0, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" }
+    });
+    std::fs::write(&base, base_config.to_string()).unwrap();
+    let args = RunArgs {
+        node_id: Some("control-c".into()),
+        advertise: vec![format!("127.0.0.1:{}", layout.node_api_port)],
+        ca_dir: secrets.clone(),
+        base_config: Some(base),
+        admin: "admin".into(),
+    };
+    let start = |args: RunArgs| {
+        let (layout, stop) = (layout.clone(), CancellationToken::new());
+        let ops = ContainerOps::new(env!("CARGO_BIN_EXE_seiji").into(), "rqlited".into());
+        let cancel = stop.clone();
+        let run = tokio::spawn(async move { container::run(&ops, &layout, &args, cancel.cancelled_owned()).await });
+        (run, stop)
+    };
+    let healthy = || async {
+        let until = Instant::now() + Duration::from_secs(90);
+        while reqwest::get(format!("http://127.0.0.1:{http}/healthz")).await.is_err() {
+            assert!(Instant::now() < until, "no /healthz");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    let (run, stop) = start(args.clone());
+    healthy().await;
+    let config = Config::load(&config_file).unwrap();
+    let enrollment = config.node().enrollment.clone().unwrap();
+    assert_eq!((config.node().node_id.as_str(), config.seats), ("control-c", 3));
+    assert_eq!(config.store.kind, seiji::config::StoreKind::Rqlite);
+    // The enrollment CA and the keys are read from the secret; only the root and the store CA's
+    // certificate are copied to the volume.
+    assert_eq!(enrollment.ca_cert_file, secrets.join(ca::ENROLLMENT_CERT));
+    assert_eq!(enrollment.ca_key_file, secrets.join(ca::ENROLLMENT_KEY));
+    assert_eq!(enrollment.store_ca_key_file, secrets.join(ca::STORE_KEY));
+    assert!(!layout.cluster_dir.join(ca::ENROLLMENT_KEY).exists() && !layout.cluster_dir.join(ca::STORE_KEY).exists());
+    assert!(!layout.ca_dir.exists(), "no CA of its own");
+    let users = cli(&config_file, &["user", "list"]).unwrap();
+    assert!(users.contains("admin"), "{users}");
+    cli(&config_file, &["user", "add", "marker"]).unwrap();
+    stop.cancel();
+    run.await.unwrap().unwrap();
+
+    // Another id on this volume is refused before anything starts.
+    let mut other = args.clone();
+    other.node_id = Some("control-d".into());
+    let err = start(other).0.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("this volume is node control-c"), "{err}");
+
+    let (run, stop) = start(args);
+    healthy().await;
+    let users = cli(&config_file, &["user", "list"]).unwrap();
+    assert!(users.contains("marker"), "the data survives: {users}");
+    let nodes = cli(&config_file, &["cluster", "nodes"]).unwrap();
+    assert!(nodes.contains("control-c") && nodes.lines().count() == 2, "one node: {nodes}");
+    stop.cancel();
+    run.await.unwrap().unwrap();
 }

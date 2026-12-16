@@ -1,0 +1,54 @@
+# Who may reach the control node. Mutual TLS is the boundary on the node ports; this narrows who
+# can try. Traffic that a sidecar of the pod carries (overlays/tailscale, overlays/mesh) arrives
+# inside the pod and is not subject to it. Egress stays open: the node dials its peers.
+#
+# The pod-label rules match one namespace each, by name, together with the label: a label alone
+# can be set by anyone who may create pods somewhere. Set the two namespace names
+# (change-me-node-network, change-me-entry) to yours in an overlay, or leave them: then only
+# the address ranges an overlay adds reach the node ports, and nothing reaches HTTP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: seiji-control
+  labels:
+    app.kubernetes.io/name: seiji
+    app.kubernetes.io/component: control
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: seiji
+      app.kubernetes.io/component: control
+  policyTypes: ["Ingress"]
+  ingress:
+    # The pod itself: it reaches its own rqlited and node API by its advertised name.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: seiji
+              app.kubernetes.io/component: control
+    # The node network: node API, enrollment, rqlite HTTP and Raft, from the pods labeled
+    # seiji/node-network=true (a Tailscale or Cloudflare proxy) in that one namespace. An
+    # overlay adds the network's addresses (ipBlock).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: change-me-node-network
+          podSelector:
+            matchLabels:
+              seiji/node-network: "true"
+      ports:
+        - port: 4781
+        - port: 4782
+        - port: 4001
+        - port: 4002
+    # The public entry: HTTP from the ingress controller or the tunnel connector, labeled
+    # seiji/entry=true, in that one namespace.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: change-me-entry
+          podSelector:
+            matchLabels:
+              seiji/entry: "true"
+      ports:
+        - port: 4780

@@ -1,0 +1,37 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: seiji-control
+spec:
+  template:
+    spec:
+      # The node's own name reaches its own listeners (rqlited, the node API) inside the pod.
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames: ["seiji-control-0.mesh.example.com"]
+      containers:
+        - name: seiji
+          env:
+            - name: SEIJI_ADVERTISE
+              value: seiji-control-0.mesh.example.com:4781
+        - name: cloudflared
+          # 2026.12.0, pinned by digest: bump both together.
+          image: docker.io/cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+          args: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:2000", "run"]
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: seiji-tunnel
+                  key: token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi

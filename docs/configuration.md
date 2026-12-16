@@ -530,6 +530,18 @@ A node writes its own certificate and key: every hour `seiji serve` reads the ex
 }
 ```
 
+A control node in a container ([`seiji cluster run-control`](cli.md#seiji-cluster-run-control)) writes the same section, with the enrollment CA and both keys where the secret is mounted, so they never land on the data volume:
+
+```json
+"enrollment": {
+  "listen": "0.0.0.0:4782",
+  "caCertFile": "/run/secrets/seiji-ca/enrollment-ca.pem",
+  "caKeyFile": "/run/secrets/seiji-ca/enrollment-ca-key.pem",
+  "storeCaCertFile": "/data/etc/cluster/store-ca.pem",
+  "storeCaKeyFile": "/run/secrets/seiji-ca/store-ca-key.pem"
+}
+```
+
 ## Full example
 
 This is [`deploy/seiji.example.json`](../deploy/seiji.example.json): ten seats, `os_user` isolation, two iOS models and one Android model.
@@ -646,7 +658,8 @@ The smallest valid file, for a laptop in shared mode with iOS only:
 
 | Variable | Read by | Effect |
 |---|---|---|
-| `SEIJI_CONFIG` | every command that takes `--config` | Path of the config file. `--config` wins over it. `sudo` drops it (`env_reset`), so pass `-c` to commands you run with `sudo`. |
+| `SEIJI_CONFIG` | every command that takes `--config` | Path of the config file. `--config` wins over it. `sudo` drops it (`env_reset`), so pass `-c` to commands you run with `sudo`. The container image sets `/data/etc/seiji.json`, where `seiji cluster run-control` writes the control node's config. |
+| `SEIJI_NODE_ID`, `SEIJI_ADVERTISE`, `SEIJI_CA_DIR`, `SEIJI_BASE_CONFIG` | `seiji cluster run-control` | `--node-id`, `--advertise` (comma-separated), `--ca-dir` and `--base-config` ([cli.md](cli.md#seiji-cluster-run-control)). Only the first start reads them into the config; a later start checks that the node id and the addresses are still the config's. |
 | `RUST_LOG` | `seiji serve`, `seiji doctor`, `seiji updater` | Log filter ([`tracing` `EnvFilter`](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) syntax). Default `seiji=info`. Use `seiji=debug` for more detail, or `seiji=info,rmcp=warn` to also see the MCP library's warnings, such as rejected `Host` headers. The launchd plists set `seiji=info`. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONTAINER_*`, `AWS_EC2_METADATA_DISABLED` | `seiji serve`, with [`storage`](#storage) | Where the bucket's credentials come from ([`storage`](#storage)). |
 
