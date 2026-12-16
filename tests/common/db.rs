@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use seiji::config::{self, StoreKind};
 use seiji::store::Store;
 
+use super::free_port;
+
 /// Whether tests may run on rqlite. Without `rqlited` on `PATH` it prints a note and says no,
 /// unless `SEIJI_TEST_STORE=rqlite` asks for rqlite: then it fails the test.
 pub fn rqlite_available() -> bool {
@@ -222,10 +224,6 @@ async fn front_answer(
         return failed();
     }
     (status, answer).into_response()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 impl Rqlited {

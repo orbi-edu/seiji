@@ -456,6 +456,8 @@ The tests do not wait for time to pass. They move `started_at`, `last_activity_a
 
 `tests/common/mod.rs` holds the shared code. Each test file declares `mod common;`.
 
+A port for a server that a test starts later (`rqlited`, a node API, an S3 server) comes from `free_port()`, never from binding port 0 and closing it. The kernel can give such a port to another caller or to an outgoing connection before the server binds it. `free_port()` takes ports from 20000–32767, below the kernel's ephemeral range, and never gives out one port twice in a test binary.
+
 ### `setup`, `setup_with` and `setup_on`
 
 `setup(ios_capacity)` starts a server with this config, as `seiji serve` does: the store, `cluster::start` (the catalog from the config and the first heartbeat of node `local`) and the router. `setup_with(ios_capacity, extra)` overrides top-level keys with `extra`, for example `{"evidence": {"maxBytesPerUser": 600}}`. With `SEIJI_TEST_STORE=rqlite`, each setup starts its own `rqlited` and sets the `store` section to it; `env.db` is that store (`TestDb`), for statements behind the store's back (`exec`, `exec_batch`, `query_i64`). `setup_on(db, ios_capacity)` runs on a given `TestDb`, for example an `rqlited` behind `Rqlited::front`; the statements behind the store's back go to the node, not to the front.

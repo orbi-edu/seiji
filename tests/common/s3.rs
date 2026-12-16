@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use seiji::config;
 use seiji::storage::Storage;
 
+use super::free_port;
+
 const REGION: &str = "us-east-1";
 
 pub fn access_key() -> String {
@@ -132,10 +134,6 @@ pub fn client(section: &Value) -> Storage {
 /// Whether the bucket of `section` has `key`.
 pub async fn has(section: &Value, key: &str) -> bool {
     client(section).get(key, None).await.unwrap().is_some()
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// The `storage` section of a server that takes connections and never answers: a bucket that

@@ -486,7 +486,7 @@ fn layout(base: &Path, name: &str) -> Layout {
     use std::os::unix::fs::DirBuilderExt;
     let etc = base.join(name);
     std::fs::DirBuilder::new().mode(0o700).create(&etc).unwrap();
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let free = free_port;
     Layout {
         config_file: etc.join("seiji.json"),
         cluster_dir: etc.join("cluster"),
