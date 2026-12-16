@@ -651,7 +651,8 @@ A release's `release-manifest.json` lists every file of the release with its siz
 
 - **The public key** is `release/signing.pub` in the repository. `seiji` pins the file of the commit it is built from: `seiji release verify` uses it when `--key` is not given. Until the operator commits the real key, the file is a placeholder, and a release that is not a dry run fails in its first job.
 - **The secret key** exists only as the secret `RELEASE_SIGNING_KEY` of the GitHub environment `release`, plus an offline copy that the operator keeps. It is never in the repository, never a repository or organization secret, and never on a node.
-- **The environment** `release` has required reviewers, so no release is signed without a second person, and only `v*` tags (and `main`, for a run by hand) may use it. Only the `sign` job of `.github/workflows/release.yml` names it. A dry run uses no environment: it signs with a key made for that run, so it never reaches the release key.
+- **The environment** `release` has required reviewers, and administrators cannot bypass them, so no release is signed until a reviewer approves its `sign` job. Only `v*` tags (and `main`, for a run by hand) may use it. Only the `sign` job of `.github/workflows/release.yml` names it. A dry run uses no environment: it signs with a key made for that run, so it never reaches the release key.
+- **Self-review.** With "Prevent self-review" on, the person who starts a release cannot approve it, so the release needs a second reviewer. A project with one maintainer leaves it off: the approval is then a deliberate step, not a second person. Turn it on once a second reviewer is listed.
 - **No password on the key.** It is made with `minisign -G -W`. A password would be a second secret in the same environment, behind the same reviewers, so it would add nothing there. Encrypt the offline copy instead.
 - **What the signature proves.** That the manifest came from the `sign` job, which a reviewer approved, of the tag's workflow. It does not prove that the code is safe: the reviewer approves the release.
 - **Rotation.** Make a new key pair, replace the secret and `release/signing.pub` together, and release. A binary built before the change pins the old key, so it checks a later release only with `--key`.
@@ -662,7 +663,7 @@ Setting it up, once, as the operator:
    ```sh
    minisign -G -W -f -p release/signing.pub -s seiji-release.key
    ```
-2. In the repository's settings, create the environment `release`: add the required reviewers, turn on "Prevent self-review", and limit its deployment branches and tags to the tag pattern `v*` and the branch `main`.
+2. In the repository's settings, create the environment `release`: add the required reviewers, turn off "Allow administrators to bypass configured protection rules", turn on "Prevent self-review" when there are two reviewers (see Self-review above), and limit its deployment branches and tags to the tag pattern `v*` and the branch `main`.
 3. Add the environment secret `RELEASE_SIGNING_KEY`: the whole content of `seiji-release.key`, both lines.
 4. Commit the new `release/signing.pub` through a pull request.
 5. Check the path with a dry run; it needs neither the key nor a reviewer: `gh workflow run release.yml -f tag=<an existing tag>`. The next published release waits for a reviewer at its `sign` job.
