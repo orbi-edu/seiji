@@ -314,6 +314,8 @@ jobs:
   # MIRROR_AWS_ROLE_ARN and MIRROR_AWS_REGION are set: secrets keep them masked in the logs of
   # this public repository. `imagetools create` copies the index as it is, so the digest stays
   # the same; a tag the mirror already has is skipped, so the repository may use immutable tags.
+  # The AWS role trusts only runs on a release tag, so a run started by hand from a branch skips
+  # the copy with a warning: start it with `--ref <tag>` (the same tag as `-f tag=`) instead.
   mirror:
     needs: [image, sign]
     if: github.event_name == 'release' || !inputs.dry_run
@@ -328,10 +330,12 @@ jobs:
         env:
           MIRROR_REGISTRY: ${{ secrets.MIRROR_REGISTRY }}
         run: |
-          if [ -n "$MIRROR_REGISTRY" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ -z "$MIRROR_REGISTRY" ]; then
             echo "no MIRROR_REGISTRY secret: nothing to mirror"
+          elif [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "::warning::the mirror's AWS role trusts only release tags; this run is on $GITHUB_REF, so $TAG is not mirrored. Run it with --ref $TAG."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: docker/setup-buildx-action@v3
         if: steps.mirror.outputs.enabled == 'true'

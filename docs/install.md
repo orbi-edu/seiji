@@ -320,6 +320,8 @@ Set it up once, in the AWS account the cluster pulls from:
 3. Give the role `ecr:GetAuthorizationToken` on `*`, and these actions on the `seiji` repository only: `ecr:BatchCheckLayerAvailability`, `ecr:BatchGetImage`, `ecr:CompleteLayerUpload`, `ecr:DescribeImages`, `ecr:GetDownloadUrlForLayer`, `ecr:InitiateLayerUpload`, `ecr:PutImage` and `ecr:UploadLayerPart`.
 4. Add three repository secrets: `MIRROR_REGISTRY` (`<account>.dkr.ecr.<region>.amazonaws.com`), `MIRROR_AWS_ROLE_ARN` and `MIRROR_AWS_REGION`. Secrets keep the account out of the public logs. Without `MIRROR_REGISTRY`, the job does nothing.
 
+The role trusts only runs on a release tag. A run of the release workflow started by hand mirrors only when it starts from that tag: `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z -f dry_run=false`. Started from a branch, the job skips the copy with a warning.
+
 The job copies only the releases published after the setup. To copy an older release, run this once with credentials that may push to the repository:
 ```sh
 aws ecr get-login-password | docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com
