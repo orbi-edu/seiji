@@ -14,7 +14,8 @@ env:
 
 jobs:
   check:
-    # macOS builds everything: iOS, Android and the root helpers.
+    # macOS builds everything: iOS, Android, the root helpers and the screen helper seiji-sim,
+    # with the same command as the release.
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +29,11 @@ jobs:
         run: cargo clippy --all-targets --locked
       - name: Test
         run: cargo test --locked
+      - name: Screen helper
+        run: |
+          mkdir -p target
+          swiftc -O -swift-version 5 -o target/seiji-sim sim/*.swift -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework IOSurface -framework Accelerate
+          target/seiji-sim --version
 
   linux:
     # Linux builds the Android path (the simulators' preferences table is left out), tests the root

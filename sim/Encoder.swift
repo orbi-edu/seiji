@@ -312,7 +312,8 @@ final class Encoder {
         }
         guard let first = sps.first, first.count >= 4, !pps.isEmpty, sps.count <= 31,
               pps.count <= 255 else { return nil }
-        var record = Data([1, first[1], first[2], first[3], 0xFC | 3, 0xE0 | UInt8(sps.count)])
+        let header: [UInt8] = [1, first[1], first[2], first[3], 0xFC | 3, 0xE0 | UInt8(sps.count)]
+        var record = Data(header)
         for set in sps {
             record.append(UInt8(set.count >> 8)); record.append(UInt8(set.count & 0xFF))
             record.append(set)
