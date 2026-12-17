@@ -1121,14 +1121,14 @@ Pick the node id the single host will join with, for example `mac-1`. Its leases
    EOF
    ```
    ```sh
-   kubectl -n seiji wait --for=condition=Ready pod/seiji-import && kubectl -n seiji exec seiji-import -- mkdir -p /data/import && kubectl -n seiji cp seiji.db seiji-import:/data/import/seiji.db && kubectl -n seiji delete pod seiji-import
+   kubectl -n seiji wait --for=condition=Ready pod/seiji-import && kubectl -n seiji exec seiji-import -- mkdir -p /data/import && kubectl -n seiji cp seiji.db seiji-import:/data/import/seiji.db && { [ ! -e seiji.db-wal ] || kubectl -n seiji cp seiji.db-wal seiji-import:/data/import/seiji.db-wal; } && kubectl -n seiji delete pod seiji-import
    ```
 4. Start the control node for the first time with `SEIJI_IMPORT` (the file) and `SEIJI_IMPORT_NODE` (the node id of step 1's host). With Docker Compose, add both to the service's `environment`, then start it as in step 4 of the container way:
    ```yaml
    SEIJI_IMPORT: /data/import/seiji.db
    SEIJI_IMPORT_NODE: mac-1
    ```
-   In Kubernetes, add a patch to your overlay's `kustomization.yaml` (`patches: [{ path: import-patch.yaml }]`) and apply it as in step 2 of the Kubernetes way:
+   In Kubernetes, add a patch to your overlay's `kustomization.yaml` (`patches: [{ path: import-patch.yaml }]`) and apply it as in step 2 of the Kubernetes way. It also gives the first start 30 minutes before the startup probe fails, instead of 5: the copy and the load of a large file take longer than a first start without an import, and a pod the probe restarts in the middle of the import has to start it over.
    ```yaml
    # import-patch.yaml
    apiVersion: apps/v1
@@ -1145,9 +1145,12 @@ Pick the node id the single host will join with, for example `mac-1`. Its leases
                  value: /data/import/seiji.db
                - name: SEIJI_IMPORT_NODE
                  value: mac-1
+             startupProbe:
+               # 360 × 5 s: 30 minutes for the import.
+               failureThreshold: 360
    ```
-   The first start writes the config's `cluster` and `store` sections, loads the file into the new store, gives the host's leases and builds to `mac-1`, and starts serving. Wait for the line `imported /data/import/seiji.db. Remove --import and --import-node …` in the log. A first start whose import fails puts the volume back as it was before it, and the next start tries again.
-5. Remove `SEIJI_IMPORT` and `SEIJI_IMPORT_NODE` (from `environment`, then `docker compose up -d`; or take the patch out and apply again): a later start with them is refused. Check the users from the control node (`docker compose exec control seiji user list`, or `kubectl -n seiji exec seiji-control-0 -- seiji user list`): they are the host's, with their tokens. There is no first admin; sign in with an admin's existing token (`seiji login`). The copy in `/data/import/` holds what the store holds; delete it with the same kind of throwaway container or pod while the control node is stopped, or keep it as the host's last state.
+   The first start writes the config's `cluster` and `store` sections, loads the file into the new store, gives the host's leases and builds to `mac-1`, and starts serving. Wait for the line `imported /data/import/seiji.db. Remove --import and --import-node …` in the log. A first start whose import fails puts the volume back as it was before it, and the next start tries again. A first start that is killed during the import (a probe's restart, or a stop that outlasts the grace period) leaves `/data/etc/import-unfinished`: the next start with `SEIJI_IMPORT` undoes what it left and imports again, and a start without it is refused.
+5. Remove `SEIJI_IMPORT` and `SEIJI_IMPORT_NODE` (from `environment`, then `docker compose up -d`; or take the patch out, with its `startupProbe`, and apply again): a later start with them is refused. Check the users from the control node (`docker compose exec control seiji user list`, or `kubectl -n seiji exec seiji-control-0 -- seiji user list`): they are the host's, with their tokens. There is no first admin; sign in with an admin's existing token (`seiji login`). The copy in `/data/import/` holds what the store holds; delete it with the same kind of throwaway container or pod while the control node is stopped, or keep it as the host's last state.
 6. Join the single host as a device node with the node id of the import ([Create a join token](#create-a-join-token), then [Join a Mac](#join-a-mac) or [Join a Linux host](#join-a-linux-host)), adding `--node-id mac-1` to the join command. Its daemon then runs on the cluster's store, not on its `seiji.db`. Its first start ends any lease that was still active in the file (`server_restart`, billed up to its last activity; a daemon that stopped cleanly left none), and its retention finds its builds.
 
 ### Take a host out

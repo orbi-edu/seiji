@@ -1013,7 +1013,8 @@ async fn a_container_starts_a_control_node_on_an_empty_volume_and_keeps_it() {
 /// the volume instead of adding the first admin. Its users keep their tokens, its leases and
 /// builds go to the node id it joins with (the control node's recovery leaves its active lease
 /// alone), and a later start that still sets the import is refused. A first start whose import
-/// fails leaves the volume as before it, so the next start imports.
+/// fails leaves the volume as before it, so the next start imports; so does one killed during
+/// its import, whose marker makes the next start undo it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_container_first_start_imports_a_single_hosts_database() {
     use seiji::config::Platform;
@@ -1078,6 +1079,21 @@ async fn a_container_first_start_imports_a_single_hosts_database() {
     assert!(config.get("cluster").is_none() && config.get("store").is_none(), "{config}");
     assert!(!layout.cluster_dir.exists() && !layout.data_dir.join("rqlite").exists());
 
+    // A first start killed during its import (a runtime's stop timeout) leaves its config with
+    // `cluster` and `store`, the node's files, rqlite's state and the import's marker. A start
+    // without the import is refused; with it, the start undoes the unfinished import and imports.
+    let mut killed = config.clone();
+    killed["cluster"] = json!({ "nodeId": "control-c", "role": "control", "advertise": args.advertise.clone() });
+    killed["store"] = json!({ "kind": "rqlite", "url": "https://127.0.0.1:1" });
+    std::fs::write(&config_file, killed.to_string()).unwrap();
+    std::fs::create_dir_all(&layout.cluster_dir).unwrap();
+    std::fs::write(layout.cluster_dir.join("node.pem"), "").unwrap();
+    std::fs::create_dir_all(layout.data_dir.join("rqlite")).unwrap();
+    std::fs::write(layout.data_dir.join("rqlite/raft.db"), "").unwrap();
+    std::fs::write(config_file.with_file_name("import-unfinished"), "").unwrap();
+    let err = start_control(&layout, args.clone()).0.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("stopped before it finished"), "{err}");
+
     let (run, stop) = start_control(&layout, import(&file));
     wait_healthy(http).await;
     let config = Config::load(&config_file).unwrap();
@@ -1094,8 +1110,8 @@ async fn a_container_first_start_imports_a_single_hosts_database() {
     };
     assert_eq!(held("mac-1").await, ["l_held"], "the single host's active lease waits for its node");
     assert!(held("local").await.is_empty() && held("control-c").await.is_empty());
-    let (from, to) = seiji::store::month_window(t);
-    assert_eq!(store.used_seconds(alice.id, from, to, t + 120).await.unwrap(), 120 + 120, "the ledger came along");
+    // Over the leases' own span, so a month's end between them changes nothing.
+    assert_eq!(store.used_seconds(alice.id, t, t + 120, t + 120).await.unwrap(), 120 + 120, "the ledger came along");
     stop.cancel();
     run.await.unwrap().unwrap();
 
