@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::ca;
 use crate::cluster::{HostFacts, LOST, REMOVED};
-use crate::config::{Config, IsolationMode, NodeApi, Role, address_host, valid_address, valid_node_id};
+use crate::config::{Config, IsolationMode, LOCAL_NODE, NodeApi, Role, address_host, valid_address, valid_node_id};
 use crate::join::{self, Admission, Enrollment};
 use crate::node_api;
 use crate::store::{Store, now};
@@ -280,14 +280,28 @@ pub struct InitArgs {
     /// `host:port` of the node API; found on `network` when empty.
     pub advertise: Vec<String>,
     pub labels: BTreeMap<String, String>,
-    /// The first admin user, made in a new store.
+    /// The first admin user, made in a new store. Not with an import.
     pub admin: String,
     /// The cluster CA to start from (a container's secrets); `None` makes one in
     /// [`Layout::ca_dir`].
     pub ca: Option<GivenCa>,
+    /// A single host's database to load into the new store of a control node, instead of the
+    /// first admin (`run-control --import`). A device host imports its own
+    /// `<dataDir>/seiji.db` without it.
+    pub import: Option<Import>,
     /// Show the first admin's token. A container does not: its log is kept, and `seiji user
     /// rotate-token` gives one instead.
     pub show_token: bool,
+}
+
+/// A single host's `seiji.db` that `cluster init` loads into the new store with `seiji cluster
+/// import`, and the node its leases and builds go to.
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub file: PathBuf,
+    /// The node whose disk holds the single host's builds and devices: the node id that host
+    /// runs or joins with.
+    pub node_id: String,
 }
 
 /// The cluster CA's files that `cluster init` starts from instead of making them: the root CA's
@@ -324,7 +338,8 @@ impl GivenCa {
 /// `enrollment`: this node enrolls the next ones) and `store`, the services, and the first admin
 /// user, whose token it shows once. On a device host that already has `<dataDir>/seiji.db`, it
 /// loads that file into the new store instead (`seiji cluster import`), and its users keep their
-/// tokens; its daemon stops first.
+/// tokens; its daemon stops first. A control node does the same with [`InitArgs::import`], whose
+/// leases and builds go to the node that the single host joins as.
 pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result<()> {
     crate::admin::valid_name(&args.admin)?;
     let node_id = match &args.node_id {
@@ -334,6 +349,20 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
             join::node_id_from(&join::hostname()?).context("the host name gives no valid node id; give --node-id")?
         }
     };
+    if let Some(import) = &args.import {
+        if args.role != Role::Control {
+            bail!("an import file is for a control node: a device host imports its own <dataDir>/seiji.db");
+        }
+        if !valid_node_id(&import.node_id) {
+            bail!("import node id {:?} must be 1-63 chars of [a-z0-9-], not starting with -", import.node_id);
+        }
+        if import.node_id == node_id || import.node_id == LOCAL_NODE {
+            bail!(
+                "the imported leases and builds are the single host's: give the node id it joins with, not {:?}",
+                import.node_id
+            );
+        }
+    }
     let mut config = match (read_config(&layout.config_file)?, args.role) {
         (Some(config), _) => config,
         (None, Role::Control) => new_control_config(layout),
@@ -410,11 +439,15 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
     ops.say(&format!("node {node_id}: certificate for {}, in {}", hosts.join(", "), layout.cluster_dir.display()));
 
     let existing = base.db_path();
-    let import = args.role == Role::Device && existing.exists();
-    if import {
-        ops.say(&format!("stopping the daemon to import {}: its leases end", existing.display()));
-        ops.stop(Service::Daemon).await?;
-    }
+    let import = match &args.import {
+        Some(import) => Some(import.clone()),
+        None if args.role == Role::Device && existing.exists() => {
+            ops.say(&format!("stopping the daemon to import {}: its leases end", existing.display()));
+            ops.stop(Service::Daemon).await?;
+            Some(Import { file: existing, node_id: node_id.clone() })
+        }
+        None => None,
+    };
     let plan = RqlitePlan {
         node_id: node_id.clone(),
         bind: layout.bind.clone(),
@@ -431,7 +464,7 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
     if rqlite {
         config["store"] = plan.store_section();
     }
-    if !import {
+    if import.is_none() {
         let admins = config["adminUsers"].as_array_mut();
         match admins {
             Some(list) if list.iter().any(|a| a == args.admin.as_str()) => {}
@@ -441,13 +474,16 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
     }
     let written = write_config(&layout.config_file, &config)?;
     let path = layout.config_arg();
-    if import {
+    if let Some(import) = &import {
         if rqlite {
-            let out =
-                ops.as_daemon(&strings(&["cluster", "import", &existing.to_string_lossy(), "--config", &path])).await?;
+            let (file, node) = (import.file.to_string_lossy(), import.node_id.as_str());
+            let out = ops.as_daemon(&strings(&["cluster", "import", &file, "--node", node, "--config", &path])).await?;
             say_all(ops, &out);
         }
         ops.say("the users kept their tokens");
+        if written.admin_users.is_empty() {
+            ops.say("warning: adminUsers is empty, so no user may use the admin API (--remote)");
+        }
     } else {
         if written.isolation.mode == IsolationMode::OsUser {
             ops.provision(&crate::admin::os_user_for(&written, &args.admin))?;

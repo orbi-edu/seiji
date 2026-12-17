@@ -951,7 +951,7 @@ Prepare the host first ([Prepare every host](#prepare-every-host)). Without a `s
    sudo -u seiji seiji cluster status
    ```
 
-An existing single host can start the cluster instead: `sudo seiji cluster init --role device` on it stops its daemon (its leases end), loads its `seiji.db` into the new store, and its users keep their tokens. The enrollment CA then lives on that device host ([security.md](security.md#which-nodes-hold-the-enrollment-ca)).
+An existing single host can start the cluster instead: `sudo seiji cluster init --role device` on it stops its daemon (its leases end), loads its `seiji.db` into the new store, and its users keep their tokens. The enrollment CA then lives on that device host ([security.md](security.md#which-nodes-hold-the-enrollment-ca)). To keep the enrollment CA on a control node in a container or in Kubernetes instead, that node's first start loads the file, and the single host joins afterwards: [Move a single host into the cluster](#move-a-single-host-into-the-cluster).
 
 ### The control node in a container
 
@@ -965,12 +965,12 @@ An existing single host can start the cluster instead: `sudo seiji cluster init 
    ```sh
    sudo chown 10001:10001 secrets/*.pem && sudo chmod 600 secrets/*-key.pem
    ```
-3. In `compose.yaml`, set the node id (`SEIJI_NODE_ID`), the name other nodes reach this host by (`SEIJI_ADVERTISE`, and the same name in `extra_hosts`: inside the container it must reach the container itself), and pin the image's tag. For seats, quotas or `publicUrl`, mount a `seiji.json` without `cluster`, `store` and platforms as `SEIJI_BASE_CONFIG` (the commented `configs` lines); the first start reads it once. Its `dataDir` must be under `/data`, or the store would not outlive the container.
+3. In `compose.yaml`, set the node id (`SEIJI_NODE_ID`), the name other nodes reach this host by (`SEIJI_ADVERTISE`, and the same name in `extra_hosts`: inside the container it must reach the container itself), and pin the image's tag. For seats, quotas or `publicUrl`, mount a `seiji.json` without `cluster`, `store` and platforms as `SEIJI_BASE_CONFIG` (the commented `configs` lines); the first start reads it once. Its `dataDir` must be under `/data`, or the store would not outlive the container. To start from a single host's `seiji.db`, follow [Move a single host into the cluster](#move-a-single-host-into-the-cluster) before step 4.
 4. Start it. The first start runs the steps of `cluster init` and its checks, then serves:
    ```sh
    docker compose up -d && docker compose logs -f control
    ```
-5. Get the first admin's token. It is never logged; this prints it to your terminal only, once:
+5. Get the first admin's token (not after an import: there is no first admin, and the users' own tokens work). It is never logged; this prints it to your terminal only, once:
    ```sh
    docker compose exec control seiji user rotate-token admin
    ```
@@ -1006,7 +1006,7 @@ Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, add
    ```sh
    kubectl create namespace seiji && kubectl -n seiji create secret generic seiji-ca --from-file=secrets/
    ```
-2. Copy an overlay, set its values, pin the image (`kustomize edit set image ghcr.io/orbi-edu/seiji:v0.6.0`, or from the ECR mirror: `kustomize edit set image ghcr.io/orbi-edu/seiji=<account>.dkr.ecr.<region>.amazonaws.com/seiji:v0.6.0`), and apply it. For seats, quotas or `publicUrl`, add a patch that mounts a ConfigMap with a `seiji.json` (without `cluster`, `store` and platforms) and sets `SEIJI_BASE_CONFIG` to its path: the first start reads it once.
+2. Copy an overlay, set its values, pin the image (`kustomize edit set image ghcr.io/orbi-edu/seiji:v0.6.0`, or from the ECR mirror: `kustomize edit set image ghcr.io/orbi-edu/seiji=<account>.dkr.ecr.<region>.amazonaws.com/seiji:v0.6.0`), and apply it. For seats, quotas or `publicUrl`, add a patch that mounts a ConfigMap with a `seiji.json` (without `cluster`, `store` and platforms) and sets `SEIJI_BASE_CONFIG` to its path: the first start reads it once. To start from a single host's `seiji.db`, do not apply it yet: follow [Move a single host into the cluster](#move-a-single-host-into-the-cluster), which applies it with the import.
    ```sh
    kubectl apply -n seiji -k deploy/k8s/overlays/tailscale
    ```
@@ -1014,7 +1014,7 @@ Each overlay's `kustomization.yaml` lists the values to set (names, Secrets, add
    ```sh
    kubectl -n seiji rollout status statefulset/seiji-control
    ```
-4. Get the first admin's token. It is never logged; this prints it to your terminal only, once:
+4. Get the first admin's token (not after an import: there is no first admin, and the users' own tokens work). It is never logged; this prints it to your terminal only, once:
    ```sh
    kubectl -n seiji exec seiji-control-0 -- seiji user rotate-token admin
    ```
@@ -1065,6 +1065,90 @@ sudo seiji node join https://control-1.example.ts.net:4782 --control control-1 -
 ```sh
 systemctl status seiji seiji-rqlited
 ```
+
+### Move a single host into the cluster
+
+A host that serves alone today keeps its users, their tokens and its ledger in the cluster. Either it starts the cluster itself with `sudo seiji cluster init --role device` ([The control node on a plain host](#the-control-node-on-a-plain-host)), or a control node in a container or in Kubernetes starts it from the host's `seiji.db` and the host joins afterwards as a device node. This section is the second way. The control node must not have started yet: only its first start imports ([cli.md](cli.md#seiji-cluster-run-control)).
+
+Pick the node id the single host will join with, for example `mac-1`. Its leases and builds go to that node, whose disk holds them; the control node takes none.
+
+1. Write the base config (`SEIJI_BASE_CONFIG`, step 3 of the container way or step 2 of Kubernetes). No first admin is made with an import, so list the single host's admins in its `adminUsers`; give it at least as many `seats` as the host has users, and the host's quotas.
+2. Stop the single host's daemon, so it ends its leases (`server_shutdown`) and writes nothing more: `sudo launchctl bootout system/dev.seiji.daemon` on a Mac, `sudo systemctl stop seiji` on Linux. Keep it stopped until it joins: what it would write after the copy is lost.
+3. Copy its `<dataDir>/seiji.db` (`/usr/local/var/seiji/seiji.db` by default) onto the control node's volume, under `/data/import/`, owned by the image's user (uid `10001`). A clean stop leaves no `seiji.db-wal` beside it; if one is there, copy it beside the file too. The image has no shell, so use a throwaway container or pod. With Docker Compose (the volume is `seiji_data`):
+   ```sh
+   docker run --rm -v seiji_data:/data -v "$PWD:/in:ro" busybox sh -c 'mkdir -p /data/import && cp /in/seiji.db* /data/import/ && chown -R 10001:10001 /data'
+   ```
+   In Kubernetes, make the StatefulSet's volume claim yourself (the same name, size and access mode as its `volumeClaimTemplates`; the StatefulSet takes it over), copy the file through a pod that runs as the image's user, then delete the pod:
+   ```sh
+   kubectl -n seiji apply -f - <<'EOF'
+   apiVersion: v1
+   kind: PersistentVolumeClaim
+   metadata:
+     name: data-seiji-control-0
+   spec:
+     accessModes: ["ReadWriteOnce"]
+     resources:
+       requests:
+         storage: 5Gi
+   ---
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: seiji-import
+   spec:
+     securityContext:
+       runAsNonRoot: true
+       runAsUser: 10001
+       runAsGroup: 10001
+       fsGroup: 10001
+       seccompProfile:
+         type: RuntimeDefault
+     containers:
+       - name: copy
+         image: busybox:1.37
+         command: ["sleep", "3600"]
+         securityContext:
+           allowPrivilegeEscalation: false
+           capabilities:
+             drop: ["ALL"]
+         volumeMounts:
+           - name: data
+             mountPath: /data
+     volumes:
+       - name: data
+         persistentVolumeClaim:
+           claimName: data-seiji-control-0
+   EOF
+   ```
+   ```sh
+   kubectl -n seiji wait --for=condition=Ready pod/seiji-import && kubectl -n seiji exec seiji-import -- mkdir -p /data/import && kubectl -n seiji cp seiji.db seiji-import:/data/import/seiji.db && kubectl -n seiji delete pod seiji-import
+   ```
+4. Start the control node for the first time with `SEIJI_IMPORT` (the file) and `SEIJI_IMPORT_NODE` (the node id of step 1's host). With Docker Compose, add both to the service's `environment`, then start it as in step 4 of the container way:
+   ```yaml
+   SEIJI_IMPORT: /data/import/seiji.db
+   SEIJI_IMPORT_NODE: mac-1
+   ```
+   In Kubernetes, add a patch to your overlay's `kustomization.yaml` (`patches: [{ path: import-patch.yaml }]`) and apply it as in step 2 of the Kubernetes way:
+   ```yaml
+   # import-patch.yaml
+   apiVersion: apps/v1
+   kind: StatefulSet
+   metadata:
+     name: seiji-control
+   spec:
+     template:
+       spec:
+         containers:
+           - name: seiji
+             env:
+               - name: SEIJI_IMPORT
+                 value: /data/import/seiji.db
+               - name: SEIJI_IMPORT_NODE
+                 value: mac-1
+   ```
+   The first start writes the config's `cluster` and `store` sections, loads the file into the new store, gives the host's leases and builds to `mac-1`, and starts serving. Wait for the line `imported /data/import/seiji.db. Remove --import and --import-node …` in the log. A first start whose import fails puts the volume back as it was before it, and the next start tries again.
+5. Remove `SEIJI_IMPORT` and `SEIJI_IMPORT_NODE` (from `environment`, then `docker compose up -d`; or take the patch out and apply again): a later start with them is refused. Check the users from the control node (`docker compose exec control seiji user list`, or `kubectl -n seiji exec seiji-control-0 -- seiji user list`): they are the host's, with their tokens. There is no first admin; sign in with an admin's existing token (`seiji login`). The copy in `/data/import/` holds what the store holds; delete it with the same kind of throwaway container or pod while the control node is stopped, or keep it as the host's last state.
+6. Join the single host as a device node with the node id of the import ([Create a join token](#create-a-join-token), then [Join a Mac](#join-a-mac) or [Join a Linux host](#join-a-linux-host)), adding `--node-id mac-1` to the join command. Its daemon then runs on the cluster's store, not on its `seiji.db`. Its first start ends any lease that was still active in the file (`server_restart`, billed up to its last activity; a daemon that stopped cleanly left none), and its retention finds its builds.
 
 ### Take a host out
 

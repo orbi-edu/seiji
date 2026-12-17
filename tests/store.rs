@@ -750,6 +750,78 @@ async fn an_imported_single_host_becomes_the_cluster_node_it_runs_as() {
     assert_eq!(due, ["a_old"], "mac-a's retention finds the imported build");
 }
 
+/// `seiji cluster import --node`: a control node imports a single host that joins later, so the
+/// single host's rows go to the node it names, not to the control node. An rqlite that holds
+/// tables is still refused, and so is an id that is not a node id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_gives_the_single_hosts_rows_to_the_node_it_names() {
+    if !rqlite_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("seiji.db");
+    let t = mid_month();
+    let sqlite = Store::open_sqlite(&file).await.unwrap();
+    let (alice, token) = sqlite.add_user("alice", None, QUOTA, 10).await.unwrap();
+    sqlite.admit(&lease("l_held", alice.id, Platform::Ios, 1, t), 10).await.unwrap();
+    let app = App {
+        id: "a_old".into(),
+        user_id: alice.id,
+        filename: "a.zip".into(),
+        path: "/x/a.zip".into(),
+        size: 1,
+        node_id: "local".into(),
+        object_key: None,
+    };
+    sqlite.insert_app(&app).await.unwrap();
+    TestDb::Sqlite(file.clone()).exec("UPDATE apps SET created_at = ?1", json!([t])).await;
+    drop(sqlite);
+
+    let node = Rqlited::start("n1", None).await;
+    let config = dir.path().join("seiji.json");
+    let body = json!({
+        "dataDir": dir.path().join("data"),
+        "seats": 1,
+        "capacity": { "ios": 0, "android": 0 },
+        "defaultQuota": QUOTA,
+        "isolation": { "mode": "shared" },
+        "store": { "kind": "rqlite", "url": node.url() },
+        "cluster": { "nodeId": "control-1", "role": "control" },
+    });
+    std::fs::write(&config, body.to_string()).unwrap();
+    let import = |node: &str| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_seiji"));
+        cmd.args(["cluster", "import"]).arg(&file).args(["--node", node]).arg("-c").arg(&config).output().unwrap()
+    };
+    let bad = import("Mac_1");
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("must be 1-63 chars"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    let out = import("mac-1");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("node mac-1's"), "{}", String::from_utf8_lossy(&out.stdout));
+    // The copy that rqlite loaded went into <dataDir>/run, and is gone.
+    assert_eq!(std::fs::read_dir(dir.path().join("data/run")).unwrap().count(), 0);
+
+    let store = Store::open_rqlite(&node.store_config()).await.unwrap();
+    assert_eq!(store.user_by_token(&token).await.unwrap().map(|u| u.id), Some(alice.id));
+    for (node, held) in [("mac-1", vec!["l_held"]), ("control-1", vec![]), ("local", vec![])] {
+        let ids: Vec<String> = store.active_leases_on(node).await.unwrap().into_iter().map(|l| l.id).collect();
+        assert_eq!(ids, held, "{node}");
+    }
+    let due: Vec<String> =
+        store.claim_expired_apps("mac-1", t + 1, false).await.unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(due, ["a_old"], "mac-1's retention finds the imported build");
+
+    let again = import("mac-1");
+    assert!(!again.status.success());
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(err.contains("is not empty") && err.contains("import only into an empty rqlite"), "{err}");
+}
+
 /// A follower whose forwarding to its leader fails answers `200` with a top-level error; a read
 /// waits that out like any other failed read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

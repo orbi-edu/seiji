@@ -333,7 +333,8 @@ enum ClusterCmd {
     /// The control node in a container (the image's command): the first start on an empty
     /// volume runs `cluster init` with the CA from secret files; every start then runs rqlited
     /// and `seiji serve` as children until SIGTERM. The first admin's token is not shown: get
-    /// one with `seiji user rotate-token admin` in the container.
+    /// one with `seiji user rotate-token admin` in the container. With `--import`, the first
+    /// start loads a single host's database instead of adding the first admin.
     RunControl {
         /// The node id, and rqlite's; from the host name (a pod's name) by default.
         #[arg(long, env = "SEIJI_NODE_ID")]
@@ -349,7 +350,7 @@ enum ClusterCmd {
         /// The seiji.json to start from on the first start (no cluster, store or platforms).
         #[arg(long, env = "SEIJI_BASE_CONFIG", value_name = "FILE")]
         base_config: Option<PathBuf>,
-        /// The first admin user, added to `adminUsers`.
+        /// The first admin user, added to `adminUsers`. Not used with `--import`.
         #[arg(long, default_value = "admin")]
         admin: String,
         /// The rqlited binary.
@@ -363,11 +364,24 @@ enum ClusterCmd {
         /// The backup's SHA-256; by default the one in the `.sha256` file beside it.
         #[arg(long, env = "SEIJI_RESTORE_SHA256", value_name = "HEX", requires = "restore")]
         sha256: Option<String>,
+        /// A single host's `seiji.db`, on the volume, to load into the new store at the first
+        /// start instead of adding the first admin: its users keep their tokens. Refused on a
+        /// later start; remove it then.
+        #[arg(long, env = "SEIJI_IMPORT", value_name = "FILE", requires = "import_node", conflicts_with = "restore")]
+        import: Option<PathBuf>,
+        /// The node id that the single host joins with later (`seiji node join --node-id`): its
+        /// leases and builds go to that node, whose disk holds their files.
+        #[arg(long, env = "SEIJI_IMPORT_NODE", value_name = "ID", requires = "import")]
+        import_node: Option<String>,
     },
     /// Load a single host's SQLite database into the empty rqlite that `store` names.
     Import {
         /// The SQLite file, `<dataDir>/seiji.db` of the host.
         db: PathBuf,
+        /// The node that the single host's leases and builds go to: the node id it runs or joins
+        /// with. By default this node's, `cluster.nodeId`.
+        #[arg(long, value_name = "ID")]
+        node: Option<String>,
     },
     /// Backups of the store in the bucket of `storage`.
     Backup {
@@ -841,12 +855,16 @@ fn print_users(list: &Users) {
     println!("seats: {}/{}", list.users.len(), list.seats);
 }
 
-async fn cluster_import(config: &Config, db: &std::path::Path) -> Result<()> {
+async fn cluster_import(config: &Config, db: &std::path::Path, node: Option<&str>) -> Result<()> {
     if config.store.kind != StoreKind::Rqlite {
         bail!("store.kind is \"sqlite\"; set store.kind \"rqlite\" and store.url to import into rqlite");
     }
-    let node = &config.node().node_id;
-    let store = seiji::store::import_sqlite(db, &config.store, node).await?;
+    let node = node.unwrap_or(&config.node().node_id);
+    if !seiji::config::valid_node_id(node) {
+        bail!("--node {node:?} must be 1-63 chars of [a-z0-9-], not starting with -");
+    }
+    let scratch = config.data_dir.join("run");
+    let store = seiji::store::import_sqlite(db, &config.store, node, &scratch).await?;
     let url = config.store.url.as_deref().unwrap_or_default();
     println!(
         "imported {} into rqlite at {url}: {} users; its leases and builds are node {node}'s",
@@ -920,7 +938,7 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
         ClusterCmd::Restore { source, into, sha256 } => {
             cluster_restore(&Config::load(&config.config)?, &source, &into, sha256.as_deref()).await
         }
-        ClusterCmd::Import { db } => cluster_import(&Config::load(&config.config)?, &db).await,
+        ClusterCmd::Import { db, node } => cluster_import(&Config::load(&config.config)?, &db, node.as_deref()).await,
         ClusterCmd::Status => cluster_status(&Config::load(&config.config)?).await,
         ClusterCmd::Ca { cmd: CaCmd::Init { dir } } => ca_init(&dir),
         ClusterCmd::StoreCert { node, csr, key, days, advertise, out } => {
@@ -955,12 +973,24 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
                 labels: node.labels.into_iter().collect(),
                 admin,
                 ca: None,
+                import: None,
                 show_token: true,
             };
             let ops = seiji::host::SystemOps { rqlited: node.rqlited };
             seiji::host::init(&ops, &seiji::host::Layout::for_config(&config.config), &args).await
         }
-        ClusterCmd::RunControl { node_id, advertise, ca_dir, base_config, admin, rqlited, restore, sha256 } => {
+        ClusterCmd::RunControl {
+            node_id,
+            advertise,
+            ca_dir,
+            base_config,
+            admin,
+            rqlited,
+            restore,
+            sha256,
+            import,
+            import_node,
+        } => {
             use tokio::signal::unix::{SignalKind, signal};
             // Before the children start: a stop during the first start waits for it.
             let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
@@ -972,7 +1002,9 @@ async fn cluster_cmd(config: &ConfigArg, remote: &RemoteArg, cmd: ClusterCmd) ->
             };
             let seiji = std::env::current_exe().context("finding the seiji binary")?;
             let ops = seiji::container::ContainerOps::new(seiji, rqlited);
-            let args = seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin, restore, sha256 };
+            let import = import.zip(import_node).map(|(file, node_id)| seiji::host::Import { file, node_id });
+            let args =
+                seiji::container::RunArgs { node_id, advertise, ca_dir, base_config, admin, restore, sha256, import };
             seiji::container::run(&ops, &seiji::container::layout(&config.config), &args, shutdown).await
         }
     }
