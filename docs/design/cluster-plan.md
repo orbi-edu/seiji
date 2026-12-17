@@ -73,7 +73,7 @@
 | K1 | done | #50 | Image `ghcr.io/<repo>:<tag>`; first-start `cluster init` and the rqlite join test moved to K2; see [K1 notes](#k1-container-image) |
 | K2 | done | #66 | `seiji cluster run-control` (`src/container.rs`): `host::init` with `ContainerOps`, rqlited as a child; `compose.yaml`; `deploy/k8s/` base and `tailscale`, `mesh`, `lan` overlays; `image.yml` runs the image, a plain host and kind; see [K2 notes](#k2-control-node-packaging) |
 | K3 | done | #68 | Schema 10 (`backups`). `src/backup.rs` (hourly job with no leader, `take_now`, `restore`); top-level `backup` (`enabled`, `keepDays`); `seiji cluster backup now\|list` (local and `--remote`, `GET`/`POST /v1/admin/backups`), `seiji cluster restore <file\|key> --into <url\|path>`; the runbook in install.md. A real bucket at I5. See [K3 notes](#k3-backups) |
-| K4 | done | #75 | `seiji cluster run-control --import <file> --import-node <id>` (`SEIJI_IMPORT`, `SEIJI_IMPORT_NODE`): the first start loads a single host's `seiji.db` instead of adding the first admin; its `local` rows go to the import node, the id the host joins with; `seiji cluster import --node`. See [K4 notes](#k4-control-node-import) |
+| K4 | done | #75, #76 | `seiji cluster run-control --import <file> --import-node <id>` (`SEIJI_IMPORT`, `SEIJI_IMPORT_NODE`): the first start loads a single host's `seiji.db` instead of adding the first admin; its `local` rows go to the import node, the id the host joins with; `seiji cluster import --node`; a start killed during the import leaves `import-unfinished`, and the next one imports again (#76). See [K4 notes](#k4-control-node-import) |
 | R1 | done | #46 | dry run: `gh workflow run release.yml -f tag=v0.6.0` (default `dry_run=true`) |
 | R2 | done | #53 | dry run signs with a key made for the run. The release key is set up: `release/signing.pub` is the real key (ID `D3313720CDB4575B`), and the `release` environment holds `RELEASE_SIGNING_KEY` behind one required reviewer, with no administrator bypass ([security.md](../security.md#release-signing)); see [R2 notes](#r2-signed-manifest) |
 | R3 | done | #57 | `seiji updater` (one check per run) and the daemon's question socket `<dataDir>/run/update.sock`; not run as root on a real host yet; see [R3 notes](#r3-root-updater) |
@@ -1291,14 +1291,24 @@ milestone graph, C6 is done when both are.
     concurrency; a clean stop of its daemon ends them first. No `nodes` row exists for the import
     node until it joins (the `local` row goes). `--import-node` has no default (clap `requires`),
     and may not be the control node's id or `local`.
-  - The file is checked before anything is written: its canonical path under the volume, a
-    regular file, not in `cluster/` or `<dataDir>/rqlite` (the first start deletes those), and a
-    Seiji database (`store::require_seiji_database`, a `users` table). `--import` conflicts with
-    `--restore`; `plan_of` refuses it on a later start.
+  - The file and `host::check_init` (the admin's name, the node id, the import's node) are
+    checked before anything is written, even the base config (review of #75): its canonical
+    path under the volume, a regular file, not in `cluster/` or `<dataDir>/rqlite` (the first
+    start deletes those), and a Seiji database (`store::require_seiji_database`, a `users`
+    table). `--import` conflicts with `--restore`; `plan_of` refuses it on a later start.
   - When `host::init` fails with an import, `container::undo_import` stops the children, takes
     `cluster` and `store` out of the config and runs `clear_unfinished`, so the next start is a
     first start again. Without it, a failed import left a config with `cluster` over a store
     without the users, which a later start would serve.
+  - A start killed during the import (a startup probe that gives up, a stop past the 150 s
+    grace) never reaches `undo_import`. So the first start writes `<config dir>/import-unfinished`
+    before `host::init` and deletes it once `init` returned (the load, `adopt_single_host` and
+    the daemon's start went through); `undo_import` deletes it after its undo. A start that finds
+    it with `--import` strips `cluster` and `store` and goes on as a first start
+    (`clear_unfinished`, then the import again); without `--import` it is refused and touches
+    nothing. With no marker, a config with `cluster` is a node whose import finished, and
+    `--import` stays refused there. The install.md import patch raises the startup probe to 30
+    minutes (`failureThreshold: 360`), to be taken out with the import's variables.
   - `import_sqlite` takes a scratch directory: `cluster import` writes its `VACUUM INTO` copy to
     `<dataDir>/run`, not `$TMPDIR` (the pod's `/tmp` is a 64 MiB memory volume).
   - The image has no shell and no `tar`, so `kubectl cp` into it fails: install.md makes the PVC

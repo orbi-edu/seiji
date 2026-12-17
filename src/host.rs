@@ -331,16 +331,10 @@ impl GivenCa {
     }
 }
 
-/// Starts a cluster on this host, as its first node: the cluster CA in [`Layout::ca_dir`]
-/// (root's alone; the root key stays there for the operator to take offline) or the one given in
-/// [`InitArgs::ca`], the node's key and certificate, the enrollment CA in the daemon account's
-/// [`Layout::cluster_dir`], `rqlited` as the only voter, `seiji.json` with `cluster` (with
-/// `enrollment`: this node enrolls the next ones) and `store`, the services, and the first admin
-/// user, whose token it shows once. On a device host that already has `<dataDir>/seiji.db`, it
-/// loads that file into the new store instead (`seiji cluster import`), and its users keep their
-/// tokens; its daemon stops first. A control node does the same with [`InitArgs::import`], whose
-/// leases and builds go to the node that the single host joins as.
-pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result<()> {
+/// The checks of [`init`]'s arguments, which touch nothing: the admin's name, the node id (from
+/// the host name when none is given), which it returns, and the import's node. A container runs
+/// them before it writes its first config.
+pub fn check_init(args: &InitArgs) -> Result<String> {
     crate::admin::valid_name(&args.admin)?;
     let node_id = match &args.node_id {
         Some(id) if valid_node_id(id) => id.clone(),
@@ -363,6 +357,20 @@ pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result
             );
         }
     }
+    Ok(node_id)
+}
+
+/// Starts a cluster on this host, as its first node: the cluster CA in [`Layout::ca_dir`]
+/// (root's alone; the root key stays there for the operator to take offline) or the one given in
+/// [`InitArgs::ca`], the node's key and certificate, the enrollment CA in the daemon account's
+/// [`Layout::cluster_dir`], `rqlited` as the only voter, `seiji.json` with `cluster` (with
+/// `enrollment`: this node enrolls the next ones) and `store`, the services, and the first admin
+/// user, whose token it shows once. On a device host that already has `<dataDir>/seiji.db`, it
+/// loads that file into the new store instead (`seiji cluster import`), and its users keep their
+/// tokens; its daemon stops first. A control node does the same with [`InitArgs::import`], whose
+/// leases and builds go to the node that the single host joins as.
+pub async fn init(ops: &dyn HostOps, layout: &Layout, args: &InitArgs) -> Result<()> {
+    let node_id = check_init(args)?;
     let mut config = match (read_config(&layout.config_file)?, args.role) {
         (Some(config), _) => config,
         (None, Role::Control) => new_control_config(layout),
